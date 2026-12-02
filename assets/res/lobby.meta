@@ -1,0 +1,14 @@
+{
+  "ver": "1.2.0",
+  "importer": "directory",
+  "imported": true,
+  "uuid": "c37fbebe-c0d4-4e48-a87a-606c9749ef5d",
+  "files": [],
+  "subMetas": {},
+  "userData": {
+    "isBundle": true,
+    "bundleName": "res-lobby",
+    "priority": 1,
+    "bundleConfigID": "forge-resources"
+  }
+}

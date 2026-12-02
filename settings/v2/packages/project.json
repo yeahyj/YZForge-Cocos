@@ -1,0 +1,15 @@
+{
+  "__version__": "1.0.6",
+  "script": {
+    "importMap": "project://import-map.json"
+  },
+  "general": {
+    "designResolution": {
+      "width": 1920,
+      "height": 1080,
+      "fitWidth": false,
+      "fitHeight": true
+    },
+    "startScene": "be1cccbe-0d12-46d5-a1fd-ed4c7c4b519d"
+  }
+}

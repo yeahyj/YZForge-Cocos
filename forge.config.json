@@ -1,0 +1,31 @@
+{
+  "layout": {
+    "boot": "assets/boot",
+    "features": {
+      "assets/code/lobby": "code-lobby",
+      "assets/code/battle": "code-battle"
+    },
+    "resourceBundles": {
+      "assets/res/lobby": "res-lobby",
+      "assets/res/battle": "res-battle"
+    },
+    "preloadBundles": ["main"]
+  },
+  "luban": {
+    "conf": "luban/luban.conf",
+    "target": "client",
+    "codeTarget": "typescript-json",
+    "dataTarget": "json",
+    "codeOut": "assets/code/shared/contracts/cfg",
+    "dataOut": "assets/res/lobby/config",
+    "dataRoutes": {
+      "crops": "assets/res/battle/config"
+    }
+  },
+  "gameBindings": {
+    "scripts": ["assets/boot/**/*.ts", "assets/code/**/*.ts"],
+    "assets": ["assets/boot/**/*.scene", "assets/res/**/*.prefab"],
+    "schema": "project-settings/view-bindings.json",
+    "roles": "project-settings/view-roles.json"
+  }
+}

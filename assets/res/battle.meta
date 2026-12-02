@@ -1,0 +1,14 @@
+{
+  "ver": "1.2.0",
+  "importer": "directory",
+  "imported": true,
+  "uuid": "e106ed05-e30c-478c-ab83-c0fb1a503eb5",
+  "files": [],
+  "subMetas": {},
+  "userData": {
+    "isBundle": true,
+    "bundleName": "res-battle",
+    "priority": 1,
+    "bundleConfigID": "forge-resources"
+  }
+}

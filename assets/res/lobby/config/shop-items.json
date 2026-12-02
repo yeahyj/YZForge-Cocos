@@ -1,0 +1,16 @@
+[
+  {
+    "id": "daily_free",
+    "title": "每日免费补给",
+    "kind": "free",
+    "costGold": 0,
+    "rewardDiamonds": 20
+  },
+  {
+    "id": "gem_pouch",
+    "title": "精选钻石袋",
+    "kind": "gold",
+    "costGold": 30,
+    "rewardDiamonds": 50
+  }
+]

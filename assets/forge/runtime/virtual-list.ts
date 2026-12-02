@@ -1,0 +1,493 @@
+import { indexVirtualItems, normalizeLayout, VirtualListGeometry } from './virtual-list-layout';
+import { resolveEmbeddedTemplate } from './virtual-list-template';
+import type {
+    AssetLease,
+    VirtualItemKey,
+    VirtualListContract,
+    VirtualListHandle,
+    VirtualListOptions,
+    VirtualListSnapshot,
+    VirtualSlotContext,
+} from '../contracts';
+import { assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
+import { Scope } from '../core/scope';
+import type { AssetCache } from './asset-cache';
+import type { NodeHostAdapter, RuntimeNode } from './node-host';
+
+interface ResidentSlot<TNode extends RuntimeNode, TCellState> {
+    readonly slotIndex: number;
+    readonly node: TNode;
+    readonly cellState: TCellState;
+    generation: number;
+    scope: Scope | null;
+    boundIndex: number;
+    boundKey: VirtualItemKey | null;
+    active: boolean;
+}
+
+const BASELINE_ORIGIN_BY_CONTENT = new WeakMap<RuntimeNode, { readonly x: number; readonly y: number }>();
+
+/**
+ * Dual-Mode Resident-Slot VirtualList Engine.
+ *
+ * - Supports BOTH embedded hidden template child nodes (`mode: 'embedded-template'`)
+ *   AND standalone Part Prefabs (`mode: 'part-prefab'`).
+ * - Defaults `overscanRows` to `1`, mounts slots in-place under `contentNode`,
+ *   synchronously listens to `contentNode` position transform changes AND pointer drag gestures,
+ *   destroys dynamic slot nodes and restores `contentNode` origin on `dispose()`,
+ *   and isolates each slot binding with a monotonic `generation` + synchronous `Scope`!
+ */
+export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implements VirtualListContract<TNode> {
+    constructor(
+        private readonly host: NodeHostAdapter<TNode>,
+        private readonly viewportNode: TNode,
+        private readonly contentNode: TNode,
+        private readonly nextFrame: () => Promise<void> = () =>
+            new Promise<void>((resolve) => {
+                if (host.scheduleEndOfFrame) host.scheduleEndOfFrame(resolve);
+                else setTimeout(resolve, 0);
+            }),
+    ) {}
+
+    mount<T, TCellState = void>(options: VirtualListOptions<T, TNode, TCellState>): VirtualListHandle<T> {
+        forgeInvariant(!options.owner.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot mount VirtualList on disposed Scope');
+        assertSyncFunction(options.bindSlot, 'VirtualList.bindSlot');
+        if (options.initSlot) {
+            assertSyncFunction(options.initSlot, 'VirtualList.initSlot');
+        }
+
+        const listScope = options.owner.child('virtual-list') as Scope;
+        const layout = normalizeLayout(options.layout);
+        const horizontal = layout.direction === 'horizontal';
+
+        const viewSize = this.host.getSize(this.viewportNode);
+        let viewportMain = horizontal ? viewSize.width : viewSize.height;
+        let viewportCross = horizontal ? viewSize.height : viewSize.width;
+        if (viewportMain <= 0) viewportMain = 600;
+        if (viewportCross <= 0) viewportCross = 800;
+
+        // Establish stable baseline origin for Content node (immune to prior scroll offset on pooled shells!)
+        this.host.setAnchor(this.contentNode, 0, 1);
+        let baseline = BASELINE_ORIGIN_BY_CONTENT.get(this.contentNode);
+        if (!baseline) {
+            const currentPos = this.host.getPosition(this.contentNode);
+            baseline = { x: currentPos.x, y: currentPos.y };
+            BASELINE_ORIGIN_BY_CONTENT.set(this.contentNode, baseline);
+        }
+        const originX = baseline.x;
+        const originY = baseline.y;
+        this.host.setPosition(this.contentNode, originX, originY);
+
+        let items: T[] = [];
+        let keys: VirtualItemKey[] = [];
+        let keyIndexCheck = new Set<VirtualItemKey>();
+        const geometry = new VirtualListGeometry(layout);
+        let scrollOffset = 0;
+        let visibleStartIndex = 0;
+        let visibleEndIndex = -1;
+        let bindCount = 0;
+        let syncingPosition = false;
+
+        const slots: ResidentSlot<TNode, TCellState>[] = [];
+        const freeSlots: ResidentSlot<TNode, TCellState>[] = [];
+        const activeByKey = new Map<VirtualItemKey, ResidentSlot<TNode, TCellState>>();
+
+        // Resolve template prototype (either embedded child or Part Prefab)
+        let prototypeFactory: (() => TNode) | null = null;
+        let readyPromise: Promise<void> = Promise.resolve();
+        let warming = true;
+        let windowCapacity = 0;
+
+        if (options.source.mode === 'embedded-template') {
+            const embedded = resolveEmbeddedTemplate(
+                this.host,
+                this.contentNode,
+                options.source.templateNode,
+                options.source.templateNodeName,
+            );
+            // Keep embedded template permanently hidden in place!
+            this.host.setActive(embedded, false);
+            prototypeFactory = () => {
+                const clone = this.host.cloneNode(embedded);
+                this.host.setName(clone, `${this.host.getName(embedded)}_slot_${slots.length}`);
+                return clone;
+            };
+        } else {
+            const cache = options.assets as AssetCache | undefined;
+            forgeInvariant(
+                cache !== undefined,
+                'FORGE_VIRTUAL_LIST_ASSETS_REQUIRED',
+                'part-prefab mode requires options.assets (AssetCache)',
+            );
+            const prefabKey = options.source.prefab;
+            const syncLease: AssetLease<unknown> | undefined =
+                typeof cache.acquireSync === 'function' ? cache.acquireSync(prefabKey, listScope) : undefined;
+            if (syncLease !== undefined) {
+                prototypeFactory = () => this.host.instantiatePrefab(syncLease.asset);
+            } else {
+                readyPromise = cache.acquire(prefabKey, listScope).then(
+                    (lease) => {
+                        if (listScope.disposed) {
+                            lease.release();
+                            return;
+                        }
+                        prototypeFactory = () => this.host.instantiatePrefab(lease.asset);
+                        reconcileWindow();
+                    },
+                    (error) => {
+                        if (!listScope.disposed) throw error;
+                    },
+                );
+            }
+        }
+
+        const createOneSlot = (): ResidentSlot<TNode, TCellState> => {
+            const node = prototypeFactory!();
+            this.host.setAnchor(node, 0, 1);
+            this.host.setActive(node, false);
+            // Mount ONCE in-place under Content — never reparented during scrolling!
+            this.host.appendChild(this.contentNode, node);
+            const idx = slots.length;
+            const cellState = options.initSlot
+                ? (assertSyncValue(options.initSlot(node, idx), 'VirtualList.initSlot') as TCellState)
+                : (undefined as TCellState);
+            const slot: ResidentSlot<TNode, TCellState> = {
+                slotIndex: idx,
+                node,
+                cellState,
+                generation: 0,
+                scope: null,
+                boundIndex: -1,
+                boundKey: null,
+                active: false,
+            };
+            slots.push(slot);
+            freeSlots.push(slot);
+            return slot;
+        };
+
+        const ensureSlotCapacitySync = (needed: number) => {
+            if (!prototypeFactory || listScope.disposed) return;
+            while (slots.length < needed) {
+                createOneSlot();
+            }
+        };
+
+        const parkSlot = (slot: ResidentSlot<TNode, TCellState>) => {
+            if (slot.scope !== null) {
+                const oldScope = slot.scope;
+                slot.scope = null;
+                oldScope.dispose();
+            }
+            slot.generation++;
+            if (slot.boundKey !== null) {
+                activeByKey.delete(slot.boundKey);
+            }
+            slot.boundIndex = -1;
+            slot.boundKey = null;
+            if (slot.active) {
+                slot.active = false;
+                this.host.setActive(slot.node, false);
+            }
+            if (!freeSlots.includes(slot)) {
+                freeSlots.push(slot);
+            }
+        };
+
+        const bindItemToSlot = (slot: ResidentSlot<TNode, TCellState>, itemIndex: number, forceRebind: boolean) => {
+            const item = items[itemIndex];
+            const itemKey = keys[itemIndex];
+            geometry.place(this.host, slot.node, itemIndex);
+            if (!slot.active) {
+                slot.active = true;
+                this.host.setActive(slot.node, true);
+            }
+            if (!forceRebind && slot.boundKey === itemKey && slot.scope !== null && !slot.scope.disposed) {
+                slot.boundIndex = itemIndex;
+                return;
+            }
+
+            // Dispose previous slot Scope synchronously and advance generation BEFORE binding new data!
+            if (slot.scope !== null) {
+                const prev = slot.scope;
+                slot.scope = null;
+                prev.dispose();
+            }
+            const nextGen = ++slot.generation;
+            const nextScope = listScope.child(`slot:${slot.slotIndex}:g${nextGen}`);
+            slot.scope = nextScope;
+            slot.boundIndex = itemIndex;
+            slot.boundKey = itemKey;
+            activeByKey.set(itemKey, slot);
+            bindCount++;
+
+            const ctx: VirtualSlotContext<T, TNode> = Object.freeze({
+                slotIndex: slot.slotIndex,
+                node: slot.node,
+                generation: nextGen,
+                scope: nextScope,
+                index: itemIndex,
+                key: itemKey,
+                data: item,
+            });
+            assertSyncValue(options.bindSlot(ctx, slot.cellState), 'VirtualList.bindSlot');
+        };
+
+        const rebuildMetrics = () => {
+            geometry.rebuild(items);
+            const contentW = horizontal ? Math.max(viewportMain, geometry.contentExtent) : viewportCross;
+            const contentH = horizontal ? viewportCross : Math.max(viewportMain, geometry.contentExtent);
+            this.host.setSize(this.contentNode, contentW, contentH);
+        };
+
+        const reconcileWindow = (forceRebindAll = false, updatedKey?: VirtualItemKey) => {
+            if (listScope.disposed || prototypeFactory === null) return;
+            const maxScroll = Math.max(0, geometry.contentExtent - viewportMain);
+            scrollOffset = Math.max(0, Math.min(maxScroll, scrollOffset));
+
+            if (items.length === 0) {
+                windowCapacity = 0;
+                visibleStartIndex = 0;
+                visibleEndIndex = -1;
+                for (const slot of Array.from(activeByKey.values())) {
+                    parkSlot(slot);
+                }
+                return;
+            }
+
+            const rowCount = geometry.rowOffsets.length;
+            const firstVisRow = geometry.firstVisibleRow(scrollOffset);
+            const lastVisRow = geometry.lastVisibleRow(scrollOffset + viewportMain, firstVisRow);
+            const startRow = Math.max(0, firstVisRow - layout.overscanRows);
+            const endRow = Math.min(rowCount - 1, lastVisRow + layout.overscanRows);
+
+            const startIdx = startRow * layout.columns;
+            const endIdx = Math.min(items.length - 1, (endRow + 1) * layout.columns - 1);
+            visibleStartIndex = startIdx;
+            visibleEndIndex = endIdx;
+
+            const neededKeys = new Set<VirtualItemKey>();
+            for (let i = startIdx; i <= endIdx; i++) {
+                neededKeys.add(keys[i]);
+            }
+
+            // Step 1: Park all active slots whose keys are no longer in [startIdx, endIdx]
+            for (const [k, slot] of Array.from(activeByKey.entries())) {
+                if (!neededKeys.has(k)) {
+                    parkSlot(slot);
+                }
+            }
+
+            // Step 2: Ensure resident slot pool has enough slots for visible window
+            windowCapacity = endIdx - startIdx + 1;
+            if (!warming) ensureSlotCapacitySync(windowCapacity);
+
+            // Step 3: Bind or reposition every item in [startIdx, endIdx]
+            for (let i = startIdx; i <= endIdx; i++) {
+                const k = keys[i];
+                let slot = activeByKey.get(k);
+                if (!slot) {
+                    slot = freeSlots.pop();
+                    if (!slot) continue;
+                }
+                bindItemToSlot(slot, i, forceRebindAll || k === updatedKey);
+            }
+        };
+
+        // Pre-warm initial slot capacity
+        const minRowHeight = typeof layout.itemHeight === 'number' ? Math.max(1, layout.itemHeight) : 64;
+        const estimatedRows = Math.ceil(viewportMain / minRowHeight) + layout.overscanRows * 2 + 1;
+        const targetWarmup = options.warmupSlots ?? estimatedRows * layout.columns;
+        const perFrameBudget = options.maxCreatePerFrame ?? 8;
+
+        const batchSize = perFrameBudget > 0 ? Math.max(1, Math.floor(perFrameBudget)) : Infinity;
+        const warmSlots = async () => {
+            if (!prototypeFactory || listScope.disposed) return;
+            while (slots.length < Math.max(targetWarmup, windowCapacity) && !listScope.disposed) {
+                ensureSlotCapacitySync(Math.min(Math.max(targetWarmup, windowCapacity), slots.length + batchSize));
+                reconcileWindow();
+                if (slots.length < Math.max(targetWarmup, windowCapacity)) await this.nextFrame();
+            }
+            warming = false;
+            reconcileWindow();
+        };
+        readyPromise = prototypeFactory ? warmSlots() : readyPromise.then(warmSlots);
+
+        const applyScrollPosition = (nextOffset: number, forceRebind = false) => {
+            const maxScroll = Math.max(0, geometry.contentExtent - viewportMain);
+            scrollOffset = Math.max(0, Math.min(maxScroll, nextOffset));
+            syncingPosition = true;
+            try {
+                if (horizontal) {
+                    this.host.setPosition(this.contentNode, originX - scrollOffset, originY);
+                } else {
+                    this.host.setPosition(this.contentNode, originX, originY + scrollOffset);
+                }
+            } finally {
+                syncingPosition = false;
+            }
+            reconcileWindow(forceRebind);
+        };
+
+        // Synchronous Content position transform listener (Cocos ScrollView moves Content.y / Content.x!)
+        const detachPos = this.host.onPositionChanged(this.contentNode, (x, y) => {
+            if (syncingPosition || listScope.disposed) return;
+            const rawOffset = horizontal ? originX - x : y - originY;
+            scrollOffset = Math.max(0, rawOffset);
+            reconcileWindow(false);
+        });
+
+        // Direct pointer/touch drag listener on viewportNode when no external ScrollView intercepts input
+        const detachDrag = this.host.onDrag
+            ? this.host.onDrag(this.viewportNode, (deltaX, deltaY) => {
+                  if (listScope.disposed) return;
+                  const deltaMain = horizontal ? -deltaX : deltaY;
+                  if (deltaMain === 0) return;
+                  applyScrollPosition(scrollOffset + deltaMain);
+              })
+            : () => {};
+
+        listScope.onDispose(() => {
+            detachPos();
+            detachDrag();
+            for (let i = 0; i < slots.length; i++) {
+                const slot = slots[i];
+                if (slot.scope !== null) {
+                    const s = slot.scope;
+                    slot.scope = null;
+                    s.dispose();
+                }
+                if (!this.host.isDestroyed(slot.node)) {
+                    this.host.destroyNode(slot.node);
+                }
+            }
+            slots.length = 0;
+            activeByKey.clear();
+            freeSlots.length = 0;
+            scrollOffset = 0;
+            if (!this.host.isDestroyed(this.contentNode)) {
+                syncingPosition = true;
+                try {
+                    this.host.setPosition(this.contentNode, originX, originY);
+                } finally {
+                    syncingPosition = false;
+                }
+            }
+        });
+
+        return {
+            get count(): number {
+                return items.length;
+            },
+
+            setItems(nextItems: readonly T[], resetScroll = false): void {
+                forgeInvariant(!listScope.disposed, 'FORGE_SCOPE_DISPOSED', 'VirtualList is disposed');
+                const { nextKeys, seen } = indexVirtualItems(nextItems, options);
+                items = nextItems.slice();
+                keys = nextKeys;
+                keyIndexCheck = seen;
+                rebuildMetrics();
+                if (resetScroll) {
+                    applyScrollPosition(0, true);
+                } else {
+                    // Force rebind for items whose object reference changed while keeping identical key
+                    reconcileWindow(true);
+                }
+            },
+
+            updateItem(index: number, item: T): void {
+                forgeInvariant(!listScope.disposed, 'FORGE_SCOPE_DISPOSED', 'VirtualList is disposed');
+                forgeInvariant(
+                    Number.isInteger(index) && index >= 0 && index < items.length,
+                    'FORGE_VIRTUAL_LIST_INDEX',
+                    `Out of range index ${index}`,
+                );
+                const prevKey = keys[index];
+                const nextKey = options.keyOf(item, index);
+                if (nextKey !== prevKey) {
+                    forgeInvariant(
+                        !keyIndexCheck.has(nextKey),
+                        'FORGE_VIRTUAL_LIST_DUPLICATE_KEY',
+                        `Duplicate item key "${String(nextKey)}"`,
+                    );
+                    keyIndexCheck.delete(prevKey);
+                    keyIndexCheck.add(nextKey);
+                    const oldSlot = activeByKey.get(prevKey);
+                    if (oldSlot) {
+                        parkSlot(oldSlot);
+                    }
+                    items[index] = item;
+                    keys[index] = nextKey;
+                    rebuildMetrics();
+                    reconcileWindow(false);
+                    return;
+                }
+
+                // Fast path: fixed height & unchanged key -> O(1) targeted slot update!
+                items[index] = item;
+                if (typeof layout.itemHeight === 'function') {
+                    rebuildMetrics();
+                    reconcileWindow(false, nextKey);
+                    return;
+                }
+                const activeSlot = activeByKey.get(nextKey);
+                if (activeSlot !== undefined) {
+                    bindItemToSlot(activeSlot, index, true);
+                }
+            },
+
+            scrollToOffset(offset: number): void {
+                forgeInvariant(!listScope.disposed, 'FORGE_SCOPE_DISPOSED', 'VirtualList is disposed');
+                applyScrollPosition(offset);
+            },
+
+            scrollToIndex(index: number, align: 'start' | 'center' | 'end' = 'start'): void {
+                forgeInvariant(!listScope.disposed, 'FORGE_SCOPE_DISPOSED', 'VirtualList is disposed');
+                forgeInvariant(
+                    Number.isInteger(index) && index >= 0 && index < items.length,
+                    'FORGE_VIRTUAL_LIST_INDEX',
+                    `Cannot scrollToIndex(${index}) with item count ${items.length}`,
+                );
+                applyScrollPosition(geometry.alignedOffset(index, viewportMain, align));
+            },
+
+            setViewportSize(mainAxisSize: number, crossAxisSize?: number): void {
+                forgeInvariant(mainAxisSize > 0, 'FORGE_VIRTUAL_LIST_VIEWPORT', 'Viewport size must be > 0');
+                viewportMain = mainAxisSize;
+                if (crossAxisSize !== undefined && crossAxisSize > 0) {
+                    viewportCross = crossAxisSize;
+                }
+                rebuildMetrics();
+                reconcileWindow(false);
+            },
+
+            refresh(): void {
+                forgeInvariant(!listScope.disposed, 'FORGE_SCOPE_DISPOSED', 'VirtualList is disposed');
+                reconcileWindow(true);
+            },
+
+            whenReady(): Promise<void> {
+                return readyPromise;
+            },
+
+            inspect(): VirtualListSnapshot {
+                return Object.freeze({
+                    totalCount: items.length,
+                    visibleStartIndex,
+                    visibleEndIndex,
+                    residentSlotCount: slots.length,
+                    activeSlotCount: activeByKey.size,
+                    parkedSlotCount: freeSlots.length,
+                    scrollOffset,
+                    contentExtent: geometry.contentExtent,
+                    bindCount,
+                    templateMode: options.source.mode,
+                });
+            },
+
+            dispose(): void {
+                listScope.dispose();
+            },
+        };
+    }
+}

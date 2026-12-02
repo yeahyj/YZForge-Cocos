@@ -1,0 +1,9 @@
+node_modules/
+library/
+temp/
+local/
+build/
+profiles/
+settings/
+.creator/
+tools/luban/

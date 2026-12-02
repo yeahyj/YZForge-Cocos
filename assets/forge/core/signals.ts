@@ -1,0 +1,482 @@
+import { swapActiveConsumer } from './signal-dependencies';
+import type {
+    Computed,
+    DisallowAsyncEffectReturn,
+    EffectCleanup,
+    EffectCleanupRegistrar,
+    EffectFn,
+    EffectHandle,
+    NotPromise,
+    ReadonlySignal,
+    ScopeContract,
+    Signal,
+    SignalOptions,
+    SyncFn,
+    SyncUpdater,
+} from '../contracts';
+import { rememberSignalWrite } from './signal-rollback';
+import { ForgeError, assertSyncFunction, assertSyncValue } from './errors';
+import {
+    activeConsumer,
+    beginTracking,
+    clearAllDeps,
+    type ConsumerNode,
+    type DepLink,
+    endTracking,
+    haveDependenciesChanged,
+    linkProducerToConsumer,
+    type ProducerNode,
+    propagateDirty,
+    subscribeToProducer,
+    unlinkSubFromProducer,
+    untracked,
+} from './signal-dependencies';
+export { untracked } from './signal-dependencies';
+
+/**
+ * Fine-Grained Reactive Dependency Graph (Signal / Computed / Effect / Batch).
+ *
+ * Uses doubly-linked `DepLink` edges between producers (`SignalNode` / `ComputedNode`)
+ * and consumers (`ComputedNode` / `EffectNode`) to avoid per-frame Set allocations,
+ * eliminate diamond glitches, prune stale conditional branches automatically, and enforce
+ * strictly synchronous evaluation at both compile time and runtime.
+ */
+
+const STATE_CLEAN = 0;
+
+const STATE_MAYBE_DIRTY = 1;
+
+const STATE_DIRTY = 2;
+
+const MAX_FLUSH_ITERATIONS = 1000;
+
+let batchDepth = 0;
+
+let writeVersion = 0;
+
+let flushing = false;
+
+const queuedEffects: EffectNode[] = [];
+
+function enqueueEffect(effectNode: EffectNode): void {
+    if (effectNode.queued || !effectNode.active) return;
+    effectNode.queued = true;
+    queuedEffects.push(effectNode);
+}
+
+function flushEffects(): void {
+    if (batchDepth > 0 || flushing) return;
+    flushing = true;
+    let firstError: unknown;
+    let hasError = false;
+    let waves = 0;
+    try {
+        while (queuedEffects.length > 0) {
+            if (++waves > MAX_FLUSH_ITERATIONS) {
+                for (let i = 0; i < queuedEffects.length; i++) {
+                    queuedEffects[i].queued = false;
+                }
+                queuedEffects.length = 0;
+                throw new ForgeError(
+                    'FORGE_EFFECT_LOOP',
+                    `Reactive effect flush exceeded ${MAX_FLUSH_ITERATIONS} cascading waves (infinite signal write loop)`,
+                );
+            }
+            const currentWave = queuedEffects.splice(0, queuedEffects.length);
+            for (let i = 0; i < currentWave.length; i++) {
+                const nextEffect = currentWave[i];
+                nextEffect.queued = false;
+                if (!nextEffect.active || nextEffect.state === STATE_CLEAN) {
+                    continue;
+                }
+                try {
+                    nextEffect.runIfNeeded();
+                } catch (error) {
+                    if (!hasError) {
+                        hasError = true;
+                        firstError = error;
+                    }
+                }
+            }
+        }
+    } finally {
+        flushing = false;
+    }
+    if (hasError) {
+        throw firstError;
+    }
+}
+
+class SignalNode<T> implements ProducerNode {
+    version = 0;
+    firstSub: DepLink | null = null;
+    lastSub: DepLink | null = null;
+    private value: T;
+    private readonly equals: (a: T, b: T) => boolean;
+
+    constructor(initial: T, options?: SignalOptions<T>) {
+        assertSyncValue(initial, 'signal(initial)');
+        this.value = initial;
+        this.equals = options?.equals ?? Object.is;
+    }
+
+    refresh(): void {
+        /* Root signal is always up to date. */
+    }
+
+    read(): T {
+        if (activeConsumer !== null) {
+            linkProducerToConsumer(this, activeConsumer);
+        }
+        return this.value;
+    }
+
+    peek(): T {
+        return this.value;
+    }
+
+    write(next: T): void {
+        assertSyncValue(next, 'signal.set');
+        if (this.equals(this.value, next)) {
+            return;
+        }
+        rememberSignalWrite(this, this.value);
+        this.value = next;
+        this.version++;
+        writeVersion++;
+        batchDepth++;
+        try {
+            propagateDirty(this, STATE_DIRTY);
+        } finally {
+            batchDepth--;
+        }
+        flushEffects();
+    }
+}
+
+class ComputedNode<T> implements ProducerNode, ConsumerNode {
+    readonly kind = 'computed' as const;
+    version = 0;
+    state = STATE_DIRTY;
+    firstSub: DepLink | null = null;
+    lastSub: DepLink | null = null;
+    firstDep: DepLink | null = null;
+    lastDep: DepLink | null = null;
+    nextDepToReuse: DepLink | null = null;
+    trackingPass = 0;
+
+    private value!: T;
+    private hasValue = false;
+    private computing = false;
+    private checkedAt = -1;
+    private readonly equals: (a: T, b: T) => boolean;
+
+    constructor(
+        private readonly compute: SyncFn<T>,
+        options?: SignalOptions<T>,
+    ) {
+        assertSyncFunction(compute, 'computed');
+        this.equals = options?.equals ?? Object.is;
+    }
+
+    get trackingSubscribers(): boolean {
+        return this.firstSub !== null;
+    }
+
+    // Cold computeds retain forward edges for lazy version checks. Only live readers
+    // need reverse edges from long-lived signals.
+    setObserved(observed: boolean): void {
+        for (let dep = this.firstDep; dep !== null; dep = dep.nextDep) {
+            if (observed) subscribeToProducer(dep);
+            else unlinkSubFromProducer(dep);
+        }
+    }
+
+    notify(incomingState: number): void {
+        if (this.state >= incomingState) {
+            return;
+        }
+        const wasClean = this.state === STATE_CLEAN;
+        this.state = incomingState;
+        if (wasClean) {
+            propagateDirty(this, STATE_MAYBE_DIRTY);
+        }
+    }
+
+    refresh(): void {
+        if (this.computing) {
+            throw new ForgeError('FORGE_SIGNAL_CYCLE', 'Cycle detected while evaluating computed signal');
+        }
+        if (this.state === STATE_CLEAN && (this.trackingSubscribers || this.checkedAt === writeVersion)) {
+            return;
+        }
+        if (this.state !== STATE_DIRTY && !haveDependenciesChanged(this)) {
+            this.state = STATE_CLEAN;
+            this.checkedAt = writeVersion;
+            return;
+        }
+
+        this.computing = true;
+        this.state = STATE_DIRTY;
+        const prev = beginTracking(this);
+        try {
+            const next = assertSyncValue(this.compute(), 'computed');
+            if (!this.hasValue || !this.equals(this.value, next)) {
+                this.value = next;
+                this.hasValue = true;
+                this.version++;
+            }
+            this.state = STATE_CLEAN;
+            this.checkedAt = writeVersion;
+        } finally {
+            this.computing = false;
+            endTracking(this, prev);
+        }
+    }
+
+    read(): T {
+        this.refresh();
+        if (activeConsumer !== null) {
+            linkProducerToConsumer(this, activeConsumer);
+        }
+        return this.value;
+    }
+
+    peek(): T {
+        const prev = swapActiveConsumer(null);
+        try {
+            this.refresh();
+            return this.value;
+        } finally {
+            swapActiveConsumer(prev);
+        }
+    }
+}
+
+class EffectNode implements ConsumerNode, EffectHandle {
+    readonly kind = 'effect' as const;
+    state = STATE_DIRTY;
+    firstDep: DepLink | null = null;
+    lastDep: DepLink | null = null;
+    nextDepToReuse: DepLink | null = null;
+    trackingPass = 0;
+    queued = false;
+
+    private _active = true;
+    private running = false;
+    private cleanups: EffectCleanup[] = [];
+    private unregisterFromScope: (() => void) | null = null;
+
+    constructor(
+        private readonly fn: (onCleanup: EffectCleanupRegistrar) => unknown,
+        scope?: ScopeContract,
+    ) {
+        assertSyncFunction(fn, 'effect');
+        if (scope) {
+            this.unregisterFromScope = scope.onDispose(() => {
+                this.dispose();
+            });
+        }
+    }
+
+    get active(): boolean {
+        return this._active;
+    }
+
+    get trackingSubscribers(): boolean {
+        return this._active;
+    }
+
+    notify(incomingState: number): void {
+        if (!this._active) return;
+        if (incomingState > this.state) {
+            this.state = incomingState;
+        }
+        if (!this.running) {
+            enqueueEffect(this);
+        }
+    }
+
+    runIfNeeded(): void {
+        if (!this._active || this.state === STATE_CLEAN) {
+            return;
+        }
+        if (this.state === STATE_MAYBE_DIRTY && !haveDependenciesChanged(this)) {
+            this.state = STATE_CLEAN;
+            return;
+        }
+        this.execute();
+    }
+
+    execute(): void {
+        if (!this._active) return;
+        this.runCleanups();
+        this.running = true;
+        this.state = STATE_CLEAN;
+        const prev = beginTracking(this);
+        const onCleanup: EffectCleanupRegistrar = <C = void>(cleanup: SyncFn<C>) => {
+            assertSyncFunction(cleanup, 'effect onCleanup');
+            this.cleanups.push(() => {
+                assertSyncValue(cleanup(), 'effect onCleanup');
+            });
+        };
+        try {
+            const ret = assertSyncValue(this.fn(onCleanup), 'effect');
+            if (typeof ret === 'function') {
+                assertSyncFunction(ret, 'effect return cleanup');
+                this.cleanups.push(ret as EffectCleanup);
+            }
+        } finally {
+            this.running = false;
+            endTracking(this, prev);
+        }
+        if (this.state !== STATE_CLEAN && this._active) {
+            enqueueEffect(this);
+        }
+    }
+
+    private runCleanups(): void {
+        if (this.cleanups.length === 0) return;
+        const list = this.cleanups.splice(0, this.cleanups.length);
+        let firstError: unknown;
+        let hasError = false;
+        for (let i = list.length - 1; i >= 0; i--) {
+            try {
+                assertSyncValue(list[i](), 'effect cleanup');
+            } catch (error) {
+                if (!hasError) {
+                    hasError = true;
+                    firstError = error;
+                }
+            }
+        }
+        if (hasError) {
+            throw firstError;
+        }
+    }
+
+    dispose(): void {
+        if (!this._active) return;
+        this._active = false;
+        this.state = STATE_CLEAN;
+        if (this.unregisterFromScope) {
+            const off = this.unregisterFromScope;
+            this.unregisterFromScope = null;
+            off();
+        }
+        clearAllDeps(this);
+        this.runCleanups();
+    }
+}
+
+function attachReadonlyMethods<T>(reader: () => T, peeker: () => T, getVersion: () => number): ReadonlySignal<T> {
+    const fn = (() => reader()) as ReadonlySignal<T>;
+    Object.defineProperties(fn, {
+        peek: {
+            value: peeker,
+            enumerable: false,
+        },
+        version: {
+            get: getVersion,
+            enumerable: false,
+        },
+        subscribe: {
+            value: <R = void>(listener: SyncFn<R>, scope?: ScopeContract): (() => void) => {
+                assertSyncFunction(listener, 'signal.subscribe');
+                let initialized = false;
+                let lastVersion = -1;
+                const handle = effect(() => {
+                    reader();
+                    const v = getVersion();
+                    if (!initialized) {
+                        initialized = true;
+                        lastVersion = v;
+                        return;
+                    }
+                    if (v !== lastVersion) {
+                        lastVersion = v;
+                        untracked(listener);
+                    }
+                }, scope);
+                return () => handle.dispose();
+            },
+            enumerable: false,
+        },
+    });
+    return fn;
+}
+
+export function signal<T>(initial: NotPromise<T>, options?: SignalOptions<T>): Signal<T> {
+    const node = new SignalNode<T>(initial, options);
+    const base = attachReadonlyMethods(
+        () => node.read(),
+        () => node.peek(),
+        () => node.version,
+    ) as Signal<T>;
+
+    Object.defineProperties(base, {
+        set: {
+            value: (next: NotPromise<T>): void => {
+                node.write(next);
+            },
+            enumerable: false,
+        },
+        update: {
+            value: (updater: SyncUpdater<T, T>): void => {
+                assertSyncFunction(updater, 'signal.update');
+                const current = node.peek();
+                const next = assertSyncValue(updater(current), 'signal.update');
+                node.write(next);
+            },
+            enumerable: false,
+        },
+    });
+    return base;
+}
+
+export function computed<T>(compute: SyncFn<T>, options?: SignalOptions<T>): Computed<T> {
+    const node = new ComputedNode<T>(compute, options);
+    const base = attachReadonlyMethods(
+        () => node.read(),
+        () => node.peek(),
+        () => {
+            node.refresh();
+            return node.version;
+        },
+    ) as Computed<T>;
+    Object.defineProperty(base, 'isComputed', { value: true, enumerable: false });
+    return base;
+}
+
+export function effect<R extends void | EffectCleanup = void>(
+    fn: EffectFn<R> & ((onCleanup: EffectCleanupRegistrar) => R & DisallowAsyncEffectReturn<R>),
+    scope?: ScopeContract,
+): EffectHandle {
+    if (scope && scope.disposed) {
+        throw new ForgeError('FORGE_SCOPE_DISPOSED', `Cannot create effect on disposed Scope "${scope.label}"`);
+    }
+    const node = new EffectNode(fn as (onCleanup: EffectCleanupRegistrar) => unknown, scope);
+    try {
+        node.execute();
+        flushEffects();
+    } catch (error) {
+        node.dispose();
+        throw error;
+    }
+    return node;
+}
+
+export function batch<R>(fn: SyncFn<R>): R {
+    assertSyncFunction(fn, 'batch');
+    batchDepth++;
+    let result!: R;
+    try {
+        result = assertSyncValue(fn(), 'batch') as R;
+    } finally {
+        batchDepth--;
+        if (batchDepth === 0) {
+            flushEffects();
+        }
+    }
+    return result;
+}

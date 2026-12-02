@@ -1,0 +1,14 @@
+{
+  "ver": "1.2.0",
+  "importer": "directory",
+  "imported": true,
+  "uuid": "2f7d71e3-03e2-4f11-ada8-4a61abfad9c7",
+  "files": [],
+  "subMetas": {},
+  "userData": {
+    "isBundle": true,
+    "bundleName": "code-battle",
+    "priority": 3,
+    "bundleConfigID": "forge-code"
+  }
+}

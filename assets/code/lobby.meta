@@ -1,0 +1,14 @@
+{
+  "ver": "1.2.0",
+  "importer": "directory",
+  "imported": true,
+  "uuid": "ab9fb1cd-dca8-45f7-ae47-e777c17e7a31",
+  "files": [],
+  "subMetas": {},
+  "userData": {
+    "isBundle": true,
+    "bundleName": "code-lobby",
+    "priority": 2,
+    "bundleConfigID": "forge-code"
+  }
+}

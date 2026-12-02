@@ -1,0 +1,33 @@
+---
+name: forge-cocos-mcp
+description: "Inspect and edit Cocos Creator 3.8.8 scenes, prefabs, AssetDB assets, UI layouts, sprites, labels, previews, and calibrated screenshots through local Funplay Cocos MCP within Forge Next boundaries. Use when moving/deleting assets, inspecting Creator state, or editing live nodes."
+---
+
+# Cocos Creator 3.8.8 & Funplay MCP Workflow (Forge Next)
+
+## 1. Always Verify the Active Editor Project First
+
+- Use the workspace CLI `npm run mcp -- <tool> '<json>'` (`node tools/forge/mcp.mjs`), which verifies `projectPath` matches `E:\YZForge\YZForge-Cocos` before executing any RPC.
+- Never hand-edit `.scene`, `.prefab`, or existing `.meta` files as raw text.
+- Move or delete assets in `assets/` via Creator AssetDB (`Editor.Message.request('asset-db', 'move-asset' | 'delete-asset', ...)` in `execute_javascript` with `context="editor"`), then refresh `db://assets`.
+
+## 2. Operating Loop
+
+1. **Inspect before mutating**:
+   - Check `npm run mcp -- call get_editor_state '{}'` or `get_project_info`.
+   - Resolve real UUIDs and `db://assets/...` URLs before mutating scene/prefab nodes.
+2. **Edit in the right context**:
+   - Edit TypeScript, JSON configs, and `.ui.json` blueprints with workspace file tools, run `npm run generate` when schemas/configs change, refresh `db://assets` via MCP, and run `npm run check` + `npm run typecheck`.
+   - Use `execute_javascript` with `context="scene"` for live scene/prefab hierarchy updates, and `context="editor"` for `Editor.Message.request('asset-db', ...)`.
+   - Construct fresh `new cc.Node()` instances when adding children inside a Prefab—never `cc.instantiate()` an edited sibling inside the same Prefab.
+3. **Single-owner UI layout & safe-area baseline**:
+   - Design resolution (`settings/v2/packages/project.json`) is **1920×1080**, `fitWidth=false`, `fitHeight=true`.
+   - Assign **one owner** per transform property: keep root full-screen (`forgeMaskHost`) and animate an inner `node_panel` / `node_content` child (`forgePanel` / `forgeContent`).
+   - Use `@forge/runtime` safe-area utilities (`excludeMenuCapsule`, `computeSymmetricSafeRect`, `computeCenteredPanelRect`, `fitHudTopRow`) for WeChat/Douyin capsule & notch adaptation.
+4. **Validate**:
+   - Check `get_recent_logs` and run `npm run verify` before finishing.
+
+## 3. Conditional References
+
+- For `Widget` / `Layout` / `ScrollView` / `Mask`, 9-slice `SpriteFrame` trim rules, and label overflow: read [ui-layout-and-assets.md](references/ui-layout-and-assets.md).
+- For AssetDB readiness and calibrated preview input: read [preview-input-and-readiness.md](references/preview-input-and-readiness.md).

@@ -1,0 +1,27 @@
+{
+  "extends": "./temp/tsconfig.cocos.json",
+  "compilerOptions": {
+    "strict": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "target": "ES2020",
+    "lib": ["ES2020", "DOM"],
+    "skipLibCheck": true,
+    "paths": {
+      "@forge/contracts": ["./assets/forge/contracts.ts"],
+      "@forge/core": ["./assets/forge/core/index.ts"],
+      "@forge/runtime": ["./assets/forge/runtime/index.ts"],
+      "@forge/runtime/cocos-bridge": ["./assets/forge/runtime/cocos-bridge.ts"],
+      "@forge/runtime/forge-component": ["./assets/forge/runtime/forge-component.ts"],
+      "@forge/kits/simulation": ["./assets/forge/kits/simulation/index.ts"],
+      "@code/shared/contracts/app-contract": ["./assets/code/shared/contracts/app-contract.ts"],
+      "@code/shared/contracts/lobby-contract": ["./assets/code/shared/contracts/lobby-contract.ts"],
+      "@code/shared/contracts/battle-contract": ["./assets/code/shared/contracts/battle-contract.ts"],
+      "@code/shared/contracts/cfg/schema": ["./assets/code/shared/contracts/cfg/schema.ts"],
+      "@forge/*": ["./assets/forge/*"],
+      "@code/*": ["./assets/code/*"]
+    }
+  },
+  "include": ["assets/**/*.ts"],
+  "exclude": ["node_modules", "temp", "library", "build", "extensions", "tests"]
+}

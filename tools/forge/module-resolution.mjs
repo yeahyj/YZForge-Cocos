@@ -1,0 +1,162 @@
+import { readFile, stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import ts from 'typescript';
+import { createDiagnostic } from './diagnostics.mjs';
+
+export function extractImports(filePath, sourceText) {
+    const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+    const edges = [];
+
+    const record = (node, specNode, isTypeOnly, eager = true) => {
+        if (!specNode || !ts.isStringLiteralLike(specNode)) return;
+        const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        edges.push({
+            spec: specNode.text,
+            typeOnly: Boolean(isTypeOnly),
+            eager,
+            line: pos.line + 1,
+            column: pos.character + 1,
+        });
+    };
+
+    const visit = (node) => {
+        if (ts.isImportDeclaration(node) && node.moduleSpecifier) {
+            const clause = node.importClause;
+            const onlyTypes =
+                Boolean(clause?.isTypeOnly) ||
+                (!clause?.name &&
+                    clause?.namedBindings &&
+                    ts.isNamedImports(clause.namedBindings) &&
+                    clause.namedBindings.elements.length > 0 &&
+                    clause.namedBindings.elements.every((el) => el.isTypeOnly));
+            record(node, node.moduleSpecifier, onlyTypes);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+            const onlyTypes =
+                Boolean(node.isTypeOnly) ||
+                (node.exportClause &&
+                    ts.isNamedExports(node.exportClause) &&
+                    node.exportClause.elements.length > 0 &&
+                    node.exportClause.elements.every((el) => el.isTypeOnly));
+            record(node, node.moduleSpecifier, onlyTypes);
+        } else if (
+            ts.isCallExpression(node) &&
+            (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+                (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+        ) {
+            record(node, node.arguments[0], false, false);
+        }
+        ts.forEachChild(node, visit);
+    };
+
+    visit(sf);
+    return edges;
+}
+
+export async function readProjectAliases(root, diagnostics) {
+    // 1. Verify import-map.json <-> tsconfig.json <-> settings/v2/packages/project.json parity
+    const tsconfigPath = resolve(root, 'tsconfig.json');
+    const importMapPath = resolve(root, 'import-map.json');
+    const cocosProjectPath = resolve(root, 'settings/v2/packages/project.json');
+
+    let tsPaths = {};
+    let importMap = {};
+    try {
+        const tsconfigRaw = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+        tsPaths = tsconfigRaw.config?.compilerOptions?.paths ?? {};
+    } catch {
+        diagnostics.push(
+            createDiagnostic('FORGE_TSCONFIG_MISSING', 'Cannot read tsconfig.json', { root, file: tsconfigPath }),
+        );
+    }
+
+    try {
+        const parsedImportMap = JSON.parse(await readFile(importMapPath, 'utf8'));
+        importMap = parsedImportMap?.imports ?? {};
+    } catch {
+        diagnostics.push(
+            createDiagnostic('FORGE_IMPORT_MAP_MISSING', 'Missing or invalid import-map.json at project root', {
+                root,
+                file: importMapPath,
+                hint: 'Create import-map.json mirroring tsconfig.json paths for Cocos Creator 3.8.',
+            }),
+        );
+    }
+
+    try {
+        const cocosProject = JSON.parse(await readFile(cocosProjectPath, 'utf8'));
+        if (cocosProject?.script?.importMap !== 'project://import-map.json') {
+            diagnostics.push(
+                createDiagnostic(
+                    'FORGE_COCOS_IMPORT_MAP_UNLINKED',
+                    'settings/v2/packages/project.json must set script.importMap to "project://import-map.json"',
+                    {
+                        root,
+                        file: cocosProjectPath,
+                        hint: 'Set "script": { "importMap": "project://import-map.json" } in settings/v2/packages/project.json.',
+                    },
+                ),
+            );
+        }
+    } catch {
+        // Optional in minimal standalone fixtures if settings/ is absent
+    }
+
+    for (const [tsKey, targets] of Object.entries(tsPaths)) {
+        if (tsKey.startsWith('db://')) continue;
+        const firstTarget = Array.isArray(targets) ? targets[0] : '';
+        if (tsKey.endsWith('/*')) {
+            const mapKey = tsKey.slice(0, -1);
+            const expectedTarget = firstTarget.slice(0, -1);
+            if (importMap[mapKey] !== expectedTarget) {
+                diagnostics.push(
+                    createDiagnostic(
+                        'FORGE_ALIAS_MISMATCH',
+                        `tsconfig path "${tsKey}" -> "${firstTarget}" is not mirrored as "${mapKey}" -> "${expectedTarget}" in import-map.json`,
+                        {
+                            root,
+                            file: importMapPath,
+                            hint: 'Keep trailing-slash directory prefixes identical between tsconfig.json and import-map.json.',
+                        },
+                    ),
+                );
+            }
+        } else if (importMap[tsKey] !== firstTarget) {
+            diagnostics.push(
+                createDiagnostic(
+                    'FORGE_ALIAS_MISMATCH',
+                    `tsconfig exact alias "${tsKey}" -> "${firstTarget}" does not match import-map.json ("${String(importMap[tsKey])}")`,
+                    { root, file: importMapPath },
+                ),
+            );
+        }
+    }
+
+    for (const [key, mapped] of Object.entries(importMap)) {
+        const tsKey = key.endsWith('/') ? key + '*' : key;
+        const targets = tsPaths[tsKey];
+        const target = key.endsWith('/') ? mapped + '*' : mapped;
+        if (!Array.isArray(targets) || targets.length !== 1 || targets[0] !== target) {
+            diagnostics.push(
+                createDiagnostic('FORGE_ALIAS_MISMATCH', `Import "${key}" is not mirrored in tsconfig.`, {
+                    root,
+                    file: importMapPath,
+                }),
+            );
+        }
+        if (
+            !key.endsWith('/') &&
+            (typeof mapped !== 'string' ||
+                !mapped.endsWith('.ts') ||
+                !(await stat(resolve(root, mapped)).catch(() => null))?.isFile())
+        ) {
+            diagnostics.push(
+                createDiagnostic('FORGE_ALIAS_TARGET_INVALID', `Import "${key}" must name an existing .ts file.`, {
+                    root,
+                    file: importMapPath,
+                }),
+            );
+        }
+    }
+
+    return { tsconfigPath, importMap };
+}

@@ -1,0 +1,9 @@
+[
+  {
+    "id": "plum",
+    "name": "青梅",
+    "growMs": 1200,
+    "goldPerFruit": 10,
+    "yieldCount": 3
+  }
+]

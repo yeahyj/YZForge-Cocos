@@ -1,0 +1,23 @@
+{
+  "assets/res/lobby/prefabs/LobbyHomePage.prefab": {
+    "lobby.LobbyHomePage": {
+      "forgeContent": "node_content",
+      "forgeMaskHost": "",
+      "forgePanel": "node_content"
+    }
+  },
+  "assets/res/lobby/prefabs/LobbyShopPopup.prefab": {
+    "lobby.LobbyShopPopup": {
+      "forgeContent": "node_panel",
+      "forgeMaskHost": "",
+      "forgePanel": "node_panel"
+    }
+  },
+  "assets/res/battle/prefabs/BattleStagePage.prefab": {
+    "battle.BattleStagePage": {
+      "forgeContent": "node_content",
+      "forgeMaskHost": "",
+      "forgePanel": "node_content"
+    }
+  }
+}
