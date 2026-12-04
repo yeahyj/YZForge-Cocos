@@ -37,9 +37,29 @@ function requiredBindings(file, source) {
     return bindings;
 }
 
-function auditAuthoredAccess(root, file, source) {
+function auditAuthoredAccess(root, file, tree) {
     const diagnostics = [];
-    const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+    const engineNamespaces = new Set();
+    const report = (name) => {
+        const { line, character } = tree.getLineAndCharacterOfPosition(name.getStart(tree));
+        diagnostics.push(
+            createDiagnostic(
+                'FORGE_BINDING_UNTYPED',
+                'Use a generated binding for authored children or an explicit runtime slot for dynamic children',
+                { root, file, line: line + 1, column: character + 1 },
+            ),
+        );
+    };
+    for (const declaration of tree.statements) {
+        if (!ts.isImportDeclaration(declaration) || declaration.moduleSpecifier.text !== 'cc') continue;
+        const bindings = declaration.importClause?.namedBindings;
+        if (!bindings) continue;
+        if (ts.isNamespaceImport(bindings)) engineNamespaces.add(bindings.name.text);
+        else
+            for (const imported of bindings.elements) {
+                if ((imported.propertyName ?? imported.name).text === 'find') report(imported.name);
+            }
+    }
     const methods = new Set([
         'getChildByName',
         'getChildByPath',
@@ -52,16 +72,14 @@ function auditAuthoredAccess(root, file, source) {
         const name =
             callee &&
             (ts.isPropertyAccessExpression(callee) ? callee.name : ts.isIdentifier(callee) ? callee : undefined);
-        if (name && (methods.has(name.text) || name.text === 'lobbyNode' || name.text === 'lobbyText')) {
-            const { line, character } = tree.getLineAndCharacterOfPosition(name.getStart(tree));
-            diagnostics.push(
-                createDiagnostic(
-                    'FORGE_BINDING_UNTYPED',
-                    'Use a generated binding for authored children or an explicit runtime slot for dynamic children',
-                    { root, file, line: line + 1, column: character + 1 },
-                ),
-            );
-        }
+        if (name && (methods.has(name.text) || name.text === 'lobbyNode' || name.text === 'lobbyText')) report(name);
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            node.name.text === 'find' &&
+            ts.isIdentifier(node.expression) &&
+            engineNamespaces.has(node.expression.text)
+        )
+            report(node.name);
         ts.forEachChild(node, visit);
     }
     visit(tree);
@@ -96,18 +114,12 @@ export async function auditGameBindings(root, manifest) {
     for await (const path of glob(manifest.scripts, { cwd: root })) {
         const file = resolve(root, path);
         const source = await readFile(file, 'utf8');
-        if (
-            manifest.schema &&
-            !generatedSources.has(toPosixPath(path)) &&
-            /\b(?:getChildByName|getChildByPath|resolveBoundNode|resolveBoundComponent|resolveOptionalNode)\s*\(/.test(
-                source,
-            )
-        ) {
-            diagnostics.push(...auditAuthoredAccess(root, file, source));
+        const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+        if (manifest.schema && !generatedSources.has(toPosixPath(path))) {
+            diagnostics.push(...auditAuthoredAccess(root, file, tree));
         }
         if (!source.includes('@ccclass(')) continue;
         const uuid = JSON.parse(await readFile(file + '.meta', 'utf8')).uuid;
-        const tree = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
         const registered = tree.statements.find(
             (n) =>
                 ts.isClassDeclaration(n) &&

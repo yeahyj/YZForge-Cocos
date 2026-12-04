@@ -126,6 +126,17 @@ export class ForgeView<P = void, R = void> extends ForgeComponent implements Man
         /* Overridden by concrete Page / Popup / Overlay classes */
     }
 
+    protected bindClick(button: Button, handler: () => void): void {
+        const session = this.session;
+        const click = () => {
+            if (!session.isInputLocked()) handler();
+        };
+        button.node.on(Button.EventType.CLICK, click);
+        session.scope.onDispose(() => {
+            if (button.node.isValid) button.node.off(Button.EventType.CLICK, click);
+        });
+    }
+
     protected onViewTick(_dt: number, _session: ViewSessionHandle<P, R>): void {
         /* Optional per-frame tick automatically disposed with `session.scope` */
     }

@@ -1,4 +1,4 @@
-import { _decorator, Button } from 'cc';
+import { _decorator } from 'cc';
 import type { ViewSessionHandle } from '@forge/contracts';
 import { effect, forgeInvariant } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
@@ -40,23 +40,13 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void> {
             this.btnBuyPack.interactable = vm.canBuyPack();
         }, session.scope);
 
-        const bindClick = (btn: Button, handler: () => void) => {
-            const wrapped = () => {
-                if (!session.isInputLocked()) handler();
-            };
-            btn.node.on(Button.EventType.CLICK, wrapped);
-            session.scope.onDispose(() => {
-                if (btn.node.isValid) btn.node.off(Button.EventType.CLICK, wrapped);
-            });
-        };
-
-        bindClick(this.btnClaimFree, () => {
+        this.bindClick(this.btnClaimFree, () => {
             toasts.show(vm.claimFree().toast);
         });
-        bindClick(this.btnBuyPack, () => {
+        this.bindClick(this.btnBuyPack, () => {
             toasts.show(vm.buyPack().toast);
         });
-        bindClick(this.btnClose, () => {
+        this.bindClick(this.btnClose, () => {
             void session.finish();
         });
     }

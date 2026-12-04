@@ -20,7 +20,7 @@
 1. **禁止无状态 `*Service` 透传壳**：`ViewModel` 直接构造注入所需的 `Signal Store`（如 `AccountStore`）与 Luban 表实例（如 `TbShopItems` / `TbCrops`），严禁为了“分层仪式感”在 Store 外再包一层纯转发的 `*Service` 类。
 2. **禁止 `import * as` 过程式碎文件**：状态与修改方法内聚在同一个高内聚 `Store` 或领域会话类（如 `OrchardSimSession`）中；单文件上限 500 行，仅在出现独立子职责时按子模块拆分，严禁把一个 150 行类拆成 `*-state.ts` + `*-ops.ts` 过程式函数袋。
 3. **统一单一 Luban 配表管线**：
-   - 配表源文件唯一入口为 `luban/`（`luban.conf`、`Defines/*.xml`、`Data/__tables__.xlsx` 与业务 `.xlsx` 表），严禁手改生成的 `assets/code/shared/contracts/cfg/schema.ts` 或 `assets/res/**/config/*.json`。
+   - 业务配置表统一放在 `config-tables/`，Excel 页签用业务名称。在 `project-settings/luban/__tables__.xlsx` 注册新表，`input` 填写相对 `config-tables/` 的路径，`full_name` 供代码和 CLI 使用。`project-settings/luban/` 维护导表配置与类型定义。生成的 `assets/code/shared/contracts/cfg/schema.ts` 和 `assets/res/**/config/*.json` 由 Luban 更新。
    - 运行期按需使用 `@forge/runtime` 的 `acquireLubanTable(assets, key, TbXxx, scope)`（单表分包懒加载，避免阻塞首屏）或 `acquireLubanTables(assets, map, Tables, scope)`（多表并行加载并自动执行跨表 `_ref` 引用绑定）。
 4. **禁止重复防御校验（只在外部输入边界校验一次）**：
    - 本地磁盘存档（`PersistKey.validate` / `openLedger.validateState`）、网络响应、Luban 导表期（`--strict`）与 JSON 资产加载边界（`unwrapLubanJson`）在**进入系统的边界做一次校验**。

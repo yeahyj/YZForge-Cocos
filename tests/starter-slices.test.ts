@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import type { StorageBackend } from '@forge/contracts';
-import { parseLubanTable } from '@forge/core';
+import { createStopwatch, parseLubanTable, Scope, SystemClockDriver } from '@forge/core';
 import { TbCrops, TbShopItems } from '@code/shared/contracts/cfg/schema';
 import { AccountStore } from '../assets/code/lobby/account/AccountStore';
 import { LobbyHomeViewModel } from '../assets/code/lobby/home/LobbyHomeViewModel';
@@ -68,13 +68,13 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
         const account = new AccountStore(disk);
         const homeVm = new LobbyHomeViewModel(account);
         const cropsTable = parseLubanTable(TbCrops, await loadLubanJson('assets/res/battle/config/crops.json'));
-        const stageVm = new BattleStageViewModel(cropsTable, 1);
+        const stageVm = new BattleStageViewModel(cropsTable, homeVm.startBattle(1));
 
         assert.equal(stageVm.canHarvest(), false);
         assert.equal(stageVm.harvest(), false);
 
         // Advance simulation past travel (1.0s) and plum growMs (1.2s)
-        stageVm.tick(1.5);
+        stageVm.advanceTo(1500);
         assert.equal(stageVm.canHarvest(), true);
         assert.equal(stageVm.harvest(), true);
 
@@ -86,5 +86,53 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
         assert.ok(toast && toast.includes('+30'));
         assert.equal(account.gold(), 80);
         assert.equal(homeVm.walletSummary(), '金币: 80   钻石: 0');
+        assert.equal(homeVm.applyBattleResult(stageVm.buildResult()), null);
+        const reopened = new LobbyHomeViewModel(new AccountStore(disk));
+        assert.equal(reopened.applyBattleResult(result), null);
+        assert.equal(reopened.walletSummary(), '金币: 80   钻石: 0');
+        assert.notEqual(reopened.startBattle(1).runId, result.runId);
+    });
+
+    it('distinguishes new purchases after restarting from retries of the same order', async () => {
+        const disk = createMemoryStorage();
+        const table = parseLubanTable(TbShopItems, await loadLubanJson('assets/res/lobby/config/shop-items.json'));
+        const first = new AccountStore(disk);
+        first.settleBattleReward(first.reserveActionId(), 30);
+        const orderId = first.reserveActionId();
+        assert.equal(new LobbyShopViewModel(first, table).buyPack(orderId).ok, true);
+        const reopened = new AccountStore(disk);
+        const shop = new LobbyShopViewModel(reopened, table);
+        assert.equal(shop.buyPack().ok, true);
+        assert.deepEqual([reopened.gold(), reopened.diamonds()], [20, 100]);
+        assert.equal(shop.buyPack(orderId).toast, '这笔兑换已到账');
+        assert.equal(shop.buyPack().ok, false);
+        assert.deepEqual([reopened.gold(), reopened.diamonds()], [20, 100]);
+        assert.notEqual(first.reserveActionId(), reopened.reserveActionId());
+    });
+
+    it('ripens by foreground time at both 10 and 60 FPS and pauses in the background', async () => {
+        const table = parseLubanTable(TbCrops, await loadLubanJson('assets/res/battle/config/crops.json'));
+        for (const fps of [10, 60]) {
+            let now = 0;
+            const clock = new SystemClockDriver(false, () => now);
+            const scope = new Scope('stage');
+            const elapsed = createStopwatch(clock, scope);
+            const stage = new BattleStageViewModel(table, { stageId: 1, runId: 1 });
+            for (let frame = 1; frame <= fps; frame++) {
+                now = (frame * 1000) / fps;
+                stage.advanceTo(elapsed());
+            }
+            clock.setBackground(true);
+            now += 30000;
+            clock.setBackground(false);
+            stage.advanceTo(elapsed());
+            assert.equal(stage.canHarvest(), false);
+            for (let frame = 1; frame <= fps; frame++) {
+                now = 31000 + (frame * 1000) / fps;
+                stage.advanceTo(elapsed());
+            }
+            assert.equal(stage.canHarvest(), true);
+            scope.dispose();
+        }
     });
 });

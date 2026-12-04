@@ -6,15 +6,13 @@ import {
     ForgeError,
     PersistStore,
     Scope,
-    SecondTicker,
     createMiniGameStorageBackend,
     type MiniGameStorageApi,
 } from '@forge/core';
-import { AndroidBackRouter, AssetCache, AudioEngine, RedDotEngine, ToastQueue, UIManager } from '@forge/runtime';
+import { AndroidBackRouter, AssetCache, RedDotEngine, ToastQueue, UIManager } from '@forge/runtime';
 import {
     bindCocosAndroidBackKey,
     createCocosAssetDriver,
-    createCocosAudioBackend,
     createCocosClockDriver,
     createCocosNodeHost,
     loadCocosCodeBundleEntry,
@@ -85,11 +83,8 @@ export class GameRoot extends ForgeComponent {
         const host = createCocosNodeHost();
         const clock = createCocosClockDriver(rootScope);
         const calendarClock = rootScope.own(new CalendarClock(clock));
-        const secondTicker = rootScope.own(new SecondTicker(clock, () => calendarClock.nowMs()));
         const assets = rootScope.own(new AssetCache(createCocosAssetDriver()));
         const ui = rootScope.own(new UIManager<Node>({ rootNode: uiRoot, host, assets, clock }));
-        const audioBackend = rootScope.own(createCocosAudioBackend(this.node, 12));
-        const audio = rootScope.own(new AudioEngine({ backend: audioBackend, assets, clock }));
         const redDots = rootScope.own(new RedDotEngine<Node>(host));
         const storageBackend = resolveStorageBackend();
         const persist = rootScope.own(
@@ -150,11 +145,9 @@ export class GameRoot extends ForgeComponent {
             rootScope,
             ui,
             assets,
-            audio,
             redDots,
             clock,
             calendarClock,
-            secondTicker,
             storageBackend,
             persist,
             toasts,
@@ -179,9 +172,10 @@ export class GameRoot extends ForgeComponent {
         rootScope.own(ui.registerBundleLoader('lobby.', () => installOnce(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS)));
         rootScope.own(ui.registerBundleLoader('battle.', () => installOnce(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS)));
 
-        void ui.open(LobbyHomePageKey, undefined, { owner: rootScope }).catch((err: unknown) => {
-            if (!rootScope.disposed) {
-                console.error('[GameRoot] Failed to open LobbyHomePage', err);
+        void ui.open(LobbyHomePageKey, undefined, { owner: rootScope }).then((result) => {
+            if (result.status === 'failed' && !rootScope.disposed) {
+                console.error('[GameRoot] Failed to open LobbyHomePage', result.error);
+                toasts.show('主界面加载失败，请重新进入');
             }
         });
     }

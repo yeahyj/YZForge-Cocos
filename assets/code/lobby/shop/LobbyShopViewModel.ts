@@ -51,8 +51,14 @@ export class LobbyShopViewModel {
             : { ok: false, toast: '今日免费补给已领取' };
     }
 
-    buyPack(): ShopActionFeedback {
-        const res = this.account.buyWithGold(this.packRow.id, this.packRow.costGold, this.packRow.rewardDiamonds);
+    buyPack(orderId = this.account.reserveActionId()): ShopActionFeedback {
+        const res = this.account.buyWithGold(
+            orderId,
+            this.packRow.id,
+            this.packRow.costGold,
+            this.packRow.rewardDiamonds,
+        );
+        if (res === 'already-purchased') return { ok: false, toast: '这笔兑换已到账' };
         return res === 'purchased'
             ? { ok: true, toast: `兑换成功 +${this.packRow.rewardDiamonds} 钻石` }
             : { ok: false, toast: '金币不足，先去果园收获果实吧' };

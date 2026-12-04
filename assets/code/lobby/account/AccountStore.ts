@@ -1,5 +1,5 @@
 import type { PersistKey, PersistStoreContract, ReadonlySignal, StorageBackend } from '@forge/contracts';
-import { TransactionalPersistStore, computed, forgeInvariant, signal } from '@forge/core';
+import { ForgeError, TransactionalPersistStore, computed, forgeInvariant, signal } from '@forge/core';
 
 export interface WalletLedgerState {
     readonly gold: number;
@@ -21,6 +21,13 @@ const DailyFreeDayKey: PersistKey<string> = {
     validate: (v): v is string => typeof v === 'string',
 };
 
+const ActionSequenceKey: PersistKey<number> = {
+    id: 'account.action_sequence',
+    version: 1,
+    defaultValue: () => 0,
+    validate: isNonNegInt,
+};
+
 /**
  * Canonical Signal Store backed by `TransactionalPersistStore` + `ReceiptStore`.
  * - Economy balances (`gold`, `diamonds`) commit atomically with idempotent receipt records.
@@ -30,9 +37,7 @@ const DailyFreeDayKey: PersistKey<string> = {
 export class AccountStore {
     private readonly txStore: TransactionalPersistStore;
     private readonly ledger;
-    private readonly walletSig;
     private readonly freeDaySig;
-    private seq = 0;
 
     readonly gold: ReadonlySignal<number>;
     readonly diamonds: ReadonlySignal<number>;
@@ -49,10 +54,17 @@ export class AccountStore {
             initialState: () => ({ gold: 50, diamonds: 0 }),
             validateState: validWalletState,
         });
-        this.walletSig = signal(this.ledger.getState());
         this.freeDaySig = signal(this.txStore.get(DailyFreeDayKey));
-        this.gold = computed(() => this.walletSig().gold);
-        this.diamonds = computed(() => this.walletSig().diamonds);
+        this.gold = computed(() => this.ledger.state().gold);
+        this.diamonds = computed(() => this.ledger.state().diamonds);
+    }
+
+    reserveActionId(): number {
+        return this.txStore.transaction(() => {
+            const next = this.txStore.get(ActionSequenceKey) + 1;
+            this.txStore.set(ActionSequenceKey, next);
+            return next;
+        });
     }
 
     canClaimDailyFree(): boolean {
@@ -77,58 +89,52 @@ export class AccountStore {
                     diamonds: state.diamonds + rewardDiamonds,
                 }),
             },
-            (nextWallet) => {
+            () => {
                 this.txStore.set(DailyFreeDayKey, today);
-                this.walletSig.set(nextWallet);
                 this.freeDaySig.set(today);
             },
         );
         return outcome.status === 'committed' ? 'claimed' : 'already-claimed';
     }
 
-    buyWithGold(itemId: string, costGold: number, rewardDiamonds: number): 'purchased' | 'insufficient-gold' {
+    buyWithGold(
+        orderId: number,
+        itemId: string,
+        costGold: number,
+        rewardDiamonds: number,
+    ): 'purchased' | 'already-purchased' | 'insufficient-gold' {
         forgeInvariant(isNonNegInt(costGold) && isNonNegInt(rewardDiamonds), 'SHOP_PRICE_INVALID', 'Invalid shop cost');
-        if (this.walletSig.peek().gold < costGold) return 'insufficient-gold';
-
-        const orderId = `shop_gold:${itemId}:${++this.seq}`;
-        this.txStore.commitReceipt(
-            this.ledger,
-            {
-                orderId,
+        try {
+            const outcome = this.txStore.commitReceipt(this.ledger, {
+                orderId: `shop.gold:${orderId}`,
                 channel: 'shop.gold',
                 productId: itemId,
                 payload: { costGold, rewardDiamonds },
-                applyState: (state) => ({
-                    gold: state.gold - costGold,
-                    diamonds: state.diamonds + rewardDiamonds,
-                }),
-            },
-            (nextWallet) => {
-                this.walletSig.set(nextWallet);
-            },
-        );
-        return 'purchased';
+                applyState: (state) => {
+                    if (state.gold < costGold) throw new ForgeError('SHOP_INSUFFICIENT_GOLD', 'Insufficient gold');
+                    return { gold: state.gold - costGold, diamonds: state.diamonds + rewardDiamonds };
+                },
+            });
+            return outcome.status === 'committed' ? 'purchased' : 'already-purchased';
+        } catch (error) {
+            if (error instanceof ForgeError && error.code === 'SHOP_INSUFFICIENT_GOLD') return 'insufficient-gold';
+            throw error;
+        }
     }
 
-    settleBattleReward(receiptId: string, earnedGold: number): boolean {
-        forgeInvariant(receiptId.length > 0 && isNonNegInt(earnedGold), 'BATTLE_REWARD_INVALID', 'Invalid settlement');
+    settleBattleReward(runId: number, earnedGold: number): boolean {
+        forgeInvariant(isNonNegInt(earnedGold), 'BATTLE_REWARD_INVALID', 'Invalid settlement');
         if (earnedGold === 0) return false;
-        const outcome = this.txStore.commitReceipt(
-            this.ledger,
-            {
-                orderId: `battle:${receiptId}`,
-                channel: 'battle',
-                productId: 'stage_clear',
-                payload: earnedGold,
-                applyState: (state) => ({
-                    ...state,
-                    gold: state.gold + earnedGold,
-                }),
-            },
-            (nextWallet) => {
-                this.walletSig.set(nextWallet);
-            },
-        );
+        const outcome = this.txStore.commitReceipt(this.ledger, {
+            orderId: `battle:${runId}`,
+            channel: 'battle',
+            productId: 'stage_clear',
+            payload: earnedGold,
+            applyState: (state) => ({
+                ...state,
+                gold: state.gold + earnedGold,
+            }),
+        });
         return outcome.status === 'committed';
     }
 }

@@ -28,5 +28,5 @@ funplay-cocos-mcp.config.json
 
 # Local portable .NET runtime & Excel lock files
 tools/luban/.dotnet/
-luban/**/~$*
+~$*.xlsx
 

@@ -1,6 +1,5 @@
 import { _decorator, type Node } from 'cc';
-import { computed } from '@forge/core';
-import { acquireLubanTable } from '@forge/runtime';
+import { computed, parseLubanTable } from '@forge/core';
 import { createCocosPrefabViewFactory } from '@forge/runtime/cocos-bridge';
 import type { FeatureBundleInstallContext, FeatureBundleInstaller } from '@code/shared/contracts/app-contract';
 import { TbShopItems } from '@code/shared/contracts/cfg/schema';
@@ -19,15 +18,12 @@ const { ccclass } = _decorator;
 
 /**
  * Coarse `code-lobby` Bundle Entry.
- * Loads Lobby Luban tables on `rootScope`, registers stores, RedDot signals, and ViewDescriptors.
+ * Registers the account and both views. Each view declares its assets at the point of use.
  */
 @ccclass(LOBBY_ENTRY_CLASS)
 export class LobbyModuleEntry implements FeatureBundleInstaller<Node> {
-    async install(ctx: FeatureBundleInstallContext<Node>): Promise<void> {
+    install(ctx: FeatureBundleInstallContext<Node>): void {
         const { rootScope, ui, assets, redDots, calendarClock, storageBackend, persist, toasts } = ctx;
-
-        const shopTable = await acquireLubanTable(assets, LobbyAssets.shopItemsTable, TbShopItems, rootScope);
-        if (rootScope.disposed) return;
 
         const account = new AccountStore(storageBackend, persist, () => calendarClock.dayKey());
 
@@ -51,17 +47,22 @@ export class LobbyModuleEntry implements FeatureBundleInstaller<Node> {
 
         const shopFactory = createCocosPrefabViewFactory<void, void, LobbyShopPopup>(LobbyShopPopup, {
             popupTransition: true,
-            onCreated: (view) => {
-                view.attachDeps({ account, shopTable, toasts });
-            },
         });
         rootScope.own(
             ui.register({
                 key: LobbyShopPopupKey,
                 prefab: LobbyAssets.shopPrefab,
+                preloadAssets: [LobbyAssets.shopItemsTable],
                 modal: true,
                 cachePolicy: 'keepOne',
-                createView: (prefab) => shopFactory(prefab),
+                createView: (prefab) => {
+                    const shopTable = parseLubanTable(
+                        TbShopItems,
+                        assets.getSync(LobbyAssets.shopItemsTable),
+                        LobbyAssets.shopItemsTable.id,
+                    );
+                    return shopFactory(prefab).attachDeps({ account, shopTable, toasts });
+                },
             }),
         );
     }

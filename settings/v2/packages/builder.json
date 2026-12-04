@@ -1,3 +1,31 @@
 {
-  "__version__": "1.3.9"
+  "__version__": "1.3.9",
+  "bundleConfig": {
+    "custom": {
+      "forge-code": {
+        "displayName": "Forge code",
+        "configs": {
+          "miniGame": {
+            "configMode": "auto",
+            "preferredOptions": { "compressionType": "subpackage", "isRemote": false },
+            "fallbackOptions": { "compressionType": "merge_dep", "isRemote": false }
+          },
+          "native": { "configMode": "fallback", "fallbackOptions": { "compressionType": "merge_dep", "isRemote": false } },
+          "web": { "configMode": "fallback", "fallbackOptions": { "compressionType": "merge_dep", "isRemote": false } }
+        }
+      },
+      "forge-resources": {
+        "displayName": "Forge resources",
+        "configs": {
+          "miniGame": {
+            "configMode": "auto",
+            "preferredOptions": { "compressionType": "subpackage", "isRemote": false },
+            "fallbackOptions": { "compressionType": "merge_dep", "isRemote": false }
+          },
+          "native": { "configMode": "fallback", "fallbackOptions": { "compressionType": "merge_dep", "isRemote": false } },
+          "web": { "configMode": "fallback", "fallbackOptions": { "compressionType": "merge_dep", "isRemote": false } }
+        }
+      }
+    }
+  }
 }

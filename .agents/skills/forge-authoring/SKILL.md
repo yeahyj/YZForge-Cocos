@@ -17,24 +17,26 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, Forg
 
 ## 2. Forge & Luban CLI Commands (`npm run forge -- <cmd>`)
 
-| Task                                                                                  | Command                                                                                                   |
-| :------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------- |
-| One-time setup of Luban 5.1.0 + portable .NET 8 (if missing)                          | `npm run luban:setup` (`npm run forge -- luban-setup`)                                                    |
-| Compile Luban tables (`luban/` → `schema.ts` + bundle JSONs) + generate `*Binding.ts` | `npm run generate`                                                                                        |
-| Compile Luban tables only                                                             | `npm run forge -- config` (alias: `npm run forge -- luban`)                                               |
-| Run full static architecture, Luban `--strict` check, role & binding audit            | `npm run check`                                                                                           |
-| Generate all `*Binding.ts` registered in `project-settings/view-bindings.json`        | `npm run forge -- bind`                                                                                   |
-| Generate bundle `AssetKey` manifest                                                   | `npm run forge -- asset-keys --bundleDir <dir> --bundle <bundleName> --const <ConstName> --out <path.ts>` |
-| Audit WeChat / Douyin / native build output budgets                                   | `npm run forge -- bundle-report --buildDir <buildOutputDir> --channel wechat\|douyin`                     |
+| Task                                                                                         | Command                                                                                                   |
+| :------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| One-time setup of Luban 5.1.0 + portable .NET 8 (if missing)                                 | `npm run luban:setup` (`npm run forge -- luban-setup`)                                                    |
+| Compile game tables (`config-tables/` → `schema.ts` + bundle JSONs) + generate `*Binding.ts` | `npm run generate`                                                                                        |
+| Compile Luban tables only                                                                    | `npm run forge -- config` (alias: `npm run forge -- luban`)                                               |
+| Run full static architecture, Luban `--strict` check, role & binding audit                   | `npm run check`                                                                                           |
+| Generate all `*Binding.ts` registered in `project-settings/view-bindings.json`               | `npm run forge -- bind`                                                                                   |
+| Generate bundle `AssetKey` manifest                                                          | `npm run forge -- asset-keys --bundleDir <dir> --bundle <bundleName> --const <ConstName> --out <path.ts>` |
+| Audit a completed mini game directory or native package                                      | `npm run forge -- release-check --buildDir <artifact> --channel wechat\|douyin\|android-apk\|ios-app`     |
+| Inspect a registered map row or preview a field edit                                         | `npm run forge -- table --name <table> --key <key> [--set <field> --value <value>]`                       |
 
-## 3. Adding or Updating Luban Tables (`luban/`)
+## 3. Adding or Updating Game Tables (`config-tables/`)
 
 1. **Author Excel / XML Schema**:
-   - Add a workbook in `luban/Data/<table_file>.xlsx` (row 1 `##var`, row 2 `##type`, row 3 `##group`, row 4 `##` comments) and register it in `luban/Data/__tables__.xlsx` (or `luban/Defines/*.xml`).
+   - Edit game workbooks in `config-tables/` (row 1 `##var`, row 2 `##type`, row 3 `##group`, row 4 `##` comments). Give the worksheet a descriptive name for designers. Register a new workbook in `project-settings/luban/__tables__.xlsx` using its path relative to `config-tables/`. Use its registered `full_name` in code and CLI commands. The Luban configuration and type definitions live in `project-settings/luban/`.
    - Route bundle-specific JSON outputs (such as battle-only tables) via `luban.dataRoutes` in `forge.config.json` so cold boot never downloads non-boot bundle configs.
 2. **Generate & Load**:
    - Run `npm run generate` to emit `assets/code/shared/contracts/cfg/schema.ts` and `assets/res/**/config/*.json`.
-   - In runtime bundle entries, load individual tables lazily with `acquireLubanTable(assets, AssetKey, TbXxx, scope)` or load grouped tables with `acquireLubanTables(assets, keyMap, Tables, scope)`.
+   - Declare a view's own tables in its `preloadAssets` and use `parseLubanTable(TbXxx, assets.getSync(key), key.id)` in `createView`. For other lifetimes, use `acquireLubanTable` with the owning scope or `acquireLubanTables` for cross-table references.
+   - For a keyed edit to an existing workbook, add `--write` to the preview command to apply it after Luban validation, then run `npm run generate`.
    - In ViewModels / pure Node tests, consume `TbXxx` directly (`requireLubanRow(tb, id)` / `tb.get(id)` / `tb.getDataList()`) and construct test fixtures via `parseLubanTable(TbXxx, rawJson)`.
 
 ## 4. View Roles & Typed Prefab Bindings

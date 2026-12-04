@@ -49,7 +49,7 @@ export const CHANNEL_BUDGET_PROFILES = Object.freeze({
 export async function auditBuildOutput(buildDir, options = {}) {
     const { root = process.cwd(), channel = 'wechat', budgetOverrides = {} } = options;
     const diagnostics = [];
-    const baseBudget = CHANNEL_BUDGET_PROFILES[channel] ?? CHANNEL_BUDGET_PROFILES.wechat;
+    const baseBudget = CHANNEL_BUDGET_PROFILES[channel];
     const budget = {
         ...baseBudget,
         ...budgetOverrides,
@@ -66,49 +66,62 @@ export async function auditBuildOutput(buildDir, options = {}) {
             }),
         ],
     });
+    if (!Object.hasOwn(CHANNEL_BUDGET_PROFILES, channel)) return invalid('Unknown release channel: ' + channel);
+    if (Object.values(budgetOverrides).some((limit) => !Number.isSafeInteger(limit) || limit < 0))
+        return invalid('Build budgets must be nonnegative byte counts.');
     if (typeof buildDir !== 'string' || !buildDir.trim()) return invalid('Expected a build directory path.');
-    const entries = await readdir(buildDir, { withFileTypes: true }).catch((error) => {
-        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
-        throw error;
-    });
-    let hasPayload = false;
-    for (const entry of entries) {
-        const file = resolve(buildDir, entry.name);
-        if (entry.isFile() && /^(?:game\.json|.+\.(?:m?js|html))$/.test(entry.name)) {
-            hasPayload = (await stat(file)).size > 0;
-        } else if (entry.isDirectory() && ['assets', 'src'].includes(entry.name)) {
-            hasPayload = (await computeDirectoryBytes(file)) > 0;
-        }
-        if (hasPayload) break;
+    const { layout } = await readForgeProjectConfig(root);
+    if (channel === 'android-apk' || channel === 'ios-app') {
+        const { auditNativePackage } = await import('./native-package-audit.mjs');
+        return auditNativePackage(buildDir, { channel, budget, layout, root });
     }
-    if (!hasPayload) return invalid('Expected a build directory containing a game entry or packaged assets.');
-    let subpackageRoots = [];
-    let hasManifest = false;
+    const entry = await stat(resolve(buildDir, 'game.js')).catch(() => null);
+    if (!entry?.isFile() || !entry.size) return invalid('Missing mini game entry game.js.');
+    let subpackageRoots;
+    const bundleNames = new Map();
     const gameJsonPath = resolve(buildDir, 'game.json');
     try {
         const gameJson = JSON.parse(await readFile(gameJsonPath, 'utf8'));
         if (!gameJson || typeof gameJson !== 'object' || Array.isArray(gameJson))
             return invalid('Invalid game.json manifest.');
-        hasManifest = true;
         const declared = gameJson.subpackages ?? gameJson.subPackages ?? [];
         if (!Array.isArray(declared) || declared.some((sp) => !sp || typeof sp.root !== 'string' || !sp.root))
             return invalid('Invalid subpackage declarations.');
-        subpackageRoots = declared
-            .map((sp) => (typeof sp.root === 'string' ? sp.root.replace(/^\/+|\/+$/g, '') : ''))
-            .filter(Boolean);
+        subpackageRoots = declared.map((sp) => sp.root.replace(/\/+$/, ''));
+        for (const [i, path] of subpackageRoots.entries()) {
+            if (!path || path.split('/').some((part) => !part || part === '.' || part === '..') || /[:\\]/.test(path))
+                return invalid('Invalid subpackage root: ' + path);
+            if (subpackageRoots.some((other, j) => i !== j && (other === path || path.startsWith(other + '/'))))
+                return invalid('Overlapping subpackage roots: ' + path);
+            const name = declared[i].name ?? path.split('/').at(-1);
+            if (typeof name !== 'string' || !name) return invalid('Invalid subpackage name: ' + path);
+            if ([...bundleNames.values()].includes(name)) return invalid('Duplicate subpackage name: ' + name);
+            bundleNames.set(path, name);
+        }
     } catch (err) {
         if (err instanceof SyntaxError) return invalid('Cannot parse game.json.');
-        if (err.code !== 'ENOENT') throw err;
+        if (err.code === 'ENOENT' || err.code === 'ENOTDIR')
+            return invalid('Expected the mini game release manifest game.json.');
+        throw err;
     }
 
-    // Without a channel manifest, fall back to the standard Creator subpackage layout.
-    if (!hasManifest) {
-        const subpackagesDir = resolve(buildDir, 'subpackages');
-        const entries = await readdir(subpackagesDir, { withFileTypes: true }).catch((error) => {
-            if (error.code === 'ENOENT') return [];
-            throw error;
-        });
-        subpackageRoots = entries.filter((entry) => entry.isDirectory()).map((entry) => 'subpackages/' + entry.name);
+    for (const name of Object.values(layout?.resourceBundles ?? {})) {
+        const path = subpackageRoots.find((entry) => bundleNames.get(entry) === name);
+        const files = path ? await readdir(resolve(buildDir, path)).catch(() => []) : [];
+        const config = files.find((file) => /^config(?:\.[\w-]+)?\.json$/.test(file));
+        const resource =
+            config &&
+            (await readFile(resolve(buildDir, path, config), 'utf8')
+                .then(JSON.parse)
+                .catch(() => null));
+        if (resource?.name !== name) {
+            diagnostics.push(
+                createDiagnostic('FORGE_BUILD_RESOURCE_MISSING', 'Missing packaged resource bundle ' + name, {
+                    root,
+                    file: gameJsonPath,
+                }),
+            );
+        }
     }
 
     const subpackageAbsPrefixes = subpackageRoots.map((r) => toPosixPath(resolve(buildDir, r)) + '/');
@@ -177,7 +190,6 @@ export async function auditBuildOutput(buildDir, options = {}) {
     // Creator registers every script under its stable AssetDB UUID, including minified scripts.
     const featureScripts = new Map();
     const featureCounts = new Map();
-    const { layout } = await readForgeProjectConfig(root);
     const features = layout?.features ?? {};
     const folders = layout?.features
         ? Object.keys(features).map((path) => resolve(root, path))
@@ -213,7 +225,7 @@ export async function auditBuildOutput(buildDir, options = {}) {
                 );
             const feature = featureScripts.get(uuid);
             if (!feature) continue;
-            if (sub && (!feature.bundle || sub.split('/').at(-1) === feature.bundle)) {
+            if (sub && (!feature.bundle || bundleNames.get(sub) === feature.bundle)) {
                 const found = featureCounts.get(sub) ?? new Set();
                 found.add(uuid);
                 featureCounts.set(sub, found);
@@ -246,7 +258,7 @@ export async function auditBuildOutput(buildDir, options = {}) {
         }
     }
     for (const name of Object.values(features)) {
-        if (![...featureCounts.keys()].some((sub) => sub.split('/').at(-1) === name))
+        if (![...featureCounts.keys()].some((sub) => bundleNames.get(sub) === name))
             diagnostics.push(
                 createDiagnostic('FORGE_BUILD_FEATURE_MISSING', 'Missing generated scripts for ' + name, {
                     root,
@@ -254,20 +266,21 @@ export async function auditBuildOutput(buildDir, options = {}) {
                 }),
             );
     }
-    const settingsPath = resolve(buildDir, 'src/settings.json');
+    const settingsFiles = await readdir(resolve(buildDir, 'src')).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+        return [];
+    });
+    const settingsPath = resolve(
+        buildDir,
+        'src',
+        settingsFiles.find((name) => /^settings(?:\.[\w-]+)?\.json$/.test(name)) ?? 'settings.json',
+    );
     let preloadedBundles;
     try {
         const settings = JSON.parse(await readFile(settingsPath, 'utf8'));
         preloadedBundles = (settings.assets?.preloadBundles ?? []).map((entry) =>
             typeof entry === 'string' ? entry : entry.bundle,
         );
-        if (preloadedBundles.includes('code-battle'))
-            diagnostics.push(
-                createDiagnostic('FORGE_BOOT_PRELOADS_BATTLE', 'Startup preloads the battle code bundle.', {
-                    root,
-                    file: settingsPath,
-                }),
-            );
     } catch (error) {
         if (error.code !== 'ENOENT') throw error;
     }

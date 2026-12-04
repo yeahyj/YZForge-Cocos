@@ -12,7 +12,7 @@
     "preloadBundles": ["main"]
   },
   "luban": {
-    "conf": "luban/luban.conf",
+    "conf": "project-settings/luban/luban.conf",
     "target": "client",
     "codeTarget": "typescript-json",
     "dataTarget": "json",

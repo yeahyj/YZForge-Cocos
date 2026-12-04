@@ -1,6 +1,6 @@
 import type { ReadonlySignal } from '@forge/contracts';
 import { computed, requireLubanRow } from '@forge/core';
-import type { BattleStageResult } from '@code/shared/contracts/battle-contract';
+import type { BattleStageParams, BattleStageResult } from '@code/shared/contracts/battle-contract';
 import type { TbCrops } from '@code/shared/contracts/cfg/schema';
 import { OrchardSimSession } from '../domain/OrchardSimSession';
 
@@ -10,18 +10,22 @@ import { OrchardSimSession } from '../domain/OrchardSimSession';
  */
 export class BattleStageViewModel {
     private readonly sim: OrchardSimSession;
+    private elapsedMs = 0;
     readonly statusText: ReadonlySignal<string>;
     readonly basketText: ReadonlySignal<string>;
     readonly canHarvest: ReadonlySignal<boolean>;
 
-    constructor(cropsTable: TbCrops, stageId: number) {
+    constructor(
+        cropsTable: TbCrops,
+        private readonly stage: BattleStageParams,
+    ) {
         const crop = requireLubanRow(cropsTable, 'plum', 'TbCrops');
         this.sim = new OrchardSimSession(crop);
         this.canHarvest = this.sim.ripe;
         this.statusText = computed(() =>
             this.sim.ripe()
-                ? `第 ${stageId} 关：${crop.name}已成熟，点击采摘！`
-                : `第 ${stageId} 关：${crop.name}生长中…`,
+                ? `第 ${stage.stageId} 关：${crop.name}已成熟，点击采摘！`
+                : `第 ${stage.stageId} 关：${crop.name}生长中…`,
         );
         this.basketText = computed(() => {
             const count = this.sim.harvestedFruit();
@@ -29,8 +33,9 @@ export class BattleStageViewModel {
         });
     }
 
-    tick(dtSeconds: number): void {
-        this.sim.advance(dtSeconds * 1000);
+    advanceTo(elapsedMs: number): void {
+        this.sim.advance(elapsedMs - this.elapsedMs);
+        this.elapsedMs = elapsedMs;
     }
 
     harvest(): boolean {
@@ -40,6 +45,7 @@ export class BattleStageViewModel {
     buildResult(): BattleStageResult {
         const harvestedFruit = this.sim.harvestedFruit();
         return {
+            runId: this.stage.runId,
             harvestedFruit,
             earnedGold: harvestedFruit * this.sim.goldPerFruit,
         };

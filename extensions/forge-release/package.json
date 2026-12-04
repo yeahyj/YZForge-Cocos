@@ -1,0 +1,8 @@
+{
+  "name": "forge-release",
+  "package_version": 2,
+  "version": "1.0.0",
+  "contributions": {
+    "builder": "./builder.cjs"
+  }
+}

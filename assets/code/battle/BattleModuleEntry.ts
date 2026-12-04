@@ -1,5 +1,5 @@
 import { _decorator, type Node } from 'cc';
-import { acquireLubanTable } from '@forge/runtime';
+import { parseLubanTable } from '@forge/core';
 import { createCocosPrefabViewFactory } from '@forge/runtime/cocos-bridge';
 import type { FeatureBundleInstallContext, FeatureBundleInstaller } from '@code/shared/contracts/app-contract';
 import {
@@ -20,26 +20,29 @@ const { ccclass } = _decorator;
  */
 @ccclass(BATTLE_ENTRY_CLASS)
 export class BattleModuleEntry implements FeatureBundleInstaller<Node> {
-    async install(ctx: FeatureBundleInstallContext<Node>): Promise<void> {
-        const { rootScope, ui, assets, toasts } = ctx;
-        const cropsTable = await acquireLubanTable(assets, BattleAssets.cropsTable, TbCrops, rootScope);
-        if (rootScope.disposed) return;
+    install(ctx: FeatureBundleInstallContext<Node>): void {
+        const { rootScope, ui, assets, clock, toasts } = ctx;
 
         const stageFactory = createCocosPrefabViewFactory<BattleStageParams, BattleStageResult, BattleStagePage>(
             BattleStagePage,
             {
                 popupTransition: false,
-                onCreated: (view) => {
-                    view.attachDeps({ cropsTable, toasts });
-                },
             },
         );
         rootScope.own(
             ui.register({
                 key: BattleStagePageKey,
                 prefab: BattleAssets.stagePrefab,
+                preloadAssets: [BattleAssets.cropsTable],
                 cachePolicy: 'none',
-                createView: (prefab) => stageFactory(prefab),
+                createView: (prefab) => {
+                    const cropsTable = parseLubanTable(
+                        TbCrops,
+                        assets.getSync(BattleAssets.cropsTable),
+                        BattleAssets.cropsTable.id,
+                    );
+                    return stageFactory(prefab).attachDeps({ clock, cropsTable, toasts });
+                },
             }),
         );
     }

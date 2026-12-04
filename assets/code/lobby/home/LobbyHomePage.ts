@@ -1,4 +1,4 @@
-import { _decorator, Button, type Node } from 'cc';
+import { _decorator, type Node } from 'cc';
 import type { RedDotEngineContract, UIManagerContract, ViewSessionHandle } from '@forge/contracts';
 import { effect, forgeInvariant } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
@@ -39,32 +39,22 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void> {
 
         redDots.bindNode(LobbyRedDots.shopFree, this.nodeShopRed, session.scope);
 
-        const onShopClick = () => {
-            if (session.isInputLocked()) return;
-            void ui.modal(LobbyShopPopupKey, undefined, { owner: session.scope });
-        };
-        this.btnShop.node.on(Button.EventType.CLICK, onShopClick);
-        session.scope.onDispose(() => {
-            if (this.btnShop.node.isValid) {
-                this.btnShop.node.off(Button.EventType.CLICK, onShopClick);
-            }
+        this.bindClick(this.btnShop, () => {
+            void ui.open(LobbyShopPopupKey, undefined, { owner: session.scope }).then((result) => {
+                if (result.status === 'failed' && !session.scope.disposed) toasts.show('商店加载失败，请重试');
+            });
         });
 
-        const onPlayClick = () => {
-            if (session.isInputLocked()) return;
-            void (async () => {
-                const res = await ui.modal(BattleStagePageKey, { stageId: 1 }, { owner: session.scope });
-                const feedback = vm.applyBattleResult(res);
-                if (feedback) {
-                    toasts.show(feedback);
+        this.bindClick(this.btnPlay, () => {
+            void ui.open(BattleStagePageKey, vm.startBattle(1), { owner: session.scope }).then((result) => {
+                if (session.scope.disposed) return;
+                if (result.status === 'completed') {
+                    const feedback = vm.applyBattleResult(result.value);
+                    if (feedback) toasts.show(feedback);
+                } else if (result.status === 'failed') {
+                    toasts.show('果园加载失败，请重试');
                 }
-            })();
-        };
-        this.btnPlay.node.on(Button.EventType.CLICK, onPlayClick);
-        session.scope.onDispose(() => {
-            if (this.btnPlay.node.isValid) {
-                this.btnPlay.node.off(Button.EventType.CLICK, onPlayClick);
-            }
+            });
         });
     }
 }

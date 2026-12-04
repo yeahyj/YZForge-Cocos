@@ -5,7 +5,7 @@ import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { auditEagerImports } from './module-cycles.mjs';
 import { FEATURE_BUNDLE_DOMAINS, walkFiles, computeDirectoryBytes, readForgeProjectConfig } from './project-files.mjs';
 import { extractImports, readProjectAliases } from './module-resolution.mjs';
-import { CHANNEL_BUDGET_PROFILES, auditBuildOutput } from './build-output-audit.mjs';
+import { auditBuildOutput } from './build-output-audit.mjs';
 export { readForgeProjectConfig } from './project-files.mjs';
 export { CHANNEL_BUDGET_PROFILES, auditBuildOutput } from './build-output-audit.mjs';
 
@@ -16,7 +16,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     const diagnostics = [];
     const projectCfg = await readForgeProjectConfig(root);
     const channel = options.channel ?? projectCfg.channel ?? 'wechat';
-    const budgetOverrides = options.budgetOverrides ?? projectCfg.budgetOverrides ?? {};
+    const budgetOverrides = { ...projectCfg.budgetOverrides, ...options.budgetOverrides };
 
     const { tsconfigPath, importMap } = await readProjectAliases(root, diagnostics);
     // 2. Coarse-grained code bundle physical check under assets/code/
@@ -26,6 +26,15 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         ? new Set(Object.keys(layout.features).map((path) => toPosixPath(relative(codeRoot, resolve(root, path)))))
         : FEATURE_BUNDLE_DOMAINS;
     const allowedDomains = new Set(['shared', ...featureDomains]);
+    const builderPath = resolve(root, 'settings/v2/packages/builder.json');
+    const builder =
+        layout &&
+        (await readFile(builderPath, 'utf8')
+            .then(JSON.parse)
+            .catch((error) => {
+                if (error.code !== 'ENOENT') throw error;
+                return {};
+            }));
     for (const [path, name] of Object.entries({ ...layout?.features, ...layout?.resourceBundles })) {
         const directory = resolve(root, path);
         const meta = await readFile(directory + '.meta', 'utf8')
@@ -43,6 +52,18 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                     root,
                     file: directory + '.meta',
                 }),
+            );
+        else if (!Object.hasOwn(builder?.bundleConfig?.custom ?? {}, meta.userData.bundleConfigID))
+            diagnostics.push(
+                createDiagnostic(
+                    'FORGE_BUNDLE_PRESET_MISSING',
+                    `Bundle "${name}" references unresolved Creator preset "${meta.userData.bundleConfigID ?? ''}".`,
+                    {
+                        root,
+                        file: directory + '.meta',
+                        hint: 'Save the named preset in Creator Project Settings > Bundle Config and commit settings/v2/packages/builder.json.',
+                    },
+                ),
             );
     }
     let topCodeEntries = [];
@@ -278,7 +299,16 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         }
     }
 
-    const retiredRoots = layout ? ['assets/framework', 'assets/game'] : ['assets/framework'];
+    const allowedRoots = new Set(['boot', 'forge', 'code', 'res']);
+    const retiredRoots = layout
+        ? (await readdir(resolve(root, 'assets'), { withFileTypes: true }))
+              .filter((entry) =>
+                  entry.isDirectory()
+                      ? !allowedRoots.has(entry.name)
+                      : !(entry.name.endsWith('.meta') && allowedRoots.has(entry.name.slice(0, -5))),
+              )
+              .map((entry) => 'assets/' + entry.name)
+        : ['assets/framework'];
     for (const directory of retiredRoots) {
         const path = resolve(root, directory);
         if (await stat(path).catch(() => null))
@@ -287,7 +317,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                     directory === 'assets/framework'
                         ? 'FORGE_LEGACY_FRAMEWORK_PRESENT'
                         : 'FORGE_NONSTANDARD_ASSET_ROOT',
-                    'Retired asset root exists: ' + directory,
+                    'Unexpected top-level asset: ' + directory,
                     { root, file: path },
                 ),
             );
@@ -296,7 +326,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     diagnostics.push(...auditEagerImports(root, importsByFile, resolveTarget));
 
     for (const file of importsByFile.keys()) {
-        if (!file.endsWith('ViewModel.ts')) continue;
+        if (!file.startsWith(codeDomainPrefix) || !/(?:ViewModel|Store|Session)\.ts$/.test(file)) continue;
         const visited = new Set();
         function visit(current, chain) {
             if (visited.has(current)) return;
@@ -312,8 +342,10 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                 ) {
                     diagnostics.push(
                         createDiagnostic(
-                            'FORGE_VIEWMODEL_UI_DEPENDENCY',
-                            `ViewModel dependency reaches the UI runtime: ${[...chain, edge.spec].join(' -> ')}`,
+                            file.endsWith('ViewModel.ts')
+                                ? 'FORGE_VIEWMODEL_UI_DEPENDENCY'
+                                : 'FORGE_DOMAIN_UI_DEPENDENCY',
+                            `Pure business dependency reaches the UI runtime: ${[...chain, edge.spec].join(' -> ')}`,
                             { root, file: current, line: edge.line, column: edge.column },
                         ),
                     );
@@ -440,24 +472,6 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
             sourceFootprint.codeBundlesBytes[entry.name] = await computeDirectoryBytes(resolve(codeRoot, entry.name));
         }
     }
-    const baseBudget = CHANNEL_BUDGET_PROFILES[channel] ?? CHANNEL_BUDGET_PROFILES.wechat;
-    const effectiveBudget = { ...baseBudget, ...budgetOverrides };
-    const bootAndSharedSourceBytes =
-        sourceFootprint.forgeCoreBytes +
-        sourceFootprint.forgeRuntimeBytes +
-        sourceFootprint.bootBytes +
-        (sourceFootprint.codeBundlesBytes.shared ?? 0);
-
-    if (bootAndSharedSourceBytes > effectiveBudget.mainMaxBytes) {
-        diagnostics.push(
-            createDiagnostic(
-                'FORGE_BUNDLE_BUDGET_MAIN_EXCEEDED',
-                `Main/shared source footprint (${bootAndSharedSourceBytes} bytes) exceeds ${channel} main limit (${effectiveBudget.mainMaxBytes} bytes)`,
-                { root, file: codeRoot },
-            ),
-        );
-    }
-
     let buildReport = null;
     if (options.buildDir) {
         buildReport = await auditBuildOutput(resolve(root, options.buildDir), {

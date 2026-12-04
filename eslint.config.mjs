@@ -71,7 +71,7 @@ export default defineConfig(
     },
     {
         name: 'forge/node-tools-and-tests',
-        files: ['*.mjs', 'tools/**/*.{js,cjs,mjs}', 'tests/**/*.{ts,js,cjs,mjs}'],
+        files: ['*.mjs', 'tools/**/*.{js,cjs,mjs}', 'extensions/**/*.cjs', 'tests/**/*.{ts,js,cjs,mjs}'],
         languageOptions: { globals: globals.node },
     },
     {

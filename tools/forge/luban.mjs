@@ -204,13 +204,14 @@ async function syncAssetFiles(root, writes) {
     }
 }
 
-export async function compileLuban(root, lubanConfig, { write = true } = {}) {
+export async function compileLuban(root, lubanConfig, { write = true, stagedConf } = {}) {
     const diagnostics = [];
     if (!lubanConfig?.conf) {
         return { diagnostics, metrics: [] };
     }
 
-    const confPath = resolve(root, lubanConfig.conf);
+    const sourceConf = resolve(root, lubanConfig.conf);
+    const confPath = stagedConf ?? sourceConf;
     if (!(await fileExists(confPath))) {
         diagnostics.push(
             createDiagnostic('FORGE_LUBAN_CONF_MISSING', `Luban config not found: ${lubanConfig.conf}`, {
@@ -281,7 +282,9 @@ export async function compileLuban(root, lubanConfig, { write = true } = {}) {
             root,
         );
 
-        const jsonMatch = run.stdout.match(/\{\s*"version"\s*:\s*\d+[\s\S]*?\n\}/);
+        const jsonMatch = [run.stderr, run.stdout]
+            .map((output) => output.match(/\{\s*"version"\s*:\s*\d+[\s\S]*?\n\}/))
+            .find(Boolean);
         const report = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
 
         if (run.code !== 0 || report?.ok === false) {
@@ -289,16 +292,21 @@ export async function compileLuban(root, lubanConfig, { write = true } = {}) {
                 ? report.errors
                 : [{ message: (run.stderr || run.stdout || 'Luban exited with non-zero code').trim() }];
             for (const err of errs) {
+                const workbook = err.file?.replace(/^[^@/\\]+@/, '');
+                const file = workbook ? resolve(dirname(confPath), workbook) : confPath;
                 diagnostics.push(
                     createDiagnostic('FORGE_LUBAN_ERROR', err.message ?? JSON.stringify(err), {
                         root,
-                        file: err.file ? resolve(dirname(confPath), err.file) : confPath,
+                        file: resolve(dirname(sourceConf), relative(dirname(confPath), file)),
                         line: typeof err.line === 'number' ? err.line : undefined,
+                        hint: err.location ?? err.fieldPath,
                     }),
                 );
             }
             return { diagnostics, metrics: [] };
         }
+
+        if (stagedConf) return { diagnostics, metrics: [] };
 
         const planned = [];
         const metrics = [];

@@ -14,7 +14,7 @@ description: "Inspect and edit Cocos Creator 3.8.8 scenes, prefabs, AssetDB asse
 ## 2. Operating Loop
 
 1. **Inspect before mutating**:
-   - Check `npm run mcp -- call get_editor_state '{}'` or `get_project_info`.
+   - Check `npm run mcp -- get_editor_state '{}'` or `get_project_info`.
    - Resolve real UUIDs and `db://assets/...` URLs before mutating scene/prefab nodes.
 2. **Edit in the right context**:
    - Edit TypeScript, JSON configs, and `.ui.json` blueprints with workspace file tools, run `npm run generate` when schemas/configs change, refresh `db://assets` via MCP, and run `npm run check` + `npm run typecheck`.

@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { strToU8, zipSync } from 'fflate';
+import { encodeUuid } from '../tools/forge/asset-metadata.mjs';
+import { auditBuildOutput } from '../tools/forge/build-output-audit.mjs';
+
+const layout = { features: {}, resourceBundles: { 'assets/res/lobby': 'res-lobby' }, preloadBundles: ['main'] };
+const startup = JSON.stringify({ assets: { preloadBundles: ['main'] } });
+
+test('checks mini game resources against the delivered manifest', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'forge-mini-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const output = join(root, 'build');
+    const resource = join(output, 'subpackages/res-lobby');
+    await mkdir(resource, { recursive: true });
+    await mkdir(join(output, 'src'));
+    await writeFile(join(root, 'forge.config.json'), JSON.stringify({ layout }));
+    await writeFile(join(output, 'game.js'), 'require("./application.js")');
+    await writeFile(join(output, 'src/settings.json'), startup);
+    await writeFile(join(resource, 'config.json'), '{"name":"res-lobby"}');
+    assert.equal((await auditBuildOutput(output, { root })).ok, false);
+    await writeFile(join(output, 'game.json'), '{}');
+    assert.equal((await auditBuildOutput(output, { root })).diagnostics[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
+    await writeFile(
+        join(output, 'game.json'),
+        JSON.stringify({ subpackages: [{ name: 'res-lobby', root: 'subpackages/res-lobby/' }] }),
+    );
+    assert.deepEqual((await auditBuildOutput(output, { root })).diagnostics, []);
+    await writeFile(join(resource, 'config.json'), '{"name":"wrong-bundle"}');
+    assert.equal((await auditBuildOutput(output, { root })).diagnostics[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
+});
+
+test('reports a feature script registered in main even when its subpackage also contains it', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'forge-script-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const feature = 'assets/code/lobby';
+    const bundle = 'code-lobby';
+    const output = join(root, 'build');
+    const sub = 'subpackages/' + bundle;
+    await mkdir(join(root, feature), { recursive: true });
+    await mkdir(join(output, sub), { recursive: true });
+    await writeFile(join(root, 'forge.config.json'), JSON.stringify({ layout: { features: { [feature]: bundle } } }));
+    await writeFile(join(root, feature + '.meta'), JSON.stringify({ userData: { bundleName: bundle } }));
+    const uuid = '1d82ebf9-0744-4168-b1ab-8b757aaedaec';
+    await writeFile(join(root, feature, 'Entry.ts.meta'), JSON.stringify({ uuid }));
+    const registration = 'cc._RF.push({}, "' + encodeUuid(uuid) + '", "Entry");';
+    await writeFile(join(output, 'game.json'), JSON.stringify({ subpackages: [{ name: bundle, root: sub }] }));
+    await writeFile(join(output, sub, 'index.js'), registration);
+    await writeFile(join(output, 'game.js'), 'start()');
+    assert.deepEqual((await auditBuildOutput(output, { root })).diagnostics, []);
+    await writeFile(join(output, 'game.js'), registration);
+    const result = await auditBuildOutput(output, { root });
+    assert.equal(result.diagnostics[0].code, 'FORGE_MAIN_CONTAINS_FEATURE');
+});
+
+test('audits packaged Android and iOS layouts and rejects an incomplete native export', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'forge-native-test-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await writeFile(join(root, 'forge.config.json'), JSON.stringify({ layout }));
+    const apk = join(root, 'starter.apk');
+    const entries = {
+        'AndroidManifest.xml': strToU8('binary manifest fixture'),
+        'lib/arm64-v8a/libcocos.so': strToU8('native library fixture'),
+        'assets/src/settings.json': strToU8(startup),
+        'assets/assets/res-lobby/cc.config.json': strToU8('{"name":"res-lobby"}'),
+    };
+    await writeFile(apk, zipSync(entries));
+    const android = await auditBuildOutput(apk, { root, channel: 'android-apk' });
+    assert.deepEqual(android.diagnostics, []);
+    assert.deepEqual(android.architectures, ['arm64-v8a']);
+    assert.equal((await auditBuildOutput(root, { root, channel: 'android-apk' })).ok, false);
+    const aab = join(root, 'starter.aab');
+    const baseEntries = Object.fromEntries(
+        Object.entries(entries).map(([name, bytes]) => [
+            name === 'AndroidManifest.xml' ? 'base/manifest/' + name : 'base/' + name,
+            bytes,
+        ]),
+    );
+    await writeFile(aab, zipSync(baseEntries));
+    assert.deepEqual((await auditBuildOutput(aab, { root, channel: 'android-apk' })).diagnostics, []);
+    const ipa = join(root, 'starter.ipa');
+    const iosFiles = {
+        'Payload/Starter.app/Info.plist': strToU8('plist fixture'),
+        'Payload/Starter.app/data/src/settings.json': strToU8(startup),
+        'Payload/Starter.app/data/assets/res-lobby/cc.config.json': entries['assets/assets/res-lobby/cc.config.json'],
+    };
+    await writeFile(ipa, zipSync(iosFiles));
+    assert.equal(
+        (await auditBuildOutput(ipa, { root, channel: 'ios-app' })).diagnostics[0].code,
+        'FORGE_NATIVE_PACKAGE_LAYOUT',
+    );
+    await writeFile(
+        ipa,
+        zipSync({ ...iosFiles, 'Payload/Starter.app/Starter': new Uint8Array([0xcf, 0xfa, 0xed, 0xfe]) }),
+    );
+    assert.deepEqual((await auditBuildOutput(ipa, { root, channel: 'ios-app' })).diagnostics, []);
+    await writeFile(apk, zipSync({ ...entries, 'assets/assets/res-lobby/cc.config.json': new Uint8Array() }));
+    assert.equal(
+        (await auditBuildOutput(apk, { root, channel: 'android-apk' })).diagnostics[0].code,
+        'FORGE_NATIVE_BUNDLE_MISSING',
+    );
+});

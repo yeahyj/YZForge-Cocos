@@ -5,9 +5,11 @@ export const BATTLE_ENTRY_CLASS = 'battle.BattleModuleEntry';
 
 export interface BattleStageParams {
     readonly stageId: number;
+    readonly runId: number;
 }
 
 export interface BattleStageResult {
+    readonly runId: number;
     readonly earnedGold: number;
     readonly harvestedFruit: number;
 }

@@ -118,6 +118,11 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
         });
     }
 
+    if (command === 'table') {
+        const { tableCommand } = await import('./table.mjs');
+        return tableCommand(root, project.luban, flags);
+    }
+
     if (command === 'audit') {
         const audit = await auditForgeProject(root, parseAuditOptions());
         return createCliReport('audit', audit.diagnostics, {
@@ -128,15 +133,22 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
         });
     }
 
-    if (command === 'bundle-report') {
+    if (command === 'bundle-report' || command === 'release-check') {
         const opts = parseAuditOptions();
+        if (command === 'release-check' && (!opts.channel || !opts.buildDir))
+            return createCliReport(command, [
+                createDiagnostic(
+                    'FORGE_RELEASE_INPUT_REQUIRED',
+                    'Pass --channel and --buildDir pointing to a finished channel artifact.',
+                ),
+            ]);
         if (opts.buildDir) {
             const report = await auditBuildOutput(resolve(root, opts.buildDir), {
                 root,
                 channel: opts.channel ?? 'wechat',
-                budgetOverrides: opts.budgetOverrides,
+                budgetOverrides: { ...project.budgetOverrides, ...opts.budgetOverrides },
             });
-            return createCliReport('bundle-report', report.diagnostics, report);
+            return createCliReport(command, report.diagnostics, report);
         }
         const audit = await auditForgeProject(root, opts);
         return createCliReport('bundle-report', audit.diagnostics, {
@@ -338,7 +350,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     return createCliReport(command, [
         createDiagnostic(
             'FORGE_CLI_UNKNOWN_COMMAND',
-            `Unknown command "${command}". Supported: check, config, luban, luban-setup, audit, bundle-report, bind, asset-keys, blueprint-validate, blueprint-roundtrip, creator-roundtrip`,
+            `Unknown command "${command}". Supported: check, config, luban, luban-setup, table, audit, bundle-report, release-check, bind, asset-keys, blueprint-validate, blueprint-roundtrip, creator-roundtrip`,
         ),
     ]);
 }
