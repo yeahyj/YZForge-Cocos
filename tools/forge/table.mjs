@@ -50,6 +50,7 @@ async function commitWorkbook(path, original, bytes) {
     }
 }
 
+/** @returns {Promise<{ok:boolean, command:string, status:string, diagnostics:Array<{code:string, message:string, file?:string, hint?:string}>, summary:{file?:string, sheet?:string, change?:object, written?:boolean, row?:Record<string, unknown>}}>} */
 export async function tableCommand(root, config, flags) {
     try {
         if (typeof flags.name !== 'string' || typeof flags.key !== 'string')

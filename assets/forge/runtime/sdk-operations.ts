@@ -72,6 +72,7 @@ export function dispose(sdk: ChannelSdkSession): void {
 export function close(sdk: ChannelSdkSession): Promise<void> {
     if (sdk.closingPromise) return sdk.closingPromise;
     sdk.phase = 'closed';
+    sdk.rewarded?.dispose();
     sdkScheduling.clearListeners(sdk);
     const closeError = scopeDisposedError(sdk.owner, 'SDK shutdown');
     for (const abortOp of Array.from(sdk.activeOperations)) {

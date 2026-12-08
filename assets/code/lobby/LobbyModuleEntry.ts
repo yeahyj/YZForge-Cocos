@@ -1,7 +1,7 @@
 import { _decorator, type Node } from 'cc';
 import { computed, parseLubanTable } from '@forge/core';
 import { createCocosPrefabViewFactory } from '@forge/runtime/cocos-bridge';
-import type { FeatureBundleInstallContext, FeatureBundleInstaller } from '@code/shared/contracts/app-contract';
+import type { AccountInstallContext, LobbyInstallContext, LobbyModule } from '@code/shared/contracts/app-contract';
 import { TbShopItems } from '@code/shared/contracts/cfg/schema';
 import {
     LOBBY_ENTRY_CLASS,
@@ -18,17 +18,26 @@ const { ccclass } = _decorator;
 
 /**
  * Coarse `code-lobby` Bundle Entry.
- * Registers the account and both views. Each view declares its assets at the point of use.
+ * The account is available to battle before lobby view registration.
  */
 @ccclass(LOBBY_ENTRY_CLASS)
-export class LobbyModuleEntry implements FeatureBundleInstaller<Node> {
-    install(ctx: FeatureBundleInstallContext<Node>): void {
-        const { rootScope, ui, assets, redDots, calendarClock, storageBackend, persist, toasts } = ctx;
+export class LobbyModuleEntry {
+    install({ calendarClock, storage }: AccountInstallContext): LobbyModule<Node> {
+        const account = new AccountStore(storage, () => calendarClock.dayKey());
+        return {
+            settleBattle: (result) => {
+                account.settleBattleReward(result.runId, result.earnedGold);
+            },
+            registerViews: (context) => this.registerViews(account, context),
+        };
+    }
 
-        const account = new AccountStore(storageBackend, persist, () => calendarClock.dayKey());
-
+    private registerViews(
+        account: AccountStore,
+        { scope, ui, assets, redDots, toasts }: LobbyInstallContext<Node>,
+    ): void {
         const shopFreeSignal = computed(() => account.canClaimDailyFree());
-        redDots.bindSignal(LobbyRedDots.shopFree, shopFreeSignal, rootScope);
+        redDots.bindSignal(LobbyRedDots.shopFree, shopFreeSignal, scope);
 
         const homeFactory = createCocosPrefabViewFactory<void, void, LobbyHomePage>(LobbyHomePage, {
             popupTransition: false,
@@ -36,7 +45,7 @@ export class LobbyModuleEntry implements FeatureBundleInstaller<Node> {
                 view.attachDeps({ account, ui, redDots, toasts });
             },
         });
-        rootScope.own(
+        scope.own(
             ui.register({
                 key: LobbyHomePageKey,
                 prefab: LobbyAssets.homePrefab,
@@ -48,7 +57,7 @@ export class LobbyModuleEntry implements FeatureBundleInstaller<Node> {
         const shopFactory = createCocosPrefabViewFactory<void, void, LobbyShopPopup>(LobbyShopPopup, {
             popupTransition: true,
         });
-        rootScope.own(
+        scope.own(
             ui.register({
                 key: LobbyShopPopupKey,
                 prefab: LobbyAssets.shopPrefab,

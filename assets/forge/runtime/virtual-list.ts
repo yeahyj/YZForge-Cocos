@@ -12,7 +12,7 @@ import type {
 import { assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
 import { Scope } from '../core/scope';
 import type { AssetCache } from './asset-cache';
-import type { NodeHostAdapter, RuntimeNode } from './node-host';
+import type { RuntimeNode, VirtualListHost } from './node-host';
 
 interface ResidentSlot<TNode extends RuntimeNode, TCellState> {
     readonly slotIndex: number;
@@ -27,19 +27,10 @@ interface ResidentSlot<TNode extends RuntimeNode, TCellState> {
 
 const BASELINE_ORIGIN_BY_CONTENT = new WeakMap<RuntimeNode, { readonly x: number; readonly y: number }>();
 
-/**
- * Dual-Mode Resident-Slot VirtualList Engine.
- *
- * - Supports BOTH embedded hidden template child nodes (`mode: 'embedded-template'`)
- *   AND standalone Part Prefabs (`mode: 'part-prefab'`).
- * - Defaults `overscanRows` to `1`, mounts slots in-place under `contentNode`,
- *   synchronously listens to `contentNode` position transform changes AND pointer drag gestures,
- *   destroys dynamic slot nodes and restores `contentNode` origin on `dispose()`,
- *   and isolates each slot binding with a monotonic `generation` + synchronous `Scope`!
- */
+/** Reuses visible item nodes and gives each binding its own scope. */
 export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implements VirtualListContract<TNode> {
     constructor(
-        private readonly host: NodeHostAdapter<TNode>,
+        private readonly host: VirtualListHost<TNode>,
         private readonly viewportNode: TNode,
         private readonly contentNode: TNode,
         private readonly nextFrame: () => Promise<void> = () =>
@@ -197,7 +188,9 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         const bindItemToSlot = (slot: ResidentSlot<TNode, TCellState>, itemIndex: number, forceRebind: boolean) => {
             const item = items[itemIndex];
             const itemKey = keys[itemIndex];
-            geometry.place(this.host, slot.node, itemIndex);
+            const rect = geometry.itemRect(itemIndex);
+            this.host.setSize(slot.node, rect.width, rect.height);
+            this.host.setPosition(slot.node, rect.x, rect.y);
             if (!slot.active) {
                 slot.active = true;
                 this.host.setActive(slot.node, true);
@@ -235,15 +228,33 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
 
         const rebuildMetrics = () => {
             geometry.rebuild(items);
-            const contentW = horizontal ? Math.max(viewportMain, geometry.contentExtent) : viewportCross;
-            const contentH = horizontal ? viewportCross : Math.max(viewportMain, geometry.contentExtent);
+            const main = Math.max(viewportMain, geometry.contentExtent);
+            const cross = Math.max(viewportCross, geometry.crossExtent);
+            const contentW = horizontal ? main : cross;
+            const contentH = horizontal ? cross : main;
             this.host.setSize(this.contentNode, contentW, contentH);
         };
 
-        const reconcileWindow = (forceRebindAll = false, updatedKey?: VirtualItemKey) => {
+        const syncContentPosition = () => {
+            syncingPosition = true;
+            try {
+                if (horizontal) {
+                    this.host.setPosition(this.contentNode, originX - scrollOffset, originY);
+                } else {
+                    this.host.setPosition(this.contentNode, originX, originY + scrollOffset);
+                }
+            } finally {
+                syncingPosition = false;
+            }
+        };
+        const reconcileWindow = (forceRebindAll = false, updatedKey?: VirtualItemKey, scrollOnly = false) => {
             if (listScope.disposed || prototypeFactory === null) return;
             const maxScroll = Math.max(0, geometry.contentExtent - viewportMain);
-            scrollOffset = Math.max(0, Math.min(maxScroll, scrollOffset));
+            const clamped = Math.max(0, Math.min(maxScroll, scrollOffset));
+            if (clamped !== scrollOffset) {
+                scrollOffset = clamped;
+                syncContentPosition();
+            }
 
             if (items.length === 0) {
                 windowCapacity = 0;
@@ -263,6 +274,13 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
 
             const startIdx = startRow * layout.columns;
             const endIdx = Math.min(items.length - 1, (endRow + 1) * layout.columns - 1);
+            if (
+                scrollOnly &&
+                startIdx === visibleStartIndex &&
+                endIdx === visibleEndIndex &&
+                activeByKey.size === endIdx - startIdx + 1
+            )
+                return;
             visibleStartIndex = startIdx;
             visibleEndIndex = endIdx;
 
@@ -271,18 +289,15 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 neededKeys.add(keys[i]);
             }
 
-            // Step 1: Park all active slots whose keys are no longer in [startIdx, endIdx]
             for (const [k, slot] of Array.from(activeByKey.entries())) {
                 if (!neededKeys.has(k)) {
                     parkSlot(slot);
                 }
             }
 
-            // Step 2: Ensure resident slot pool has enough slots for visible window
             windowCapacity = endIdx - startIdx + 1;
             if (!warming) ensureSlotCapacitySync(windowCapacity);
 
-            // Step 3: Bind or reposition every item in [startIdx, endIdx]
             for (let i = startIdx; i <= endIdx; i++) {
                 const k = keys[i];
                 let slot = activeByKey.get(k);
@@ -295,8 +310,9 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         };
 
         // Pre-warm initial slot capacity
-        const minRowHeight = typeof layout.itemHeight === 'number' ? Math.max(1, layout.itemHeight) : 64;
-        const estimatedRows = Math.ceil(viewportMain / minRowHeight) + layout.overscanRows * 2 + 1;
+        const mainItemSize = horizontal ? layout.itemWidth : layout.itemHeight;
+        const estimatedExtent = typeof mainItemSize === 'number' ? Math.max(1, mainItemSize) : 64;
+        const estimatedRows = Math.ceil(viewportMain / estimatedExtent) + layout.overscanRows * 2 + 1;
         const targetWarmup = options.warmupSlots ?? estimatedRows * layout.columns;
         const perFrameBudget = options.maxCreatePerFrame ?? 8;
 
@@ -316,25 +332,16 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         const applyScrollPosition = (nextOffset: number, forceRebind = false) => {
             const maxScroll = Math.max(0, geometry.contentExtent - viewportMain);
             scrollOffset = Math.max(0, Math.min(maxScroll, nextOffset));
-            syncingPosition = true;
-            try {
-                if (horizontal) {
-                    this.host.setPosition(this.contentNode, originX - scrollOffset, originY);
-                } else {
-                    this.host.setPosition(this.contentNode, originX, originY + scrollOffset);
-                }
-            } finally {
-                syncingPosition = false;
-            }
-            reconcileWindow(forceRebind);
+            syncContentPosition();
+            reconcileWindow(forceRebind, undefined, !forceRebind);
         };
 
         // Synchronous Content position transform listener (Cocos ScrollView moves Content.y / Content.x!)
         const detachPos = this.host.onPositionChanged(this.contentNode, (x, y) => {
             if (syncingPosition || listScope.disposed) return;
             const rawOffset = horizontal ? originX - x : y - originY;
-            scrollOffset = Math.max(0, rawOffset);
-            reconcileWindow(false);
+            scrollOffset = rawOffset;
+            reconcileWindow(false, undefined, true);
         });
 
         // Direct pointer/touch drag listener on viewportNode when no external ScrollView intercepts input

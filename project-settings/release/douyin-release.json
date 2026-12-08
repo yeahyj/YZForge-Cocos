@@ -1,0 +1,8 @@
+{
+  "platform": "bytedance-mini-game",
+  "debug": false,
+  "experimentalEraseModules": true,
+  "mainBundleCompressionType": "merge_dep",
+  "buildPath": "project://build",
+  "outputName": "bytedance-mini-game"
+}

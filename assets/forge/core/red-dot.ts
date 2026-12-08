@@ -22,6 +22,7 @@ export interface RedDotHost<TNode> {
 interface RedDotSlot {
     readonly id: string;
     kind: 'unconfigured' | 'leaf' | 'signal' | 'group';
+    source?: ReadonlySignal<number | boolean>;
     readonly leafSignal: Signal<number>;
     readonly activeFlag: Signal<boolean>;
     childIds: readonly string[];
@@ -80,7 +81,8 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
                 if (!createdSlot.activeFlag()) {
                     return 0;
                 }
-                if (createdSlot.kind === 'leaf' || createdSlot.kind === 'signal') {
+                if (createdSlot.source) return normalizeCount(createdSlot.source());
+                if (createdSlot.kind === 'leaf') {
                     return createdSlot.leafSignal();
                 }
                 if (createdSlot.kind === 'group') {
@@ -151,6 +153,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             slot.detachRegistration?.();
             slot.detachRegistration = null;
             slot.kind = 'unconfigured';
+            slot.source = undefined;
             slot.childIds = [];
             slot.aggregator = 'sum';
             slot.leafSignal.set(0);
@@ -182,29 +185,16 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
 
     bindSignal(key: RedDotKey, source: ReadonlySignal<number | boolean>, owner?: ScopeContract): Disposable {
         const slot = this.assertAvailableForRegistration(key, owner);
-        const regScope = (owner ?? this.rootScope).child(`reddot-sig:${key.id}`);
-
-        batch(() => {
-            slot.kind = 'signal';
-            slot.activeFlag.set(true);
-            effect(() => {
-                slot.leafSignal.set(normalizeCount(source()));
-            }, regScope);
-        });
-
+        slot.kind = 'signal';
+        slot.source = source;
+        slot.activeFlag.set(true);
         let released = false;
         const release = () => {
             if (released) return;
             released = true;
-            if (!regScope.disposed) regScope.dispose();
             this.resetSlot(slot);
         };
-        slot.detachRegistration = () => {
-            if (!regScope.disposed) regScope.dispose();
-        };
-        if (owner) {
-            owner.onDispose(release);
-        }
+        slot.detachRegistration = (owner ?? this.rootScope).onDispose(release);
         return Object.freeze({ dispose: release });
     }
 
@@ -284,7 +274,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
     ): () => void {
         forgeInvariant(!this.disposed, 'FORGE_REDDOT_DISPOSED', 'RedDotEngine is disposed');
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot bind red-dot node on disposed Scope');
-        forgeInvariant(this.host !== undefined, 'FORGE_REDDOT_NO_HOST', 'NodeHostAdapter is required for bindNode()');
+        forgeInvariant(this.host !== undefined, 'FORGE_REDDOT_NO_HOST', 'bindNode() requires a red-dot host');
 
         const host = this.host;
         const sig = this.signalOf(key);

@@ -13,6 +13,7 @@
   },
   "luban": {
     "conf": "project-settings/luban/luban.conf",
+    "outputManifest": "project-settings/luban/outputs.json",
     "target": "client",
     "codeTarget": "typescript-json",
     "dataTarget": "json",
@@ -24,8 +25,6 @@
   },
   "gameBindings": {
     "scripts": ["assets/boot/**/*.ts", "assets/code/**/*.ts"],
-    "assets": ["assets/boot/**/*.scene", "assets/res/**/*.prefab"],
-    "schema": "project-settings/view-bindings.json",
-    "roles": "project-settings/view-roles.json"
+    "assets": ["assets/boot/**/*.scene", "assets/res/**/*.prefab"]
   }
 }

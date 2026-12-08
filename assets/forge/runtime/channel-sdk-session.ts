@@ -1,21 +1,20 @@
-import type { PrivacyGateContract, ScopeContract } from '../contracts';
+import { channelRewardedAds, type RewardedAdController } from './rewarded-ads';
+import type { AudioEngineContract, ClockDriver, PrivacyGateContract, ScopeContract } from '../contracts';
 
 import {
     type BannerHandle,
     type GameConfig,
-    type GamePaymentResult,
+    type ChannelCashier,
     type GameStationProgress,
     type InterstitialResult,
     type LaunchInfo,
     type RecorderSnapshot,
     type RecorderStopResult,
-    type RewardedResult,
     type SdkAdapter,
     type SdkCredential,
     SdkError,
     type SdkIntegrationFactory,
     type SdkLifecycle,
-    type SdkPaymentOptions,
     type SdkRuntime,
     type SdkSimulation,
     type ShareResult,
@@ -48,6 +47,7 @@ export class ChannelSdkSession {
     }>;
 
     readonly simulation?: SdkSimulation;
+    readonly rewarded: RewardedAdController;
 
     readonly adapter: SdkAdapter;
 
@@ -89,41 +89,37 @@ export class ChannelSdkSession {
             }),
     };
 
-    readonly payments = {
-        platform: (): 'android' | 'ios' | undefined =>
-            this.adapter.paymentPlatform?.() ?? (this.payments.supported() ? 'android' : undefined),
-        supported: (): boolean => this.adapter.paymentSupported?.() === true,
-        checkSession: (owner: ScopeContract): Promise<void> =>
-            sdkInvocation.invoke(this, owner, (signal) => {
-                this.privacy?.assertConsented('sdk.payment.checkSession');
-                if (!this.adapter.checkPaymentSession) throw sdkScheduling.unsupported('支付登录校验');
-                return this.adapter.checkPaymentSession(signal);
-            }),
-        request: (options: SdkPaymentOptions, owner: ScopeContract): Promise<GamePaymentResult> =>
-            sdkInvocation.invoke(
-                this,
-                owner,
-                async (signal) => {
-                    this.privacy?.assertConsented('sdk.payment.request');
-                    if (!this.payments.supported() || !this.adapter.requestGamePayment) {
-                        throw sdkScheduling.unsupported('道具直购');
-                    }
-                    if (this.videoBusy) throw new SdkError('SDK_BUSY', '已有全屏操作正在进行');
-                    this.videoBusy = true;
+    presentCashier<T>(action: (cashier: ChannelCashier) => Promise<T>): Promise<T> {
+        return sdkInvocation.invoke(
+            this,
+            this.owner,
+            async (signal) => {
+                this.privacy?.assertConsented('sdk.payment.request');
+                if (this.videoBusy) throw new SdkError('SDK_BUSY', '已有全屏操作正在进行');
+                this.videoBusy = true;
+                try {
                     sdkScheduling.refreshBanners(this);
-                    try {
-                        return await this.adapter.requestGamePayment(options, signal);
-                    } finally {
-                        this.videoBusy = false;
-                        sdkScheduling.refreshBanners(this);
-                    }
-                },
-                300000,
-            ),
-    };
-
-    /** Alias matching grouped `payment` naming alongside `payments`. */
-    readonly payment = this.payments;
+                    return await action({
+                        signal,
+                        platform: this.adapter.paymentPlatform?.(),
+                        checkSession: () => {
+                            if (!this.adapter.checkPaymentSession) throw sdkScheduling.unsupported('支付登录校验');
+                            return this.adapter.checkPaymentSession(signal);
+                        },
+                        requestPlatformPayment: (options) => {
+                            if (!this.adapter.requestGamePayment || this.adapter.paymentSupported?.() !== true)
+                                throw sdkScheduling.unsupported('道具直购');
+                            return this.adapter.requestGamePayment(options, signal);
+                        },
+                    });
+                } finally {
+                    this.videoBusy = false;
+                    sdkScheduling.refreshBanners(this);
+                }
+            },
+            300000,
+        );
+    }
 
     readonly ads = {
         mountBanner: (placement: string, owner: ScopeContract): BannerHandle => {
@@ -189,42 +185,11 @@ export class ChannelSdkSession {
                 },
                 Math.max(180000, this.config.sdk.timeoutMs),
             ),
-        showRewarded: (placement: string, owner: ScopeContract): Promise<RewardedResult> =>
-            sdkInvocation.invoke(
-                this,
-                owner,
-                (signal) => {
-                    this.privacy?.assertConsented('sdk.ads.rewarded');
-                    const adapter = this.adapter;
-                    if (!adapter.rewardedVideo) throw sdkScheduling.unsupported('激励视频');
-                    if (this.videoBusy) throw new SdkError('SDK_BUSY', '已有全屏广告正在加载或展示');
-                    const adUnitId = Object.prototype.hasOwnProperty.call(this.config.sdk.ads, placement)
-                        ? this.config.sdk.ads[placement]
-                        : '';
-                    if (!adUnitId && !adapter.simulation) {
-                        throw new SdkError('SDK_NOT_CONFIGURED', `广告位未配置：${placement}`);
-                    }
-                    this.videoBusy = true;
-                    sdkScheduling.refreshBanners(this);
-                    try {
-                        return adapter
-                            .rewardedVideo(adUnitId, signal)
-                            .then((result) => {
-                                if (result.status === 'completed') this.lastRewardedCompletedAt = Date.now();
-                                return result;
-                            })
-                            .finally(() => {
-                                this.videoBusy = false;
-                                sdkScheduling.refreshBanners(this);
-                            });
-                    } catch (error) {
-                        this.videoBusy = false;
-                        sdkScheduling.refreshBanners(this);
-                        throw error;
-                    }
-                },
-                Math.max(180000, this.config.sdk.timeoutMs),
-            ),
+        showRewarded: async (placement: string, owner: ScopeContract) => {
+            const result = await this.rewarded.show(placement, owner);
+            if (result.status === 'completed') this.lastRewardedCompletedAt = Date.now();
+            return result;
+        },
     };
 
     readonly share = {
@@ -243,7 +208,7 @@ export class ChannelSdkSession {
             }),
     };
 
-    readonly sidebar = {
+    private readonly sidebar = {
         check: (owner: ScopeContract): Promise<boolean> =>
             sdkInvocation.invoke(
                 this,
@@ -265,7 +230,7 @@ export class ChannelSdkSession {
         },
     };
 
-    readonly shortcut = {
+    private readonly shortcut = {
         check: (owner: ScopeContract): Promise<boolean> =>
             sdkInvocation.invoke(
                 this,
@@ -279,7 +244,7 @@ export class ChannelSdkSession {
             }),
     };
 
-    readonly gameStation = {
+    private readonly gameStation = {
         open: (owner: ScopeContract): Promise<void> =>
             sdkInvocation.invokeImmediate(this, owner, (signal) => {
                 if (!this.adapter.openGameStation) throw sdkScheduling.unsupported('小游戏站');
@@ -292,7 +257,7 @@ export class ChannelSdkSession {
             }),
     };
 
-    readonly feed = {
+    private readonly feed = {
         isEntry: (launch: LaunchInfo): boolean =>
             this.runtime.platform === 'douyin' && String(launch.scene ?? '').endsWith('3041'),
         onStatus: (listener: (status: 'feedEnter' | 'feedExit') => void, owner: ScopeContract): void => {
@@ -322,7 +287,7 @@ export class ChannelSdkSession {
             }),
     };
 
-    readonly recorder = {
+    private readonly recorder = {
         snapshot: (): RecorderSnapshot =>
             this.adapter.recorder?.snapshot() ?? Object.freeze({ state: 'idle', startedAtMs: 0, durationMs: 0 }),
         start: (owner: ScopeContract): Promise<void> =>
@@ -357,7 +322,7 @@ export class ChannelSdkSession {
         recorder: this.recorder,
     });
 
-    readonly customerService = {
+    private readonly customerService = {
         open: (owner: ScopeContract): Promise<void> =>
             sdkInvocation.invokeImmediate(this, owner, (signal) => {
                 if (!this.adapter.customerService) throw sdkScheduling.unsupported('客服');
@@ -365,7 +330,7 @@ export class ChannelSdkSession {
             }),
     };
 
-    readonly input = {
+    private readonly input = {
         text: (value: string, maxLength: number, owner: ScopeContract): Promise<string> =>
             sdkInvocation.invoke(
                 this,
@@ -387,7 +352,7 @@ export class ChannelSdkSession {
         input: this.input,
     });
 
-    readonly system = {
+    readonly device = {
         vibrate: (owner: ScopeContract, kind: 'short' | 'long' = 'short'): Promise<void> =>
             sdkInvocation.invoke(this, owner, (signal) => {
                 const adapter = this.adapter;
@@ -410,9 +375,6 @@ export class ChannelSdkSession {
             }),
     };
 
-    /** Alias matching grouped `device` naming alongside `system`. */
-    readonly device = this.system;
-
     readonly lifecycle = {
         getEnterTime: (): number => this.lastEntryTime,
         getLaunchOptions: (): LaunchInfo => this.platformAdapter.launch?.() ?? emptyLaunch(),
@@ -428,6 +390,7 @@ export class ChannelSdkSession {
         readonly runtime: SdkRuntime,
         public readonly owner: ScopeContract,
         public readonly platformAdapter: SdkAdapter,
+        services: { readonly clock: ClockDriver; readonly audio?: AudioEngineContract },
         integrations: Readonly<Record<string, SdkIntegrationFactory>> = {},
         public readonly privacy?: PrivacyGateContract,
     ) {
@@ -463,6 +426,7 @@ export class ChannelSdkSession {
         }
         this.adapters = Array.from(instances);
         this.simulation = this.adapter.simulation;
+        this.rewarded = channelRewardedAds(this, services.clock, services.audio);
         this.capabilities = Object.freeze({
             auth: !!this.adapter.login,
             interstitial: !!this.adapter.interstitial && !!config.sdk.ads.interstitial,

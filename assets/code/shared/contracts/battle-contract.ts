@@ -14,6 +14,8 @@ export interface BattleStageResult {
     readonly harvestedFruit: number;
 }
 
+export type SettleBattle = (result: BattleStageResult) => void;
+
 export const BattleStagePageKey = defineViewKey<BattleStageParams, BattleStageResult, 'page'>(
     'battle.stage-page',
     'page',

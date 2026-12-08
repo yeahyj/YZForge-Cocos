@@ -1,5 +1,5 @@
 import type { Disposable } from '../contracts';
-import type { NodeHostAdapter, RuntimeNode } from './node-host';
+import type { NodeHostAdapter, PooledOverlayHost, RuntimeNode } from './node-host';
 import { NodePool } from './sprite-slot';
 
 /* ============================================================================
@@ -27,7 +27,7 @@ export interface FlyRewardRequest {
 
 export interface FlyRewardLayerOptions<TNode extends RuntimeNode> {
     readonly container: TNode;
-    readonly host: NodeHostAdapter<TNode>;
+    readonly host: PooledOverlayHost<TNode> & Pick<NodeHostAdapter<TNode>, 'setScale' | 'setSpriteAsset'>;
     /** Projects cross-view world coordinates into `container` overlay local coordinates. */
     readonly worldToOverlayLocal?: (worldPos: Point2D) => Point2D;
     readonly createIconNode?: () => TNode;

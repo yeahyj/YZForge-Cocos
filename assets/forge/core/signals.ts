@@ -14,7 +14,7 @@ import type {
     SyncFn,
     SyncUpdater,
 } from '../contracts';
-import { rememberSignalWrite } from './signal-rollback';
+import { hasDraftWrites, readSignalDraft, stageSignalWrite, withCommittedSignals } from './signal-draft';
 import { ForgeError, assertSyncFunction, assertSyncValue } from './errors';
 import {
     activeConsumer,
@@ -34,12 +34,8 @@ import {
 export { untracked } from './signal-dependencies';
 
 /**
- * Fine-Grained Reactive Dependency Graph (Signal / Computed / Effect / Batch).
- *
- * Uses doubly-linked `DepLink` edges between producers (`SignalNode` / `ComputedNode`)
- * and consumers (`ComputedNode` / `EffectNode`) to avoid per-frame Set allocations,
- * eliminate diamond glitches, prune stale conditional branches automatically, and enforce
- * strictly synchronous evaluation at both compile time and runtime.
+ * Fine-grained synchronous signals with lazy computed values and batched effects.
+ * Each tracking pass reuses linked dependencies and prunes stale conditional branches.
  */
 
 const STATE_CLEAN = 0;
@@ -128,19 +124,18 @@ class SignalNode<T> implements ProducerNode {
         if (activeConsumer !== null) {
             linkProducerToConsumer(this, activeConsumer);
         }
-        return this.value;
+        return this.peek();
     }
 
     peek(): T {
-        return this.value;
+        return readSignalDraft(this, this.value);
     }
 
     write(next: T): void {
         assertSyncValue(next, 'signal.set');
-        if (this.equals(this.value, next)) {
+        if (this.equals(this.peek(), next) || stageSignalWrite(this, next)) {
             return;
         }
-        rememberSignalWrite(this, this.value);
         this.value = next;
         this.version++;
         writeVersion++;
@@ -168,6 +163,7 @@ class ComputedNode<T> implements ProducerNode, ConsumerNode {
     private value!: T;
     private hasValue = false;
     private computing = false;
+    private failure?: { error: unknown };
     private checkedAt = -1;
     private readonly equals: (a: T, b: T) => boolean;
 
@@ -221,32 +217,49 @@ class ComputedNode<T> implements ProducerNode, ConsumerNode {
         const prev = beginTracking(this);
         try {
             const next = assertSyncValue(this.compute(), 'computed');
-            if (!this.hasValue || !this.equals(this.value, next)) {
+            if (this.failure || !this.hasValue || !this.equals(this.value, next)) {
                 this.value = next;
                 this.hasValue = true;
                 this.version++;
             }
+            this.failure = undefined;
+        } catch (error) {
+            this.failure = { error };
+            this.version++;
+        } finally {
             this.state = STATE_CLEAN;
             this.checkedAt = writeVersion;
-        } finally {
             this.computing = false;
             endTracking(this, prev);
         }
     }
 
     read(): T {
+        if (hasDraftWrites()) {
+            if (activeConsumer) {
+                withCommittedSignals(() => this.refresh());
+                linkProducerToConsumer(this, activeConsumer);
+            }
+            if (this.computing) throw new ForgeError('FORGE_SIGNAL_CYCLE', 'Cycle in transaction projection');
+            this.computing = true;
+            try {
+                return untracked(() => assertSyncValue(this.compute(), 'computed'));
+            } finally {
+                this.computing = false;
+            }
+        }
         this.refresh();
         if (activeConsumer !== null) {
             linkProducerToConsumer(this, activeConsumer);
         }
+        if (this.failure) throw this.failure.error;
         return this.value;
     }
 
     peek(): T {
         const prev = swapActiveConsumer(null);
         try {
-            this.refresh();
-            return this.value;
+            return this.read();
         } finally {
             swapActiveConsumer(prev);
         }
@@ -440,7 +453,8 @@ export function computed<T>(compute: SyncFn<T>, options?: SignalOptions<T>): Com
         () => node.read(),
         () => node.peek(),
         () => {
-            node.refresh();
+            if (hasDraftWrites()) withCommittedSignals(() => node.refresh());
+            else node.refresh();
             return node.version;
         },
     ) as Computed<T>;

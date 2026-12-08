@@ -17,12 +17,12 @@ description: "Inspect and edit Cocos Creator 3.8.8 scenes, prefabs, AssetDB asse
    - Check `npm run mcp -- get_editor_state '{}'` or `get_project_info`.
    - Resolve real UUIDs and `db://assets/...` URLs before mutating scene/prefab nodes.
 2. **Edit in the right context**:
-   - Edit TypeScript, JSON configs, and `.ui.json` blueprints with workspace file tools, run `npm run generate` when schemas/configs change, refresh `db://assets` via MCP, and run `npm run check` + `npm run typecheck`.
+   - Edit TypeScript and project configs with workspace file tools. Author prefixed binding nodes and the three view role references in Creator. Run `npm run generate` when schemas/configs change, refresh `db://assets` via MCP, and run `npm run check` and `npm run typecheck`.
    - Use `execute_javascript` with `context="scene"` for live scene/prefab hierarchy updates, and `context="editor"` for `Editor.Message.request('asset-db', ...)`.
    - Construct fresh `new cc.Node()` instances when adding children inside a Prefab—never `cc.instantiate()` an edited sibling inside the same Prefab.
 3. **Single-owner UI layout & safe-area baseline**:
    - Design resolution (`settings/v2/packages/project.json`) is **1920×1080**, `fitWidth=false`, `fitHeight=true`.
-   - Assign **one owner** per transform property: keep root full-screen (`forgeMaskHost`) and animate an inner `node_panel` / `node_content` child (`forgePanel` / `forgeContent`).
+   - Assign **one owner** per transform property. Keep the root full-screen (`forgeMaskHost`) and animate an inner `Panel` or `Content` node (`forgePanel` / `forgeContent`).
    - Use `@forge/runtime` safe-area utilities (`excludeMenuCapsule`, `computeSymmetricSafeRect`, `computeCenteredPanelRect`, `fitHudTopRow`) for WeChat/Douyin capsule & notch adaptation.
 4. **Validate**:
    - Check `get_recent_logs` and run `npm run verify` before finishing.

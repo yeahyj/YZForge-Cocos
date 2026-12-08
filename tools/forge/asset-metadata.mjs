@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { walkFiles } from './project-files.mjs';
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -47,18 +46,6 @@ export function encodeUuid(uuid) {
     return out;
 }
 
-/**
- * Deterministic 22-char Creator-compatible `fileId` generator derived from a stable blueprint ID.
- */
-export function deterministicFileId(seed) {
-    const digest = createHash('sha256').update(String(seed)).digest();
-    let out = '';
-    for (let i = 0; i < 22; i++) {
-        out += BASE64_CHARS[digest[i] & 63];
-    }
-    return out;
-}
-
 export const IMPORTER_TO_ASSET_KIND = Object.freeze({
     prefab: 'Prefab',
     'sprite-frame': 'SpriteFrame',
@@ -69,91 +56,25 @@ export const IMPORTER_TO_ASSET_KIND = Object.freeze({
     'spine-data': 'SkeletonData',
 });
 
-async function walkFiles(dir, suffix) {
-    let entries;
-    try {
-        entries = await readdir(dir, { withFileTypes: true });
-    } catch (err) {
-        if (err.code === 'ENOENT') return [];
-        throw err;
-    }
-    const results = [];
-    for (const entry of entries) {
-        if (entry.isSymbolicLink()) continue;
-        const full = resolve(dir, entry.name);
-        if (entry.isDirectory()) {
-            results.push(...(await walkFiles(full, suffix)));
-        } else if (!suffix || entry.name.endsWith(suffix)) {
-            results.push(full);
-        }
-    }
-    return results;
-}
-
-/**
- * Read-only scan of all `.meta` files under `assetsDir`. Never modifies any file.
- */
 export async function scanAssetMetadata(assetsDir) {
-    const metaFiles = await walkFiles(assetsDir, '.meta');
-    const byUuid = new Map();
-    const scriptsByUuid = new Map();
-    const bundles = [];
-
-    for (const metaPath of metaFiles) {
+    const assets = new Map();
+    for (const metaPath of await walkFiles(assetsDir, '.meta')) {
         const meta = JSON.parse(await readFile(metaPath, 'utf8'));
         const sourcePath = metaPath.slice(0, -'.meta'.length);
-        if (meta.uuid) {
-            const record = {
-                uuid: meta.uuid,
-                sourcePath,
-                metaPath,
-                importer: meta.importer ?? '',
-                isBundle: meta.userData?.isBundle === true,
-                bundleName: meta.userData?.bundleName ?? basename(sourcePath),
-                subMetas: meta.subMetas ?? {},
-            };
-            byUuid.set(meta.uuid, record);
-            if (record.isBundle) {
-                bundles.push(record);
-            }
-            if (meta.importer === 'typescript' && sourcePath.endsWith('.ts')) {
-                try {
-                    const code = await readFile(sourcePath, 'utf8');
-                    const ccMatch = /@ccclass\(\s*['"]([^'"]+)['"]\s*\)/.exec(code);
-                    const classMatch = /export\s+(?:abstract\s+)?class\s+([A-Za-z0-9_$]+)/.exec(code);
-                    scriptsByUuid.set(meta.uuid, {
-                        uuid: meta.uuid,
-                        compressedUuid: encodeUuid(meta.uuid),
-                        sourcePath,
-                        ccclassName: ccMatch?.[1] ?? classMatch?.[1] ?? basename(sourcePath, '.ts'),
-                        exportedClass: classMatch?.[1] ?? basename(sourcePath, '.ts'),
-                    });
-                } catch {
-                    /* Source file may be absent for external meta only. */
-                }
+        function register(entry, subKey) {
+            if (entry.uuid)
+                assets.set(entry.uuid, {
+                    sourcePath,
+                    importer: entry.importer,
+                    isBundle: entry.userData?.isBundle === true,
+                    isSubAsset: subKey !== undefined,
+                    subKey,
+                });
+            for (const [key, child] of Object.entries(entry.subMetas ?? {})) {
+                if (child && typeof child === 'object') register(child, key);
             }
         }
-
-        const registerSubs = (subs, prefix) => {
-            for (const [subKey, subVal] of Object.entries(subs ?? {})) {
-                if (!subVal || typeof subVal !== 'object') continue;
-                const subName = subVal.displayName ?? subVal.name ?? subKey;
-                if (subVal.uuid) {
-                    byUuid.set(subVal.uuid, {
-                        uuid: subVal.uuid,
-                        sourcePath,
-                        metaPath,
-                        importer: subVal.importer ?? '',
-                        subKey,
-                        subSuffix: `${prefix}/${subName}`,
-                        isSubAsset: true,
-                    });
-                }
-                registerSubs(subVal.subMetas, `${prefix}/${subName}`);
-            }
-        };
-        registerSubs(meta.subMetas, '');
+        register(meta);
     }
-
-    return { byUuid, scriptsByUuid, bundles };
+    return assets;
 }

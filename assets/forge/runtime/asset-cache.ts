@@ -1,4 +1,12 @@
-import type { AssetCacheContract, AssetCacheStats, AssetKey, AssetLease, ScopeContract } from '../contracts';
+import type {
+    AssetCacheContract,
+    AssetCacheStats,
+    AssetTypeMap,
+    AssetKind,
+    AssetKey,
+    AssetLease,
+    ScopeContract,
+} from '../contracts';
 import type { RuntimeTelemetry } from './telemetry';
 import { ForgeError, forgeInvariant } from '../core/errors';
 
@@ -19,8 +27,8 @@ export interface LoadedAssetPayload<T = unknown> {
 }
 
 export interface AssetBackendDriver {
-    load<T>(key: AssetKey<T>): Promise<LoadedAssetPayload<T>>;
-    release(key: AssetKey<unknown>, asset: unknown): void;
+    load<K extends AssetKind>(key: AssetKey<K>): Promise<LoadedAssetPayload<AssetTypeMap[K]>>;
+    release(key: AssetKey, asset: unknown): void;
 }
 
 export interface AssetCacheOptions {
@@ -32,7 +40,7 @@ export interface AssetCacheOptions {
 }
 
 interface CacheRecord {
-    readonly key: AssetKey<unknown>;
+    readonly key: AssetKey;
     asset: unknown;
     loaded: boolean;
     byteSize: number;
@@ -78,7 +86,7 @@ export class AssetCache implements AssetCacheContract {
         };
     }
 
-    getSync<T>(key: AssetKey<T>): T | undefined {
+    getSync<K extends AssetKind>(key: AssetKey<K>): AssetTypeMap[K] | undefined {
         const record = this.entries.get(key.id);
         if (!record || !record.loaded) {
             this.syncMisses++;
@@ -90,13 +98,13 @@ export class AssetCache implements AssetCacheContract {
             this.idleLru.delete(key.id);
             this.idleLru.set(key.id, record);
         }
-        return record.asset as T;
+        return record.asset as AssetTypeMap[K];
     }
 
     /**
      * Synchronous lease acquisition when `getSync(key)` is already warm — 0 microtasks!
      */
-    acquireSync<T>(key: AssetKey<T>, owner: ScopeContract): AssetLease<T> | undefined {
+    acquireSync<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): AssetLease<AssetTypeMap[K]> | undefined {
         forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache is disposed');
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', `Cannot acquire "${key.id}" on disposed Scope`);
         const record = this.entries.get(key.id);
@@ -105,14 +113,14 @@ export class AssetCache implements AssetCacheContract {
         }
         this.syncHits++;
         const timing = this.options.telemetry?.begin('asset.acquire', key.id);
-        const lease = this.mintLease<T>(record, owner);
+        const lease = this.mintLease<AssetTypeMap[K]>(record, owner);
         timing?.cache('warm');
         timing?.stage('resources');
         timing?.end('ok');
         return lease;
     }
 
-    acquire<T>(key: AssetKey<T>, owner: ScopeContract): Promise<AssetLease<T>> {
+    acquire<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): Promise<AssetLease<AssetTypeMap[K]>> {
         const timing = this.options.telemetry?.begin('asset.acquire', key.id);
         if (!timing) return this.acquireLease(key, owner);
         const existing = this.entries.get(key.id);
@@ -135,7 +143,10 @@ export class AssetCache implements AssetCacheContract {
         }
     }
 
-    private acquireLease<T>(key: AssetKey<T>, owner: ScopeContract): Promise<AssetLease<T>> {
+    private acquireLease<K extends AssetKind>(
+        key: AssetKey<K>,
+        owner: ScopeContract,
+    ): Promise<AssetLease<AssetTypeMap[K]>> {
         forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache is disposed');
         if (owner.disposed) {
             return Promise.reject(
@@ -145,7 +156,7 @@ export class AssetCache implements AssetCacheContract {
 
         let record = this.entries.get(key.id);
         if (record && record.loaded) {
-            return Promise.resolve(this.mintLease<T>(record, owner));
+            return Promise.resolve(this.mintLease<AssetTypeMap[K]>(record, owner));
         }
 
         if (!record) {
@@ -210,22 +221,12 @@ export class AssetCache implements AssetCacheContract {
         const rawWait = targetRecord.loadingPromise!.then(
             () => {
                 targetRecord.inFlightWaiters--;
-                const pin = this.createRawPin<T>(targetRecord);
+                const pin = this.createRawPin<AssetTypeMap[K]>(targetRecord, owner.disposed ? undefined : owner);
                 if (this.disposed) {
                     pin.release();
                     throw new ForgeError('FORGE_ASSET_CACHE_DISPOSED', 'AssetCache disposed while loading');
                 }
-                if (owner.disposed) {
-                    // Hand `pin` directly to `guardAsync`'s `onLateResolve` without attaching to disposed owner.
-                    return pin;
-                }
-                try {
-                    // Bind synchronously in the same microtask turn so zero lease gap exists!
-                    return owner.holdLease(pin);
-                } catch (err) {
-                    pin.release();
-                    throw err;
-                }
+                return pin;
             },
             (err) => {
                 targetRecord.inFlightWaiters--;
@@ -245,16 +246,15 @@ export class AssetCache implements AssetCacheContract {
         );
     }
 
-    async preload(keys: readonly AssetKey<unknown>[], owner: ScopeContract): Promise<void> {
+    async preload(keys: readonly AssetKey[], owner: ScopeContract): Promise<void> {
         await Promise.all(keys.map((k) => this.acquire(k, owner)));
     }
 
     private mintLease<T>(record: CacheRecord, owner: ScopeContract): AssetLease<T> {
-        const lease = this.createRawPin<T>(record);
-        return owner.holdLease(lease);
+        return this.createRawPin<T>(record, owner);
     }
 
-    private createRawPin<T>(record: CacheRecord): AssetLease<T> {
+    private createRawPin<T>(record: CacheRecord, owner?: ScopeContract): AssetLease<T> {
         if (this.idleLru.has(record.key.id)) {
             this.idleLru.delete(record.key.id);
             this.currentLruBytes = Math.max(0, this.currentLruBytes - record.byteSize);
@@ -262,8 +262,9 @@ export class AssetCache implements AssetCacheContract {
         record.activeLeases++;
 
         let released = false;
+        let detach: (() => void) | undefined;
         const lease: AssetLease<T> = {
-            key: record.key as AssetKey<T>,
+            key: record.key,
             asset: record.asset as T,
             get released(): boolean {
                 return released;
@@ -271,6 +272,8 @@ export class AssetCache implements AssetCacheContract {
             release: (): void => {
                 if (released) return;
                 released = true;
+                detach?.();
+                detach = undefined;
                 record.activeLeases = Math.max(0, record.activeLeases - 1);
                 if (record.activeLeases === 0 && record.inFlightWaiters === 0 && record.loaded) {
                     if (this.disposed) {
@@ -281,6 +284,7 @@ export class AssetCache implements AssetCacheContract {
                 }
             },
         };
+        detach = owner?.onDispose(lease.release);
         return lease;
     }
 
@@ -302,8 +306,13 @@ export class AssetCache implements AssetCacheContract {
     trimLru(targetBytes = this.maxLruBytes): number {
         const limit = Math.max(0, targetBytes);
         let evicted = 0;
-        for (const [id, record] of Array.from(this.idleLru.entries())) {
-            if (this.currentLruBytes <= limit) break;
+        if (this.currentLruBytes <= limit) return 0;
+        const candidates = this.idleLru.entries();
+        let remaining = this.idleLru.size;
+        while (remaining-- > 0 && this.currentLruBytes > limit) {
+            const next = candidates.next();
+            if (next.done) break;
+            const [id, record] = next.value;
             if (record.activeLeases > 0 || record.inFlightWaiters > 0) {
                 this.idleLru.delete(id);
                 this.currentLruBytes = Math.max(0, this.currentLruBytes - record.byteSize);

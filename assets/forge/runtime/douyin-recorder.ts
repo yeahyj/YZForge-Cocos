@@ -166,13 +166,13 @@ export function createDouyinRecorder(
                         ...callbacks,
                         channel: 'video',
                         title,
-                        videoTopics: [topic],
-                        hashtag_list: [topic],
+                        videoTopics: topic ? [topic] : [],
+                        hashtag_list: topic ? [topic] : [],
                         extra: {
                             videoPath: path,
                             video_title: title,
-                            videoTopics: [topic],
-                            hashtag_list: [topic],
+                            videoTopics: topic ? [topic] : [],
+                            hashtag_list: topic ? [topic] : [],
                         },
                     });
                 }).then(() => {

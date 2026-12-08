@@ -1,6 +1,6 @@
 import { open, readFile, stat } from 'node:fs/promises';
 import { extname, relative } from 'node:path';
-import { unzipSync } from 'fflate';
+import yauzl from 'yauzl';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { walkFiles } from './project-files.mjs';
 
@@ -50,14 +50,26 @@ async function readPackage(file, channel) {
         const extensions = channel === 'ios-app' ? ['.ipa'] : ['.apk', '.aab'];
         if (!info.isFile() || !extensions.includes(format))
             throw Error('Expected a native package: ' + (channel === 'ios-app' ? '.app or .ipa' : '.apk or .aab'));
-        const selected = unzipSync(await readFile(file), {
-            filter(entry) {
-                if (entry.name.endsWith('/')) return false;
-                contents.set(entry.name, entry.originalSize);
-                return settingsFile.test(entry.name) || isAppFile(entry.name);
-            },
-        });
-        for (const [name, bytes] of Object.entries(selected)) inspect(name, bytes);
+        const archive = await yauzl.openPromise(file);
+        try {
+            for await (const entry of archive.eachEntry()) {
+                const name = entry.fileName;
+                if (name.endsWith('/')) continue;
+                contents.set(name, entry.uncompressedSize);
+                if (!settingsFile.test(name) && !isAppFile(name)) continue;
+                const stream = await archive.openReadStreamPromise(entry);
+                const chunks = [];
+                let length = 0;
+                for await (const chunk of stream) {
+                    chunks.push(chunk);
+                    length += chunk.length;
+                    if (!settingsFile.test(name) && length >= 4) break;
+                }
+                inspect(name, Buffer.concat(chunks));
+            }
+        } finally {
+            archive.close();
+        }
     }
     const unpackedBytes = [...contents.values()].reduce((sum, bytes) => sum + bytes, 0);
     return {

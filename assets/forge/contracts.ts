@@ -11,7 +11,6 @@ export type {
     SyncFn,
     SyncUpdater,
     Disposable,
-    PoolReturnTarget,
     ScopeSnapshot,
     ScopeContract,
     ReadonlySignal,
@@ -28,7 +27,7 @@ export type {
     ServerClockSample,
     CalendarClockContract,
     SimStepResult,
-    SimClockContract,
+    FixedStepClockContract,
     SecondTickerContract,
     StorageBackend,
     PersistKey,
@@ -46,6 +45,7 @@ export type {
 } from './core/contracts-lifecycle';
 export type {
     AssetKind,
+    AssetTypeMap,
     AssetKey,
     AssetLease,
     AssetCacheContract,

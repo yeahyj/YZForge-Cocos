@@ -9,11 +9,6 @@ export {
     NativeOrderedEventBridge,
 } from './native-events';
 
-/* ============================================================================
- * 3. HotUpdateValidator — APK Per-Bundle Staged Download + Whole-Release Atomic
- *    Switch & Crash/Corruption Rollback
- * ========================================================================== */
-
 export interface HotUpdateFileEntry {
     readonly path: string;
     readonly sizeBytes: number;
@@ -38,12 +33,14 @@ export interface HotUpdateReleaseManifest {
 }
 
 export interface HotUpdateFsAdapter {
-    readFile(path: string): string | null;
-    writeFile(path: string, content: string): void;
+    readFile(path: string): Uint8Array | null;
+    writeFile(path: string, content: Uint8Array): void;
+    listReleaseIds?(): readonly string[];
     removePath(path: string): void;
 }
 
 export interface HotUpdateStatePointer {
+    readonly revision: number;
     readonly activeReleaseId: string | null;
     readonly previousReleaseId: string | null;
     readonly pendingVerification: boolean;
@@ -54,13 +51,15 @@ export interface HotUpdateValidatorOptions {
     readonly clientVersion: string;
     readonly assetFormatVersion: number;
     readonly fs: HotUpdateFsAdapter;
-    readonly downloadFile: (releaseId: string, bundle: string, filePath: string) => Promise<string>;
+    readonly downloadFile: (releaseId: string, bundle: string, filePath: string) => Promise<Uint8Array>;
+    /** Computes the content digest used by the signed manifest. */
+    readonly digest: (bytes: Uint8Array) => string;
     readonly verifySignature: (canonicalPayload: string, signature: string) => boolean;
     readonly maxBootAttemptsBeforeRollback?: number;
 }
 
 export interface HotUpdateApplyResult {
-    readonly status: 'activated' | 'up-to-date' | 'incompatible-client' | 'invalid-signature' | 'failed';
+    readonly status: 'activated' | 'superseded' | 'up-to-date' | 'incompatible-client' | 'invalid-signature' | 'failed';
     readonly activeReleaseId: string | null;
     readonly downloadedBundles: readonly string[];
     readonly reusedFiles: number;
@@ -103,6 +102,16 @@ const POINTER_ROLLBACK_ANCHOR_PATH = 'hotupdate/active-pointer.prev.json';
 
 export class HotUpdateValidator {
     private readonly maxBootAttempts: number;
+    private readonly encoder = new TextEncoder();
+    private readonly decoder = new TextDecoder();
+    private staging: Promise<unknown> = Promise.resolve();
+    private readText(path: string): string | null {
+        const bytes = this.opts.fs.readFile(path);
+        return bytes === null ? null : this.decoder.decode(bytes);
+    }
+    private writeText(path: string, text: string): void {
+        this.opts.fs.writeFile(path, this.encoder.encode(text));
+    }
 
     constructor(private readonly opts: HotUpdateValidatorOptions) {
         this.maxBootAttempts = Math.max(1, opts.maxBootAttemptsBeforeRollback ?? 2);
@@ -110,19 +119,20 @@ export class HotUpdateValidator {
 
     readPointer(): HotUpdateStatePointer {
         for (const p of [POINTER_PRIMARY_PATH, POINTER_BACKUP_PATH, POINTER_ROLLBACK_ANCHOR_PATH]) {
-            const raw = this.opts.fs.readFile(p);
+            const raw = this.readText(p);
             if (!raw) continue;
             try {
                 const parsed = JSON.parse(raw) as HotUpdateStatePointer & { checksum?: string };
                 const { checksum, ...body } = parsed;
                 if (checksum === computeChecksum(JSON.stringify(body))) {
-                    return body;
+                    return { ...body, revision: body.revision ?? 0 };
                 }
             } catch {
                 /* Fall back to backup / rollback anchor pointer */
             }
         }
         return {
+            revision: 0,
             activeReleaseId: null,
             previousReleaseId: null,
             pendingVerification: false,
@@ -130,24 +140,25 @@ export class HotUpdateValidator {
         };
     }
 
-    private writePointerAtomically(next: HotUpdateStatePointer): void {
+    private writePointerAtomically(next: Omit<HotUpdateStatePointer, 'revision'>): void {
         const envelope = (body: HotUpdateStatePointer) =>
             JSON.stringify({ ...body, checksum: computeChecksum(JSON.stringify(body)) });
-        const previous = envelope(this.readPointer());
-        const updated = envelope(next);
+        const current = this.readPointer();
+        const previous = envelope(current);
+        const updated = envelope({ ...next, revision: current.revision + 1 });
         const fs = this.opts.fs;
-        if (fs.readFile(POINTER_ROLLBACK_ANCHOR_PATH) !== previous) {
-            fs.writeFile(POINTER_ROLLBACK_ANCHOR_PATH, previous);
+        if (this.readText(POINTER_ROLLBACK_ANCHOR_PATH) !== previous) {
+            this.writeText(POINTER_ROLLBACK_ANCHOR_PATH, previous);
         }
-        if (fs.readFile(POINTER_BACKUP_PATH) !== previous) {
-            fs.writeFile(POINTER_BACKUP_PATH, previous);
+        if (this.readText(POINTER_BACKUP_PATH) !== previous) {
+            this.writeText(POINTER_BACKUP_PATH, previous);
         }
         try {
-            fs.writeFile(POINTER_PRIMARY_PATH, updated);
-            fs.writeFile(POINTER_BACKUP_PATH, updated);
+            this.writeText(POINTER_PRIMARY_PATH, updated);
+            this.writeText(POINTER_BACKUP_PATH, updated);
         } catch (error) {
             try {
-                fs.writeFile(POINTER_PRIMARY_PATH, previous);
+                this.writeText(POINTER_PRIMARY_PATH, previous);
             } catch {
                 try {
                     fs.removePath(POINTER_PRIMARY_PATH);
@@ -155,8 +166,8 @@ export class HotUpdateValidator {
                     /* Primary already absent or unreadable; checksum fallback reads backup/anchor */
                 }
                 try {
-                    if (fs.readFile(POINTER_BACKUP_PATH) !== previous) {
-                        fs.writeFile(POINTER_BACKUP_PATH, previous);
+                    if (this.readText(POINTER_BACKUP_PATH) !== previous) {
+                        this.writeText(POINTER_BACKUP_PATH, previous);
                     }
                 } catch {
                     /* `POINTER_ROLLBACK_ANCHOR_PATH` still preserves verified `previous` */
@@ -195,7 +206,7 @@ export class HotUpdateValidator {
 
     private checkInstalledRelease(releaseId: string): boolean {
         try {
-            const raw = this.opts.fs.readFile(this.manifestPath(releaseId));
+            const raw = this.readText(this.manifestPath(releaseId));
             if (!raw) return false;
             const m = JSON.parse(raw) as HotUpdateReleaseManifest;
             return (
@@ -227,7 +238,19 @@ export class HotUpdateValidator {
         }
 
         const bundleNames = new Set(manifest.bundles.map((b) => b.bundle));
+        const segment = (name: string) => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(name);
+        if (!segment(manifest.releaseId) || bundleNames.size !== manifest.bundles.length)
+            return { ok: false, reason: 'invalid-dependency' };
         for (const b of manifest.bundles) {
+            if (
+                !segment(b.bundle) ||
+                b.bundle === 'manifest.json' ||
+                new Set(b.files.map((f) => f.path)).size !== b.files.length ||
+                b.files.some(
+                    (f) => !f.path.split('/').every(segment) || !Number.isSafeInteger(f.sizeBytes) || f.sizeBytes < 0,
+                )
+            )
+                return { ok: false, reason: 'invalid-dependency' };
             for (const dep of b.dependencies ?? []) {
                 if (!bundleNames.has(dep)) {
                     return { ok: false, reason: 'invalid-dependency' };
@@ -253,19 +276,24 @@ export class HotUpdateValidator {
             for (const f of b.files) {
                 const content = this.opts.fs.readFile(this.fileStagePath(manifest.releaseId, b.bundle, f.path));
                 if (content === null) return false;
-                if (new TextEncoder().encode(content).byteLength !== f.sizeBytes) return false;
-                if (computeChecksum(content) !== f.checksum) return false;
+                if (content.byteLength !== f.sizeBytes) return false;
+                if (this.opts.digest(content) !== f.checksum) return false;
             }
         }
         return true;
     }
 
-    /**
-     * Downloads required (+ optional requested) bundles into `hotupdate/releases/<releaseId>/...`,
-     * reuses any already-verified staged files on resume, and atomically switches active pointer
-     * ONLY after 100% of required bundles pass checksum & size verification!
-     */
-    async stageAndActivate(
+    /** Staged files can be reused after interruption. Activation requires the original pointer revision. */
+    stageAndActivate(
+        manifest: HotUpdateReleaseManifest,
+        extras: readonly string[] = [],
+    ): Promise<HotUpdateApplyResult> {
+        const run = this.staging.then(() => this.stage(manifest, extras));
+        this.staging = run.catch(() => {});
+        return run;
+    }
+
+    private async stage(
         manifest: HotUpdateReleaseManifest,
         extraOptionalBundles: readonly string[] = [],
     ): Promise<HotUpdateApplyResult> {
@@ -301,6 +329,21 @@ export class HotUpdateValidator {
             };
         }
 
+        if ([pointer.activeReleaseId, pointer.previousReleaseId].includes(manifest.releaseId)) {
+            const saved = this.readText(this.manifestPath(manifest.releaseId));
+            if (
+                !saved ||
+                canonicalizeManifestForSignature(JSON.parse(saved)) !== canonicalizeManifestForSignature(manifest)
+            )
+                return {
+                    status: 'failed',
+                    activeReleaseId: pointer.activeReleaseId,
+                    downloadedBundles: [],
+                    reusedFiles: 0,
+                    downloadedFiles: 0,
+                    error: 'An installed release ID cannot be reassigned',
+                };
+        }
         if (pointer.activeReleaseId === manifest.releaseId && this.verifyReleaseIntegrity(manifest, orderedBundles)) {
             return {
                 status: 'up-to-date',
@@ -323,17 +366,14 @@ export class HotUpdateValidator {
                     const existing = this.opts.fs.readFile(dest);
                     if (
                         existing !== null &&
-                        new TextEncoder().encode(existing).byteLength === f.sizeBytes &&
-                        computeChecksum(existing) === f.checksum
+                        existing.byteLength === f.sizeBytes &&
+                        this.opts.digest(existing) === f.checksum
                     ) {
                         reusedFiles++;
                         continue;
                     }
                     const payload = await this.opts.downloadFile(manifest.releaseId, b.bundle, f.path);
-                    if (
-                        new TextEncoder().encode(payload).byteLength !== f.sizeBytes ||
-                        computeChecksum(payload) !== f.checksum
-                    ) {
+                    if (payload.byteLength !== f.sizeBytes || this.opts.digest(payload) !== f.checksum) {
                         throw new ForgeError(
                             'FORGE_HOTUPDATE_CORRUPT_FILE',
                             `Digest mismatch on ${b.bundle}/${f.path} in release ${manifest.releaseId}`,
@@ -356,14 +396,24 @@ export class HotUpdateValidator {
                 );
             }
 
-            this.opts.fs.writeFile(this.manifestPath(manifest.releaseId), JSON.stringify(manifest));
+            const current = this.readPointer();
+            if (current.revision !== pointer.revision) {
+                return {
+                    status: 'superseded',
+                    activeReleaseId: current.activeReleaseId,
+                    downloadedBundles,
+                    reusedFiles,
+                    downloadedFiles,
+                };
+            }
+            this.writeText(this.manifestPath(manifest.releaseId), JSON.stringify(manifest));
 
             this.writePointerAtomically({
                 activeReleaseId: manifest.releaseId,
                 previousReleaseId:
-                    pointer.activeReleaseId !== manifest.releaseId
-                        ? pointer.activeReleaseId
-                        : pointer.previousReleaseId,
+                    pointer.pendingVerification || pointer.activeReleaseId === manifest.releaseId
+                        ? pointer.previousReleaseId
+                        : pointer.activeReleaseId,
                 pendingVerification: true,
                 bootAttempts: 0,
             });
@@ -378,7 +428,7 @@ export class HotUpdateValidator {
         } catch (err) {
             return {
                 status: 'failed',
-                activeReleaseId: pointer.activeReleaseId,
+                activeReleaseId: this.readPointer().activeReleaseId,
                 downloadedBundles,
                 reusedFiles,
                 downloadedFiles,
@@ -387,11 +437,7 @@ export class HotUpdateValidator {
         }
     }
 
-    /**
-     * Executed on startup BEFORE mounting dynamic bundles:
-     * - Checks active release integrity
-     * - Enforces boot-crash watchdog (`bootAttempts >= maxBootAttempts` -> automatic atomic rollback!)
-     */
+    /** Verify the active release before mounting its bundles. */
     onBootCheck(): { readonly activeReleaseId: string | null; readonly rolledBack: boolean } {
         const ptr = this.readPointer();
         if (!ptr.activeReleaseId) {
@@ -420,6 +466,23 @@ export class HotUpdateValidator {
             pendingVerification: false,
             bootAttempts: 0,
         });
+    }
+
+    /** Called between update passes. Neither pointer target may be reclaimed. */
+    async pruneReleases(): Promise<void> {
+        const cleanup = this.staging.then(() => {
+            const pointer = this.readPointer();
+            for (const id of this.opts.fs.listReleaseIds?.() ?? []) {
+                if (
+                    /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(id) &&
+                    id !== pointer.activeReleaseId &&
+                    id !== pointer.previousReleaseId
+                )
+                    this.opts.fs.removePath('hotupdate/releases/' + id);
+            }
+        });
+        this.staging = cleanup.catch(() => {});
+        await cleanup;
     }
 
     rollback(): { readonly activeReleaseId: string | null; readonly rolledBack: boolean } {

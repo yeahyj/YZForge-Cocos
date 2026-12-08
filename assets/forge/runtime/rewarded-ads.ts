@@ -7,6 +7,9 @@ import type {
     ScopeContract,
 } from '../contracts';
 import { foregroundDeadline } from '../core/clock';
+import type { ChannelSdkSession } from './channel-sdk-session';
+import { createSdkAbortController } from './sdk-lifecycle';
+import { refreshBanners, trackPhysical } from './sdk-scheduling';
 import { Scope } from '../core/scope';
 import { signal } from '../core/signals';
 
@@ -24,15 +27,18 @@ export interface RewardedAdOutcome {
     readonly status: 'completed' | 'skipped' | 'busy' | 'timeout' | 'unavailable' | 'failed';
     readonly placement: string;
     readonly reason?: string;
+    readonly completedCount?: number;
 }
 
 export interface RewardedAdDriver {
     isAvailable(placement: string): boolean;
+    /** Resolves after the SDK confirms that this presentation has ended. */
+    waitForDismissal(placement: string, scope: ScopeContract): Promise<void>;
     loadAndShow(
         placement: string,
         callbacks: {
             onShown: () => void;
-            onClosed: (completed: boolean) => void;
+            onClosed: (completed: boolean, count?: number) => void;
             onError: (reason: string) => void;
         },
     ): (() => void | PromiseLike<void>) | void;
@@ -120,8 +126,12 @@ export class RewardedAdController implements Disposable {
                 try {
                     const result = cancel();
                     if (result !== undefined) {
-                        // An asynchronous abort cannot prove the native presentation has stopped.
-                        void Promise.resolve(result).catch(() => {});
+                        void Promise.resolve(result).then(
+                            () => {
+                                if (!shown) finish();
+                            },
+                            () => {},
+                        );
                         return false;
                     }
                     return !shown;
@@ -133,7 +143,13 @@ export class RewardedAdController implements Disposable {
                 if (ended || settled) return;
                 settle(outcome);
                 this.stateSig.set('settling');
-                if (abortLoading()) finish();
+                if (abortLoading()) {
+                    finish();
+                    return;
+                }
+                releaseAudio?.();
+                releaseAudio = undefined;
+                void this.opts.driver.waitForDismissal(placement, adScope).then(finish, () => {});
             };
             this.cancelActive = () => {
                 settle({ status: 'failed', placement, reason: 'disposed' });
@@ -142,7 +158,7 @@ export class RewardedAdController implements Disposable {
             };
             if (owner)
                 detachOwner = owner.onDispose(() => {
-                    if (!shown) timeout({ status: 'failed', placement, reason: 'owner-disposed' });
+                    timeout({ status: 'failed', placement, reason: 'owner-disposed' });
                 });
             try {
                 this.stateSig.set('loading');
@@ -175,10 +191,14 @@ export class RewardedAdController implements Disposable {
                             adScope,
                         );
                     },
-                    onClosed: (completed) => {
+                    onClosed: (completed, count) => {
                         if (ended) return;
                         if (completed && !settled) this.lastCompletedAtMs = this.opts.clock.monotonicMs();
-                        settle({ status: completed ? 'completed' : 'skipped', placement });
+                        settle({
+                            status: completed ? 'completed' : 'skipped',
+                            placement,
+                            completedCount: completed ? (count ?? 1) : 0,
+                        });
                         finish();
                     },
                     onError: (reason) => {
@@ -206,4 +226,60 @@ export class RewardedAdController implements Disposable {
         }
         this.stateSig.set('idle');
     }
+}
+
+/** Binds the same foreground controller to channel inventory and the SDK's shared fullscreen lock. */
+export function channelRewardedAds(
+    sdk: ChannelSdkSession,
+    clock: ClockDriver,
+    audio?: AudioEngineContract,
+): RewardedAdController {
+    let dismiss: (() => Promise<void>) | undefined;
+    return new RewardedAdController({
+        clock,
+        audio,
+        privacy: sdk.privacy,
+        driver: {
+            isAvailable(placement) {
+                return (
+                    sdk.phase === 'ready' &&
+                    !sdk.videoBusy &&
+                    Boolean(sdk.adapter.rewardedVideo) &&
+                    Boolean(sdk.config.sdk.ads[placement] || sdk.adapter.simulation)
+                );
+            },
+            loadAndShow(placement, callbacks) {
+                const operation = createSdkAbortController();
+                sdk.videoBusy = true;
+                refreshBanners(sdk);
+                const request = Promise.resolve().then(() =>
+                    sdk.adapter.rewardedVideo!(
+                        sdk.config.sdk.ads[placement] ?? '',
+                        operation.signal,
+                        callbacks.onShown,
+                    ),
+                );
+                const physical = trackPhysical(sdk, request, 'rewarded-video')
+                    .then(
+                        (result) => {
+                            if (result.status === 'unknown') callbacks.onError('Unconfirmed ad completion');
+                            else callbacks.onClosed(result.status === 'completed', result.completedCount);
+                        },
+                        (error) => callbacks.onError(String(error)),
+                    )
+                    .finally(() => {
+                        operation.dispose();
+                        sdk.videoBusy = false;
+                        dismiss = undefined;
+                        refreshBanners(sdk);
+                    });
+                dismiss = () => {
+                    operation.abort(new Error('Rewarded video dismissed'));
+                    return physical;
+                };
+                return dismiss;
+            },
+            waitForDismissal: () => dismiss?.() ?? Promise.resolve(),
+        },
+    });
 }

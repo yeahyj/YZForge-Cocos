@@ -3,8 +3,44 @@ import { resolve } from 'node:path';
 import ts from 'typescript';
 import { createDiagnostic } from './diagnostics.mjs';
 
-export function extractImports(filePath, sourceText) {
-    const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+export function createSourceWorkspace() {
+    const texts = new Map(),
+        trees = new Map(),
+        imports = new Map();
+    const canonical = ts.createGetCanonicalFileName(ts.sys.useCaseSensitiveFileNames);
+    const text = (file) => {
+        const path = canonical(resolve(file));
+        if (!texts.has(path)) texts.set(path, readFile(file, 'utf8'));
+        return texts.get(path);
+    };
+    const tree = (file, source) => {
+        const path = canonical(resolve(file));
+        if (!trees.has(path)) trees.set(path, ts.createSourceFile(resolve(file), source, ts.ScriptTarget.Latest, true));
+        return trees.get(path);
+    };
+    return {
+        text,
+        tree,
+        async program(files, declarations, options) {
+            await Promise.all(files.map(async (file) => tree(file, await text(file))));
+            const host = ts.createCompilerHost(options, true);
+            const load = host.getSourceFile.bind(host);
+            host.getSourceFile = (file, ...args) => trees.get(canonical(resolve(file))) ?? load(file, ...args);
+            return ts.createProgram([...files, ...declarations], options, host);
+        },
+        imports(file, source) {
+            const path = resolve(file);
+            if (!imports.has(path)) imports.set(path, extractImports(path, source, tree(path, source)));
+            return imports.get(path);
+        },
+    };
+}
+
+export function extractImports(
+    filePath,
+    sourceText,
+    sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true),
+) {
     const edges = [];
 
     const record = (node, specNode, isTypeOnly, eager = true) => {
@@ -38,6 +74,8 @@ export function extractImports(filePath, sourceText) {
                     node.exportClause.elements.length > 0 &&
                     node.exportClause.elements.every((el) => el.isTypeOnly));
             record(node, node.moduleSpecifier, onlyTypes);
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+            record(node, node.argument.literal, true, false);
         } else if (
             ts.isCallExpression(node) &&
             (node.expression.kind === ts.SyntaxKind.ImportKeyword ||

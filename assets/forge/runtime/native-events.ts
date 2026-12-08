@@ -44,7 +44,7 @@ export class AndroidBackRouter<TNode = unknown> implements Disposable {
             // 2. Popup Stack: close top active popup, or absorb while preparing/entering/closing
             if (snap.popups.length > 0) {
                 const topPopup = snap.popups[snap.popups.length - 1];
-                if (topPopup.state === 'closing' || topPopup.state === 'preparing' || topPopup.state === 'entering') {
+                if (topPopup.state === 'closing' || topPopup.state === 'entering') {
                     return 'ignored-closing';
                 }
                 const closed = await this.opts.ui.closeTop('popup');
@@ -54,7 +54,7 @@ export class AndroidBackRouter<TNode = unknown> implements Disposable {
             // 3. Secondary Page Stack: pop back to previous page when depth > 1
             if (snap.pages.length > 1) {
                 const topPage = snap.pages[snap.pages.length - 1];
-                if (topPage.state === 'closing' || topPage.state === 'preparing' || topPage.state === 'entering') {
+                if (topPage.state === 'closing' || topPage.state === 'entering') {
                     return 'ignored-closing';
                 }
                 const popped = await this.opts.ui.closeTop('page');
@@ -62,6 +62,7 @@ export class AndroidBackRouter<TNode = unknown> implements Disposable {
             }
 
             // 4. Root Scene / Root Page -> Channel Exit Confirmation
+            if (snap.pages[0]?.state === 'preparing' || snap.pendingScene) return 'ignored-closing';
             await this.opts.onChannelExitConfirm();
             return 'exit-confirm';
         } finally {

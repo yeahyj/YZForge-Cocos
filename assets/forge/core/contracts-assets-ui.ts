@@ -21,18 +21,21 @@ export type AssetKind =
  * Lightweight serializable asset key safe to export from shared contract files
  * without importing engine classes or concrete feature bundles.
  */
-export interface AssetKey<T = unknown> {
+export interface AssetTypeMap {
+    readonly [kind: string]: unknown;
+}
+
+export interface AssetKey<K extends AssetKind = AssetKind> {
     readonly id: string;
     readonly bundle: string;
     readonly path: string;
-    readonly type: AssetKind;
+    readonly type: K;
     /** Optional estimated memory footprint in bytes (CPU + GPU texture). */
     readonly estimatedBytes?: number;
-    readonly __assetType?: () => T;
 }
 
 export interface AssetLease<T = unknown> {
-    readonly key: AssetKey<T>;
+    readonly key: AssetKey;
     readonly asset: T;
     readonly released: boolean;
     release(): void;
@@ -43,8 +46,8 @@ export interface AssetCacheContract extends Disposable {
      * Fast path: 0-microtask synchronous lookup for resident or warm LRU assets.
      * Returns `undefined` on miss without triggering I/O.
      */
-    getSync<T>(key: AssetKey<T>): T | undefined;
-    acquireSync<T>(key: AssetKey<T>, owner: ScopeContract): AssetLease<T> | undefined;
+    getSync<K extends AssetKind>(key: AssetKey<K>): AssetTypeMap[K] | undefined;
+    acquireSync<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): AssetLease<AssetTypeMap[K]> | undefined;
 
     /**
      * Slow path: Deduplicated async load bound to `owner`.
@@ -52,10 +55,10 @@ export interface AssetCacheContract extends Disposable {
      * before completion, safely parks/releases the asset upon physical completion and rejects
      * with `FORGE_SCOPE_DISPOSED`.
      */
-    acquire<T>(key: AssetKey<T>, owner: ScopeContract): Promise<AssetLease<T>>;
+    acquire<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): Promise<AssetLease<AssetTypeMap[K]>>;
 
     /** Acquires multiple required first-screen assets in parallel under `owner`. */
-    preload(keys: readonly AssetKey<unknown>[], owner: ScopeContract): Promise<void>;
+    preload(keys: readonly AssetKey[], owner: ScopeContract): Promise<void>;
 
     /** Evicts idle zero-reference LRU assets down to `targetBytes` (defaults to configured `maxBytes`). */
     trimLru(targetBytes?: number): number;
@@ -145,7 +148,7 @@ export interface ViewDescriptor<P = unknown, R = unknown, L extends UILayer = UI
     readonly key: ViewKey<P, R, L>;
     readonly prepare?: (owner: ScopeContract) => void | Promise<void>;
     readonly prefab?: AssetKey<'Prefab'>;
-    readonly preloadAssets?: readonly AssetKey<unknown>[];
+    readonly preloadAssets?: readonly AssetKey[];
     readonly cachePolicy?: ViewCachePolicy;
     readonly modal?: boolean;
     readonly overlayKind?: OverlayKind;
@@ -215,7 +218,9 @@ export type VirtualTemplateSource<TNode = unknown> =
 
 export interface VirtualListLayoutConfig<T> {
     readonly direction?: 'vertical' | 'horizontal';
+    /** Items per row for vertical scrolling, or per column for horizontal scrolling. */
     readonly columns?: number;
+    /** Physical width and height, independent of scroll direction. */
     readonly itemWidth: number;
     readonly itemHeight: number | ((item: T, index: number) => number);
     readonly spacingX?: number;

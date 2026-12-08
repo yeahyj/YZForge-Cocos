@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { call } from './mcp.mjs';
+
+async function until(read, label, timeout = 45000) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+        const value = await read();
+        if (value) return value;
+        await delay(100);
+    }
+    throw Error('Timed out waiting for ' + label);
+}
+
+let url = process.env.FORGE_SMOKE_URL;
+if (!url) {
+    const editor = await call('get_editor_state');
+    assert.equal(editor.data.scene.sceneName, 'Bootstrap', 'Open Bootstrap in Creator before the smoke test');
+    url = (await call('get_preview_mode')).data.localUrl;
+    assert.ok(url, 'Enable browser preview in Creator');
+}
+const base = await realpath(tmpdir());
+const profile = await mkdtemp(join(base, 'forge-preview-'));
+const binary =
+    process.env.CHROME_BIN ??
+    (process.platform === 'win32'
+        ? join(process.env.ProgramFiles, 'Google/Chrome/Application/chrome.exe')
+        : 'google-chrome');
+const browser = spawn(
+    binary,
+    [
+        '--headless=new',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--enable-unsafe-swiftshader',
+        '--use-angle=swiftshader',
+        '--remote-debugging-port=0',
+        '--user-data-dir=' + profile,
+        '--window-size=1280,900',
+        'about:blank',
+    ],
+    { windowsHide: true, stdio: 'ignore' },
+);
+let ws;
+const exited = new Promise((resolve) => {
+    browser.once('exit', resolve);
+    browser.once('error', resolve);
+});
+try {
+    const port = await until(
+        () =>
+            readFile(join(profile, 'DevToolsActivePort'), 'utf8').then(
+                (s) => s.split('\n')[0],
+                () => null,
+            ),
+        'Chrome debugging port',
+    );
+    const tabs = await fetch('http://127.0.0.1:' + port + '/json/list').then((r) => r.json());
+    ws = new WebSocket(tabs.find((t) => t.type === 'page').webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+        ws.onopen = resolve;
+        ws.onerror = reject;
+    });
+    let id = 0;
+    const replies = new Map();
+    ws.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        const waiter = replies.get(message.id);
+        if (!waiter) return;
+        replies.delete(message.id);
+        if (message.error) waiter.reject(Error(message.error.message));
+        else waiter.resolve(message.result);
+    };
+    const send = (method, params = {}) =>
+        new Promise((resolve, reject) => {
+            replies.set(++id, { resolve, reject });
+            ws.send(JSON.stringify({ id, method, params }));
+        });
+    const evaluate = async (expression) => {
+        const value = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+        if (value.exceptionDetails)
+            throw Error(value.exceptionDetails.exception?.description ?? value.exceptionDetails.text);
+        return value.result.value;
+    };
+    await send('Page.navigate', { url });
+    await until(
+        () =>
+            evaluate(
+                "window.cc?.director?.getScene()?.getComponentsInChildren(cc.Button).some(b=>b.node.name==='btn_shop')",
+            ),
+        'lobby',
+    );
+    const bridgeModule = new URL('../../assets/forge/runtime/cocos-bridge.ts', import.meta.url).href;
+    await evaluate(`(async () => {
+        const api = await System.import(${JSON.stringify(bridgeModule)});
+        const { director, Director } = await System.import('cc');
+        const owner = director.getScene().getComponentInChildren('boot.GameRoot').scope.child('preview-frames');
+        const result = window.forgeFrameCheck = { events: [], done: false };
+        let phase;
+        for (const [name, event] of [
+            ['beforeUpdate', Director.EVENT_BEFORE_UPDATE], ['update', Director.EVENT_AFTER_UPDATE],
+            ['layout', Director.EVENT_BEFORE_DRAW], ['afterDraw', Director.EVENT_AFTER_DRAW]
+        ]) director.once(event, () => { phase = name; });
+        const record = name => result.events.push([name, phase]);
+        const nativeBridge = api.createCocosNativeEventBridge(api.createCocosClockDriver(owner), owner);
+        nativeBridge.on('sample', () => record('native'), owner);
+        nativeBridge.postFromNative({ type: 'sample', payload: null });
+
+        const other = owner.child('cancelled'), update = () => { record('update'); };
+        api.onCocosFrame('update', update, other);
+        api.onCocosFrame('update', update, owner);
+        other.dispose();
+        const layout = () => record('layout');
+        const cancel = api.onceCocosFrame('layout', layout);
+        api.onceCocosFrame('layout', layout);
+        cancel();
+        const invalidate = api.watchCocosViewport(owner, () => record('viewport'), undefined, false);
+        invalidate(); invalidate();
+        api.createCocosNodeHost().scheduleEndOfFrame(() => {
+            record('cleanup');
+            owner.dispose();
+            api.onceCocosFrame('beforeUpdate', () => {
+                api.onceCocosFrame('afterDraw', () => { result.done = true; });
+            });
+        });
+    })()`);
+    const phases = await until(
+        () => evaluate('window.forgeFrameCheck.done && window.forgeFrameCheck.events'),
+        'frame phases and subscription cancellation',
+    );
+    assert.deepEqual(phases, [
+        ['native', 'beforeUpdate'],
+        ['update', 'update'],
+        ['layout', 'layout'],
+        ['viewport', 'layout'],
+        ['cleanup', 'afterDraw'],
+    ]);
+    const guideModule = new URL('../../assets/forge/runtime/GuideCutoutOverlay.ts', import.meta.url).href;
+    await evaluate(`(async () => {
+        const e = await System.import('cc');
+        const { GuideCutoutOverlay } = await System.import(${JSON.stringify(guideModule)});
+        const { onCocosFrame } = await System.import(${JSON.stringify(bridgeModule)});
+        const canvas = e.director.getScene().getComponentInChildren(e.Canvas).node;
+        const owner = e.director.getScene().getComponentInChildren('boot.GameRoot').scope.child('preview-guide');
+        const child = (parent, name) => {
+            const node = new e.Node(name);
+            node.layer = parent.layer;
+            parent.addChild(node);
+            node.addComponent(e.UITransform).setContentSize(100, 100);
+            return node;
+        };
+        const root = child(canvas, 'PreviewGuide'), target = child(canvas, 'PreviewTarget');
+        target.addComponent(e.Button);
+        const guide = root.addComponent(GuideCutoutOverlay);
+        guide.visual = child(root, 'Visual');
+        guide.holeMask = child(guide.visual, 'Hole').addComponent(e.Mask);
+        guide.holeMask.type = e.Mask.Type.GRAPHICS_STENCIL;
+        guide.holeMask.inverted = true;
+        guide.shade = child(guide.holeMask.node, 'Shade').addComponent(e.Graphics);
+        guide.outline = child(guide.visual, 'Outline').addComponent(e.Graphics);
+        guide.messageLabel = child(guide.visual, 'Message').addComponent(e.Label);
+        guide.inputShield = child(guide.visual, 'Shield');
+        guide.inputShield.addComponent(e.BlockInputEvents);
+
+        const focus = guide.begin(owner);
+        const clicked = focus.waitForClick({key: 'target', value: target, scope: owner, isCurrent: () => true}, {message: '', durationMs: 50}, owner);
+        const stop = onCocosFrame('afterDraw', () => target.emit(e.Button.EventType.CLICK), owner);
+        clicked.then(() => {
+            stop();
+            focus.close();
+            window.forgeGuideCheck = { visible: guide.visual.active, cleanups: owner.inspect().cleanupCount };
+        }, error => { window.forgeGuideCheck = { error: String(error) }; }).finally(() => {
+            owner.dispose();
+            root.destroy();
+            target.destroy();
+        });
+    })()`);
+    assert.deepEqual(await until(() => evaluate('window.forgeGuideCheck'), 'guide focus and cleanup'), {
+        visible: false,
+        cleanups: 0,
+    });
+    const pageStack = () =>
+        evaluate(
+            "cc.director.getScene().getComponentInChildren('lobby.LobbyHomePage').deps.ui.inspect().pages.map(p => p.viewId)",
+        );
+    const snap = () =>
+        evaluate(`(() => {
+        const scene = cc.director.getScene(), canvas = document.querySelector('#GameCanvas');
+        const camera = scene.getComponentInChildren(cc.Canvas).cameraComponent, bounds = canvas.getBoundingClientRect();
+        const buttons = Object.fromEntries(scene.getComponentsInChildren(cc.Button).filter(b=>b.node.activeInHierarchy && b.interactable).map(b=>{
+            const p=camera.worldToScreen(b.node.worldPosition);
+            return [b.node.name, {x: bounds.left+p.x/canvas.width*bounds.width, y: bounds.bottom-p.y/canvas.height*bounds.height}];
+        }));
+        const nodes = [scene], popups = [], blockers = [];
+        for(let i=0;i<nodes.length;i++) {
+            const n=nodes[i]; nodes.push(...n.children);
+            if(n.name==='LobbyShopPopup') popups.push(n.name);
+            if(n.name.startsWith('ModalBlocker_')) blockers.push({visible: (camera.visibility & n.layer)!==0, name:n.name, width:n.getComponent('cc.UITransform')?.width??0, components:n.components.map(c=>c.__classname__)});
+        }
+        const wallet=scene.getComponentsInChildren(cc.Label).find(l=>l.node.name==='lbl_wallet')?.string;
+        return {buttons,popups,blockers,wallet};
+    })()`);
+    const click = async (point) => {
+        assert.ok(point, 'Missing interactive button');
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+    };
+    // Place the existing opener over a free corner of the eventual scrim in this disposable preview.
+    // Count the raw Cocos Button event as well as the application's navigation result.
+    await evaluate(`(() => {
+        const scene = cc.director.getScene(), camera = scene.getComponentInChildren(cc.Canvas).cameraComponent;
+        const node = scene.getComponentsInChildren(cc.Button).find(b => b.node.name === 'btn_shop').node;
+        const canvas = document.querySelector('#GameCanvas'), screen = camera.worldToScreen(node.worldPosition);
+        screen.y = 0.90 * canvas.height;
+        const world = camera.screenToWorld(screen);
+        node.setWorldPosition(world.x, world.y, node.worldPosition.z);
+        window.forgeShopClicks = 0;
+        node.on(cc.Button.EventType.CLICK, () => window.forgeShopClicks++);
+    })()`);
+    const home = await snap();
+    assert.match(home.wallet, /金币: 50/);
+    await click(home.buttons.btn_shop);
+    await until(async () => (await snap()).popups.length === 1, 'shop popup');
+    assert.deepEqual(
+        await evaluate(`(() => {
+        const view = cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup');
+        return [view.resolveBoundNode('') === view.node, view.lblClaimFree.node.parent === view.btnClaimFree.node,
+            view.lblBuyPack.node.parent === view.btnBuyPack.node, view.lblClaimFree !== view.lblBuyPack];
+    })()`),
+        [true, true, true, true],
+    );
+    assert.equal(
+        await evaluate(`(() => {
+        const home = cc.director.getScene().getComponentInChildren('lobby.LobbyHomePage');
+        const descriptor = home.deps.ui.windows.descriptors.get('lobby.home-page');
+        const shopPrefab = cc.assetManager.getBundle('res-lobby').get('prefabs/LobbyShopPopup', cc.Prefab);
+        try { descriptor.createView(shopPrefab).node.destroy(); } catch (error) { return error.code; }
+    })()`),
+        'FORGE_PREFAB_VIEW_ROOT',
+    );
+    await delay(450);
+    const shop = await snap();
+    assert.ok(
+        shop.blockers.length === 1 && shop.blockers[0].visible && shop.blockers[0].width > 0,
+        JSON.stringify(shop.blockers),
+    );
+    // A second press at the actual shop opener must not reach the page under the modal.
+    await click(home.buttons.btn_shop);
+    await delay(400);
+    assert.equal((await snap()).popups.length, 1);
+    assert.equal(await evaluate('window.forgeShopClicks'), 1);
+    const captions = () =>
+        evaluate(`(() => {
+        const view = cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup');
+        return { free: view.btnClaimFree.node.getComponentInChildren(cc.Label).string,
+                 pack: view.btnBuyPack.node.getComponentInChildren(cc.Label).string };
+    })()`);
+    const offers = await captions();
+    assert.match(offers.pack, /金币/);
+    await click(shop.buttons.btn_claim_free);
+    await until(async () => (await captions()).free.includes('今日已领'), 'free reward caption');
+    assert.equal((await captions()).pack, offers.pack);
+    await click(shop.buttons.btn_close);
+    await until(async () => (await snap()).popups.length === 0, 'shop closed');
+    const before = (await snap()).wallet;
+    // Hold the real bundle callback, then deliver the same engine event the native back bridge receives.
+    await evaluate(`(() => {
+        const load = cc.assetManager.loadBundle;
+        cc.assetManager.loadBundle = function(name, ...args) {
+            if (name === 'code-battle') {
+                window.forgeResumeBundle = () => { cc.assetManager.loadBundle = load; load.call(cc.assetManager, name, ...args); };
+                return;
+            }
+            return load.call(this, name, ...args);
+        };
+    })()`);
+    await click(home.buttons.btn_play);
+    await until(() => evaluate('typeof window.forgeResumeBundle === "function"'), 'cold battle request');
+    await evaluate(
+        "System.import('cc').then(e => e.input._emitEvent(new e.EventKeyboard(e.KeyCode.MOBILE_BACK, e.Input.EventType.KEY_DOWN)))",
+    );
+    assert.deepEqual(await pageStack(), ['lobby.home-page']);
+    await evaluate('window.forgeResumeBundle()');
+    await until(() => evaluate("!!cc.assetManager.getBundle('code-battle')"), 'late battle bundle');
+    assert.deepEqual(await pageStack(), ['lobby.home-page']);
+    assert.ok(!(await snap()).buttons.btn_settle);
+    await click(home.buttons.btn_play);
+    const crop = await until(async () => (await snap()).buttons.btn_harvest, 'ripe crop');
+    await click(crop);
+    await until(async () => !(await snap()).buttons.btn_harvest, 'harvest registered');
+    await click((await snap()).buttons.btn_settle);
+    const expectedGold = Number(/金币: ([0-9]+)/.exec(before)[1]) + 30;
+    await until(async () => (await snap()).wallet?.startsWith('金币: ' + expectedGold + ' '), '30 gold settlement');
+    // Restart the composition root in this disposable browser and fail its first lobby UI installation.
+    await evaluate(`(async () => {
+        const e = await System.import('cc');
+        const scene = e.director.getScene(), original = scene.getComponentInChildren('boot.GameRoot');
+        const host = original.node, uiRoot = original.uiRoot;
+        const Entry = e.js.getClassByName('lobby.LobbyModuleEntry'), install = Entry.prototype.install;
+        const test = window.forgeIsolatedBoot = { installs: 0, registrations: 0 };
+        Entry.prototype.install = function(ctx) {
+            Entry.prototype.install = install;
+            test.installs++;
+            const module = install.call(this, ctx);
+            return { ...module, registerViews(views) {
+                test.ui = views.ui;
+                if (++test.registrations === 1) throw Error('preview fixture: lobby registration failed');
+                module.registerViews(views);
+            }};
+        };
+        original.destroy();
+        test.restart = () => { host.addComponent(e.js.getClassByName('boot.GameRoot')).uiRoot = uiRoot; };
+    })()`);
+    await until(
+        () => evaluate("!cc.director.getScene().getComponentInChildren('boot.GameRoot')"),
+        'previous app shutdown',
+    );
+    await evaluate('window.forgeIsolatedBoot.restart()');
+    await until(
+        () =>
+            evaluate(
+                'window.forgeIsolatedBoot.registrations === 1 && window.forgeIsolatedBoot.ui.inspect().pages.length === 0',
+            ),
+        'failed lobby registration',
+    );
+    await evaluate(`(() => {
+        const test = window.forgeIsolatedBoot;
+        void test.ui.open({id:'battle.stage-page',layer:'page'},{stageId:1,runId:1000}).then(result=>{ test.result=result; });
+    })()`);
+    await click(await until(async () => (await snap()).buttons.btn_harvest, 'harvest without lobby UI'));
+    await until(async () => !(await snap()).buttons.btn_harvest, 'second harvest registered');
+    await click((await snap()).buttons.btn_settle);
+    await until(() => evaluate("window.forgeIsolatedBoot.result?.status === 'completed'"), 'standalone settlement');
+    assert.deepEqual(
+        await evaluate('[window.forgeIsolatedBoot.installs,window.forgeIsolatedBoot.registrations]'),
+        [1, 1],
+    );
+    await evaluate("void window.forgeIsolatedBoot.ui.open({id:'lobby.home-page',layer:'page'})");
+    await until(
+        async () => (await snap()).wallet?.startsWith('金币: ' + (expectedGold + 30) + ' '),
+        'wallet after lobby retry',
+    );
+    assert.equal(await evaluate('window.forgeIsolatedBoot.registrations'), 2);
+    console.log(
+        'Creator preview passed: frame phases and cancellation, guide focus, modal input, cold navigation, harvest, settlement and battle entry after failed lobby registration.',
+    );
+    await send('Browser.close');
+} finally {
+    ws?.close();
+    browser.kill();
+    await exited;
+    if (dirname(await realpath(profile)) === base && basename(profile).startsWith('forge-preview-'))
+        await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}

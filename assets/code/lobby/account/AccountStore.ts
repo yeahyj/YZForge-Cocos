@@ -1,5 +1,5 @@
-import type { PersistKey, PersistStoreContract, ReadonlySignal, StorageBackend } from '@forge/contracts';
-import { ForgeError, TransactionalPersistStore, computed, forgeInvariant, signal } from '@forge/core';
+import type { PersistKey, ReadonlySignal } from '@forge/contracts';
+import { ForgeError, TransactionalPersistStore, computed, forgeInvariant } from '@forge/core';
 
 export interface WalletLedgerState {
     readonly gold: number;
@@ -14,13 +14,6 @@ function validWalletState(raw: unknown): raw is WalletLedgerState {
     return isNonNegInt(rec.gold) && isNonNegInt(rec.diamonds);
 }
 
-const DailyFreeDayKey: PersistKey<string> = {
-    id: 'account.free_day',
-    version: 1,
-    defaultValue: () => '',
-    validate: (v): v is string => typeof v === 'string',
-};
-
 const ActionSequenceKey: PersistKey<number> = {
     id: 'account.action_sequence',
     version: 1,
@@ -31,30 +24,24 @@ const ActionSequenceKey: PersistKey<number> = {
 /**
  * Canonical Signal Store backed by `TransactionalPersistStore` + `ReceiptStore`.
  * - Economy balances (`gold`, `diamonds`) commit atomically with idempotent receipt records.
- * - Peripheral flags (`DailyFreeDayKey`) share the same atomic transaction on claim.
  * - Zero `*Service` wrapper classes needed: ViewModels depend directly on `AccountStore`.
  */
 export class AccountStore {
-    private readonly txStore: TransactionalPersistStore;
     private readonly ledger;
-    private readonly freeDaySig;
 
     readonly gold: ReadonlySignal<number>;
     readonly diamonds: ReadonlySignal<number>;
 
     constructor(
-        disk: StorageBackend,
-        persist?: PersistStoreContract,
+        private readonly txStore: TransactionalPersistStore,
         private readonly currentDayKey: () => string = () => new Date().toISOString().slice(0, 10),
     ) {
-        this.txStore = new TransactionalPersistStore(disk, 'yzforge:', persist);
         this.ledger = this.txStore.openLedger<WalletLedgerState>({
             ledgerId: 'account.wallet',
             version: 1,
             initialState: () => ({ gold: 50, diamonds: 0 }),
             validateState: validWalletState,
         });
-        this.freeDaySig = signal(this.txStore.get(DailyFreeDayKey));
         this.gold = computed(() => this.ledger.state().gold);
         this.diamonds = computed(() => this.ledger.state().diamonds);
     }
@@ -68,32 +55,21 @@ export class AccountStore {
     }
 
     canClaimDailyFree(): boolean {
-        return this.freeDaySig() !== this.currentDayKey();
+        return !this.ledger.getReceipt(`daily_free:${this.currentDayKey()}`);
     }
 
     claimDailyFree(rewardDiamonds: number): 'claimed' | 'already-claimed' {
         forgeInvariant(isNonNegInt(rewardDiamonds) && rewardDiamonds > 0, 'SHOP_REWARD_INVALID', 'Invalid free reward');
         const today = this.currentDayKey();
-        if (this.freeDaySig.peek() === today) return 'already-claimed';
-
         const orderId = `daily_free:${today}`;
-        const outcome = this.txStore.commitReceipt(
-            this.ledger,
-            {
-                orderId,
-                channel: 'shop.free',
-                productId: 'daily_free',
-                payload: { today, rewardDiamonds },
-                applyState: (state) => ({
-                    ...state,
-                    diamonds: state.diamonds + rewardDiamonds,
-                }),
-            },
-            () => {
-                this.txStore.set(DailyFreeDayKey, today);
-                this.freeDaySig.set(today);
-            },
-        );
+        if (this.ledger.getReceipt(orderId)) return 'already-claimed';
+        const outcome = this.txStore.commitReceipt(this.ledger, {
+            orderId,
+            channel: 'shop.free',
+            productId: 'daily_free',
+            payload: { today, rewardDiamonds },
+            applyState: (state) => ({ ...state, diamonds: state.diamonds + rewardDiamonds }),
+        });
         return outcome.status === 'committed' ? 'claimed' : 'already-claimed';
     }
 

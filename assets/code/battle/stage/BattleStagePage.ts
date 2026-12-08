@@ -2,7 +2,7 @@ import { _decorator } from 'cc';
 import type { ClockDriver, ViewSessionHandle } from '@forge/contracts';
 import { createStopwatch, effect, forgeInvariant } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
-import type { BattleStageParams, BattleStageResult } from '@code/shared/contracts/battle-contract';
+import type { BattleStageParams, BattleStageResult, SettleBattle } from '@code/shared/contracts/battle-contract';
 import type { TbCrops } from '@code/shared/contracts/cfg/schema';
 import { BattleStagePageBinding } from './BattleStagePageBinding';
 import { BattleStageViewModel } from './BattleStageViewModel';
@@ -10,6 +10,7 @@ import { BattleStageViewModel } from './BattleStageViewModel';
 const { ccclass } = _decorator;
 
 export interface BattleStageDeps {
+    readonly settleBattle: SettleBattle;
     readonly clock: ClockDriver;
     readonly cropsTable: TbCrops;
     readonly toasts: ToastPort;
@@ -27,8 +28,8 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
 
     protected override onBind(session: ViewSessionHandle<BattleStageParams, BattleStageResult>): void {
         forgeInvariant(this.deps !== undefined, 'BATTLE_DEPS_MISSING', 'BattleStagePage requires attached deps');
-        const { clock, cropsTable, toasts } = this.deps;
-        const vm = new BattleStageViewModel(cropsTable, session.params);
+        const { clock, cropsTable, toasts, settleBattle } = this.deps;
+        const vm = new BattleStageViewModel(cropsTable, session.params, settleBattle);
         const elapsed = createStopwatch(clock, session.scope);
         this.advanceSimulation = () => vm.advanceTo(elapsed());
         session.scope.onDispose(() => {
@@ -47,7 +48,7 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
             }
         });
         this.bindClick(this.btnSettle, () => {
-            void session.finish(vm.buildResult());
+            void session.finish(vm.settle());
         });
     }
 

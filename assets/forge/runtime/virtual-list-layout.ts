@@ -1,4 +1,3 @@
-import type { NodeHostAdapter, RuntimeNode } from './node-host';
 import { forgeInvariant } from '../core/errors';
 import type { VirtualItemKey, VirtualListLayoutConfig } from '../contracts';
 interface NormalizedLayout<T> {
@@ -47,8 +46,11 @@ export function normalizeLayout<T>(cfg: VirtualListLayoutConfig<T>): NormalizedL
 
 export class VirtualListGeometry<T> {
     rowOffsets = new Float64Array(0);
-    rowHeights = new Float64Array(0);
+    private rowExtents = new Float64Array(0);
+    private itemHeights = new Float64Array(0);
+    private crossOffsets = new Float64Array(0);
     contentExtent = 0;
+    crossExtent = 0;
     private readonly horizontal: boolean;
     constructor(private readonly layout: NormalizedLayout<T>) {
         this.horizontal = layout.direction === 'horizontal';
@@ -56,25 +58,37 @@ export class VirtualListGeometry<T> {
     rebuild(items: readonly T[]): void {
         const rowCount = Math.ceil(items.length / this.layout.columns);
         this.rowOffsets = new Float64Array(rowCount);
-        this.rowHeights = new Float64Array(rowCount);
+        this.rowExtents = new Float64Array(rowCount);
+        const height = this.layout.itemHeight;
+        const variable = typeof height === 'function';
+        this.itemHeights = new Float64Array(variable ? items.length : 0);
+        this.crossOffsets = new Float64Array(variable && this.horizontal ? items.length : 0);
         const startPad = this.horizontal ? this.layout.paddingLeft : this.layout.paddingTop;
         const endPad = this.horizontal ? this.layout.paddingRight : this.layout.paddingBottom;
         const mainSpacing = this.horizontal ? this.layout.spacingX : this.layout.spacingY;
+        const crossStart = this.horizontal ? this.layout.paddingTop : this.layout.paddingLeft;
+        const crossEnd = this.horizontal ? this.layout.paddingBottom : this.layout.paddingRight;
+        const crossSpacing = this.horizontal ? this.layout.spacingY : this.layout.spacingX;
 
         let cursor = startPad;
+        this.crossExtent = crossStart + crossEnd;
         for (let r = 0; r < rowCount; r++) {
             this.rowOffsets[r] = cursor;
             let maxRowExtent = 0;
+            let across = crossStart;
             const baseIdx = r * this.layout.columns;
             const endCol = Math.min(items.length, baseIdx + this.layout.columns);
             for (let idx = baseIdx; idx < endCol; idx++) {
-                const rawH =
-                    typeof this.layout.itemHeight === 'function'
-                        ? this.layout.itemHeight(items[idx], idx)
-                        : this.layout.itemHeight;
-                if (rawH > maxRowExtent) maxRowExtent = rawH;
+                const h = variable ? height(items[idx], idx) : height;
+                if (variable) {
+                    this.itemHeights[idx] = h;
+                    if (this.horizontal) this.crossOffsets[idx] = across;
+                }
+                maxRowExtent = Math.max(maxRowExtent, this.horizontal ? this.layout.itemWidth : h);
+                across += (this.horizontal ? h : this.layout.itemWidth) + crossSpacing;
             }
-            this.rowHeights[r] = maxRowExtent;
+            this.crossExtent = Math.max(this.crossExtent, across - crossSpacing + crossEnd);
+            this.rowExtents[r] = maxRowExtent;
             cursor += maxRowExtent + (r + 1 < rowCount ? mainSpacing : 0);
         }
         this.contentExtent = rowCount === 0 ? startPad + endPad : cursor + endPad;
@@ -87,7 +101,7 @@ export class VirtualListGeometry<T> {
         let ans = rowCount - 1;
         while (lo <= hi) {
             const mid = (lo + hi) >>> 1;
-            if (this.rowOffsets[mid] + this.rowHeights[mid] >= offset) {
+            if (this.rowOffsets[mid] + this.rowExtents[mid] >= offset) {
                 ans = mid;
                 hi = mid - 1;
             } else {
@@ -114,27 +128,21 @@ export class VirtualListGeometry<T> {
         }
         return ans;
     }
-    place<TNode extends RuntimeNode>(host: NodeHostAdapter<TNode>, node: TNode, itemIndex: number): void {
+    itemRect(itemIndex: number) {
         const row = Math.floor(itemIndex / this.layout.columns);
         const col = itemIndex % this.layout.columns;
-        const mainPos = this.rowOffsets[row] ?? 0;
-        const rowH = this.rowHeights[row] ?? 0;
-        const crossPos =
-            (this.horizontal ? this.layout.paddingTop : this.layout.paddingLeft) +
-            col * (this.layout.itemWidth + this.layout.spacingX);
-        const w = this.horizontal ? rowH : this.layout.itemWidth;
-        const h = this.horizontal ? this.layout.itemWidth : rowH;
-        host.setSize(node, w, h);
-        if (this.horizontal) {
-            host.setPosition(node, mainPos, -crossPos);
-        } else {
-            host.setPosition(node, crossPos, -mainPos);
-        }
+        const main = this.rowOffsets[row];
+        const width = this.layout.itemWidth;
+        const height =
+            typeof this.layout.itemHeight === 'number' ? this.layout.itemHeight : this.itemHeights[itemIndex];
+        const x = this.horizontal ? main : this.layout.paddingLeft + col * (width + this.layout.spacingX);
+        const top = this.crossOffsets[itemIndex] ?? this.layout.paddingTop + col * (height + this.layout.spacingY);
+        return { x, y: -(this.horizontal ? top : main), width, height };
     }
     alignedOffset(index: number, viewportMain: number, align: 'start' | 'center' | 'end'): number {
         const row = Math.floor(index / this.layout.columns);
         const rowStart = this.rowOffsets[row];
-        const rowH = this.rowHeights[row];
+        const rowH = this.rowExtents[row];
         let targetOffset = rowStart;
         if (align === 'center') {
             targetOffset = rowStart - (viewportMain - rowH) / 2;

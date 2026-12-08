@@ -9,13 +9,13 @@ export function defineViewKey<P = void, R = void, L extends UILayer = UILayer>(i
     return Object.freeze({ id, layer });
 }
 
-export function defineAssetKey<T = unknown>(
+export function defineAssetKey<K extends AssetKind>(
     id: string,
     bundle: string,
     path: string,
-    type: AssetKind,
+    type: K,
     estimatedBytes?: number,
-): AssetKey<T> {
+): AssetKey<K> {
     return Object.freeze(
         estimatedBytes !== undefined ? { id, bundle, path, type, estimatedBytes } : { id, bundle, path, type },
     );

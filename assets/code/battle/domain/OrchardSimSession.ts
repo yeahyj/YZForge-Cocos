@@ -2,7 +2,7 @@ import type { ReadonlySignal } from '@forge/contracts';
 import { computed, signal } from '@forge/core';
 import {
     RevisionProjection,
-    SimulationClock,
+    DiscreteEventClock,
     WaypointGraph,
     assignWork,
     completeWork,
@@ -28,7 +28,7 @@ export interface OrchardSnapshot {
  * Zero `'cc'` and zero `@forge/runtime` dependencies — deterministic & snapshot-projected.
  */
 export class OrchardSimSession {
-    private readonly clock = new SimulationClock<'arrived' | 'ripe'>();
+    private readonly clock = new DiscreteEventClock<'arrived' | 'ripe'>();
     private readonly lanes = new WaypointGraph([
         { id: 0, x: 0, y: 0, adjacent: [1] },
         { id: 1, x: 1, y: 0, adjacent: [0] },

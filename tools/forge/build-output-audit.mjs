@@ -1,8 +1,10 @@
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { resolve, relative } from 'node:path';
+import { resolve, relative, basename } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { decodeUuid } from './asset-metadata.mjs';
 import { FEATURE_BUNDLE_DOMAINS, walkFiles, computeDirectoryBytes, readForgeProjectConfig } from './project-files.mjs';
+
+const BUNDLE_CONFIG_NAME = /^config(?:\.[\w-]+)?\.json$/;
 
 export const CHANNEL_BUDGET_PROFILES = Object.freeze({
     wechat: Object.freeze({
@@ -108,7 +110,7 @@ export async function auditBuildOutput(buildDir, options = {}) {
     for (const name of Object.values(layout?.resourceBundles ?? {})) {
         const path = subpackageRoots.find((entry) => bundleNames.get(entry) === name);
         const files = path ? await readdir(resolve(buildDir, path)).catch(() => []) : [];
-        const config = files.find((file) => /^config(?:\.[\w-]+)?\.json$/.test(file));
+        const config = files.find((file) => BUNDLE_CONFIG_NAME.test(file));
         const resource =
             config &&
             (await readFile(resolve(buildDir, path, config), 'utf8')
@@ -242,7 +244,8 @@ export async function auditBuildOutput(buildDir, options = {}) {
         }
     }
     if (excluded.size) {
-        for (const file of await walkFiles(buildDir, 'config.json')) {
+        for (const file of await walkFiles(buildDir, '.json')) {
+            if (!BUNDLE_CONFIG_NAME.test(basename(file))) continue;
             const manifest = JSON.parse(await readFile(file, 'utf8'));
             for (const id of manifest.uuids ?? []) {
                 const uuid = typeof id === 'string' ? decodeUuid(id.split('@')[0]) : undefined;

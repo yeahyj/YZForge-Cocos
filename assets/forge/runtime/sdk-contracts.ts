@@ -16,6 +16,7 @@ export interface GameSelection {
 /** Reusable share template; dynamic query parameters are passed at call time. */
 export interface ShareTemplate {
     readonly title: string;
+    readonly topic?: string;
     readonly imageUrl?: string;
 }
 
@@ -126,15 +127,6 @@ export interface DouyinDiamondPaymentOptions {
     readonly extraInfo: string;
 }
 
-export interface MiguPaymentOptions {
-    readonly mode: 'migu';
-    readonly contentCode: string;
-    readonly gameAccount: string;
-    readonly orderId: string;
-    readonly orderAmount: number;
-    readonly propName: string;
-}
-
 export interface WechatGoodsPaymentOptions {
     readonly mode: 'wechat-goods';
     readonly orderAmount: number;
@@ -142,8 +134,15 @@ export interface WechatGoodsPaymentOptions {
     readonly paySig: string;
     readonly signature: string;
 }
-export type SdkPaymentOptions =
-    GamePaymentOptions | DouyinDiamondPaymentOptions | MiguPaymentOptions | WechatGoodsPaymentOptions;
+export type SdkPaymentOptions = GamePaymentOptions | DouyinDiamondPaymentOptions | WechatGoodsPaymentOptions;
+
+/** Scoped native operations available while a channel owns the full-screen cashier. */
+export interface ChannelCashier {
+    readonly signal: HttpAbortSignal;
+    readonly platform?: 'android' | 'ios';
+    checkSession(): Promise<void>;
+    requestPlatformPayment(options: SdkPaymentOptions): Promise<GamePaymentResult>;
+}
 
 export interface RecorderSnapshot {
     readonly state: 'idle' | 'starting' | 'recording' | 'stopping';
@@ -229,7 +228,7 @@ export interface SdkAdapter extends SdkLifecycle {
     paymentSupported?(): boolean;
     checkPaymentSession?(signal: HttpAbortSignal): Promise<void>;
     requestGamePayment?(options: SdkPaymentOptions, signal: HttpAbortSignal): Promise<GamePaymentResult>;
-    rewardedVideo?(adUnitId: string, signal: HttpAbortSignal): Promise<RewardedResult>;
+    rewardedVideo?(adUnitId: string, signal: HttpAbortSignal, onShown: () => void): Promise<RewardedResult>;
     interstitial?(adUnitId: string, signal: HttpAbortSignal): Promise<InterstitialResult>;
     banner?(adUnitId: string): BannerHandle;
     share?(options: ShareTemplate & { readonly query: string }, signal: HttpAbortSignal): Promise<ShareResult>;

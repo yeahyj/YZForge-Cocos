@@ -26,9 +26,9 @@
    - 本地磁盘存档（`PersistKey.validate` / `openLedger.validateState`）、网络响应、Luban 导表期（`--strict`）与 JSON 资产加载边界（`unwrapLubanJson`）在**进入系统的边界做一次校验**。
    - 系统内部模块传参信任 TypeScript 严格类型与 `ReadonlySignal`，严禁在内部 getter/helper 里反复写防御性类型判断或深拷贝。
 5. **零手写路径查找，统一使用生成绑定类**：
-   - 视图继承 `npm run forge -- bind` 从 `project-settings/view-bindings.json` 生成的 `*Binding` 基类（如 `LobbyHomePage extends LobbyHomePageBinding`）。
+   - 在 Creator 将视图挂在 Prefab 根节点。`npm run forge -- bind` 根据该 Prefab 的节点前缀与实际组件生成相邻的 `*Binding.ts`，业务视图继承它。`btn_play` 生成 `btnPlay: Button`，静态装饰节点用普通名称，绑定字段名在本视图内唯一。
    - **严禁手写 `getChildByName`、`getChildByPath`、`find` 或 `resolveBoundNode`**（`FORGE_BINDING_UNTYPED`）。
-   - 弹窗与页面在 `project-settings/view-roles.json` 登记显式槽位（`forgeMaskHost`、`forgeContent`、`forgePanel`），根遮罩与内容动画节点物理分离。
+   - 在 Prefab 的视图组件上设置 `forgeMaskHost`、`forgeContent`、`forgePanel`。根遮罩与内部内容、动画节点物理分离。门禁检查嵌套 Prefab 和 Variant 的实际引用。
 6. **单向响应式与生命周期归属**：
    - `*ViewModel.ts` 保持 **100% 零 `'cc'` 与零 `@forge/runtime` 依赖**（`FORGE_VIEWMODEL_UI_DEPENDENCY`），可在纯 Node 环境通过 `parseLubanTable` 秒级单测。
    - 经济账本走 `TransactionalPersistStore.openLedger` + `commitReceipt` 原子幂等提交；外围普通键值走帧末合并 `PersistStore`。
@@ -44,5 +44,5 @@
 
 ## 4. 常用技能索引
 
-- 新增业务切片、Luban 配表导出、`view-bindings.json` 生成与诊断修复：查阅 [forge-authoring](.agents/skills/forge-authoring/SKILL.md)
+- 新增业务切片、Luban 配表导出、Prefab 前缀绑定生成与诊断修复：查阅 [forge-authoring](.agents/skills/forge-authoring/SKILL.md)
 - Creator 场景/预制体编辑、UI 适配与 MCP 交互：查阅 [forge-cocos-mcp](.agents/skills/forge-cocos-mcp/SKILL.md)

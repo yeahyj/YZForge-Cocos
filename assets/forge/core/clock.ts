@@ -2,13 +2,13 @@ import type { ClockDriver, ReadonlySignal, ScopeContract, SecondTickerContract }
 import { ForgeError, forgeInvariant } from './errors';
 import { batch, signal } from './signals';
 export { CalendarClock } from './calendar-clock';
-export { type SimClockOptions, SimClock } from './simulation-clock';
+export { type FixedStepClockOptions, FixedStepClock } from './simulation-clock';
 
 /**
  * Forge Next Four-Track Clock Foundation:
  * 1. SystemClockDriver + foregroundDeadline / createStopwatch (Monotonic Foreground Track)
  * 2. CalendarClock (Server-Anchored UTC + Reactive Cross-Day Signal Track)
- * 3. SimClock (Gameplay Timescale / Hitstop / Deterministic Fixed-Step Track)
+ * 3. FixedStepClock (Gameplay Timescale / Hitstop / Deterministic Fixed-Step Track)
  * 4. SecondTicker (Shared Whole-Second Managed UI Countdown Broadcaster Track)
  */
 

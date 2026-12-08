@@ -6,6 +6,7 @@ import {
     Canvas,
     Color,
     Component,
+    game,
     Graphics,
     isValid,
     Label,
@@ -17,6 +18,7 @@ import {
 } from 'cc';
 import type { ScopeContract } from '../contracts';
 import { ForgeError, forgeInvariant } from '../core/errors';
+import { onCocosFrame } from './cocos-frame';
 import {
     computeFocusGeometry,
     interpolateFocusFrame,
@@ -49,9 +51,14 @@ interface ActiveStepState {
     finish: (error?: unknown) => void;
 }
 
+function sameRect(a: FocusRect, b: FocusRect): boolean {
+    return a.left === b.left && a.bottom === b.bottom && a.right === b.right && a.top === b.top;
+}
+
 interface SessionState {
     step?: ActiveStepState;
     frame?: FocusFrame;
+    drawn?: { bounds: FocusRect; frame: FocusFrame };
     close: (error?: unknown) => void;
 }
 
@@ -140,18 +147,22 @@ export class GuideCutoutOverlay extends Component {
             });
         }
 
-        unbind.push(owner.onDispose(() => session.close()));
+        unbind.push(
+            onCocosFrame(
+                'layout',
+                () => {
+                    if (session.step) session.step.elapsedSec += Math.max(0, game.deltaTime);
+                    this.draw();
+                },
+                owner,
+            ),
+            owner.onDispose(() => session.close()),
+        );
 
         return {
             waitForClick: (target, opts, stepOwner) => this.waitForClickInternal(session, target, opts, stepOwner),
             close: () => session.close(),
         };
-    }
-
-    update(dt: number): void {
-        const step = this.session?.step;
-        if (step) step.elapsedSec += Math.max(0, dt);
-        this.draw();
     }
 
     onDisable(): void {
@@ -300,10 +311,6 @@ export class GuideCutoutOverlay extends Component {
             }
 
             const bounds = this.computeViewport(root);
-            const shield = this.inputShield!.getComponent(UITransform)!;
-            shield.setAnchorPoint(0.5, 0.5);
-            shield.setContentSize(bounds.right - bounds.left, bounds.top - bounds.bottom);
-            shield.node.setPosition((bounds.left + bounds.right) / 2, (bounds.bottom + bounds.top) / 2);
 
             const step = session.step;
             if (step) {
@@ -341,6 +348,20 @@ export class GuideCutoutOverlay extends Component {
             }
 
             const frame = session.frame!;
+            const last = session.drawn;
+            if (
+                last &&
+                sameRect(last.bounds, bounds) &&
+                sameRect(last.frame.hole.rect, frame.hole.rect) &&
+                last.frame.hole.radius === frame.hole.radius &&
+                last.frame.shade === frame.shade
+            )
+                return;
+            const shield = this.inputShield!.getComponent(UITransform)!;
+            shield.setAnchorPoint(0.5, 0.5);
+            shield.setContentSize(bounds.right - bounds.left, bounds.top - bounds.bottom);
+            shield.node.setPosition((bounds.left + bounds.right) / 2, (bounds.bottom + bounds.top) / 2);
+            session.drawn = { bounds, frame };
             const maskGraphics = this.holeMask!.node.getComponent(Graphics)!;
             maskGraphics.clear();
             this.drawHolePath(maskGraphics, frame.hole);

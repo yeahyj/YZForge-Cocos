@@ -1,105 +1,101 @@
-import type { OpenArgs, OpenOptions, OpenResult, PopupQueueOptions, ViewKey } from '../contracts';
+import type { OpenResult, PopupQueueOptions, ViewKey } from '../contracts';
 import { ForgeError } from '../core/errors';
-import { Scope } from '../core/scope';
 import type { QueuedPopupTask } from './ui-manager-types';
 import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
-import * as windowLayers from './window-layers';
-import * as windowOpening from './window-opening';
+import { open } from './window-opening';
 
-export async function modal<TNode extends RuntimeNode, P, R>(
-    stack: WindowStackState<TNode>,
-    key: ViewKey<P, R>,
-    ...args: OpenArgs<P>
-): Promise<R | undefined> {
-    const result = await windowOpening.openInternal(stack, key, args[0] as P, args[1] as OpenOptions | undefined);
-    if (result.status === 'completed') {
-        return result.value;
+export class PopupQueue<TNode extends RuntimeNode> {
+    private readonly tasks: QueuedPopupTask[] = [];
+    private nextSeq = 0;
+    private pumping = false;
+    constructor(private readonly stack: WindowStackState<TNode>) {}
+    get size(): number {
+        return this.tasks.length;
     }
-    return undefined;
-}
-
-export function enqueuePopup<TNode extends RuntimeNode, P, R>(
-    stack: WindowStackState<TNode>,
-    key: ViewKey<P, R, 'popup'>,
-    params: P,
-    options?: PopupQueueOptions,
-): Promise<OpenResult<R>> {
-    if (stack.disposed) {
-        return Promise.resolve(
-            Object.freeze({
-                status: 'failed',
-                error: new ForgeError('FORGE_UI_DISPOSED', 'UIManager is disposed'),
-            }),
-        );
-    }
-    if (options?.owner?.disposed) {
-        return Promise.resolve(Object.freeze({ status: 'cancelled' }));
-    }
-
-    return new Promise<OpenResult<R>>((resolve) => {
-        const task: QueuedPopupTask = {
-            seq: ++stack.nextQueueSeq,
-            priority: options?.priority ?? 0,
-            key: key as unknown as ViewKey<unknown, unknown, 'popup'>,
-            params,
-            owner: options?.owner as Scope | undefined,
-            resolve: resolve as (res: OpenResult<unknown>) => void,
-            cancelled: false,
-            detachOwner: () => {},
-        };
-
-        if (options?.owner) {
-            task.detachOwner = options.owner.onDispose(() => {
-                if (task.cancelled) return;
-                task.cancelled = true;
-                const idx = stack.popupQueue.indexOf(task);
-                if (idx >= 0) {
-                    stack.popupQueue.splice(idx, 1);
-                    windowLayers.publishStack(stack);
-                    task.resolve(Object.freeze({ status: 'cancelled' }));
-                }
-            });
+    dispose(): void {
+        for (const task of this.tasks.splice(0)) {
+            task.detachOwner();
+            task.resolve({ status: 'cancelled' });
         }
-
-        // Insert sorted by descending priority, then ascending FIFO sequence
-        let insertAt = stack.popupQueue.length;
-        for (let i = 0; i < stack.popupQueue.length; i++) {
-            const cur = stack.popupQueue[i];
-            if (task.priority > cur.priority || (task.priority === cur.priority && task.seq < cur.seq)) {
-                insertAt = i;
-                break;
-            }
-        }
-        stack.popupQueue.splice(insertAt, 0, task);
-        windowLayers.publishStack(stack);
-        void pumpPopupQueue(stack);
-    });
-}
-
-export async function pumpPopupQueue<TNode extends RuntimeNode>(stack: WindowStackState<TNode>): Promise<void> {
-    if (stack.pumpingQueue || stack.disposed) return;
-    if (stack.popupStack.length > 0 || stack.popupQueue.length === 0) return;
-
-    stack.pumpingQueue = true;
-    try {
-        while (!stack.disposed && stack.popupStack.length === 0 && stack.popupQueue.length > 0) {
-            const next = stack.popupQueue.shift()!;
-            next.detachOwner();
-            windowLayers.publishStack(stack);
-            if (next.cancelled || next.owner?.disposed) {
-                next.resolve(Object.freeze({ status: 'cancelled' }));
-                continue;
-            }
-            const res = await windowOpening.open(
-                stack,
-                next.key,
-                next.params,
-                next.owner ? { owner: next.owner } : undefined,
+    }
+    enqueue<P, R>(key: ViewKey<P, R, 'popup'>, params: P, options?: PopupQueueOptions): Promise<OpenResult<R>> {
+        if (this.stack.disposed) {
+            return Promise.resolve(
+                Object.freeze({
+                    status: 'failed',
+                    error: new ForgeError('FORGE_UI_DISPOSED', 'UIManager is disposed'),
+                }),
             );
-            next.resolve(res);
         }
-    } finally {
-        stack.pumpingQueue = false;
+        if (options?.owner?.disposed) {
+            return Promise.resolve(Object.freeze({ status: 'cancelled' }));
+        }
+
+        return new Promise<OpenResult<R>>((resolve) => {
+            const task: QueuedPopupTask = {
+                seq: ++this.nextSeq,
+                priority: options?.priority ?? 0,
+                key: key as unknown as ViewKey<unknown, unknown, 'popup'>,
+                params,
+                owner: options?.owner,
+                resolve: resolve as (res: OpenResult<unknown>) => void,
+                cancelled: false,
+                detachOwner: () => {},
+            };
+
+            if (options?.owner) {
+                task.detachOwner = options.owner.onDispose(() => {
+                    if (task.cancelled) return;
+                    task.cancelled = true;
+                    const idx = this.tasks.indexOf(task);
+                    if (idx >= 0) {
+                        this.tasks.splice(idx, 1);
+                        this.stack.publishStack();
+                        task.resolve(Object.freeze({ status: 'cancelled' }));
+                    }
+                });
+            }
+
+            // Insert sorted by descending priority, then ascending FIFO sequence
+            let insertAt = this.tasks.length;
+            for (let i = 0; i < this.tasks.length; i++) {
+                const cur = this.tasks[i];
+                if (task.priority > cur.priority || (task.priority === cur.priority && task.seq < cur.seq)) {
+                    insertAt = i;
+                    break;
+                }
+            }
+            this.tasks.splice(insertAt, 0, task);
+            this.stack.publishStack();
+            void this.pump();
+        });
+    }
+
+    async pump(): Promise<void> {
+        if (this.pumping || this.stack.disposed) return;
+        if (this.stack.popupStack.length > 0 || this.tasks.length === 0) return;
+
+        this.pumping = true;
+        try {
+            while (!this.stack.disposed && this.stack.popupStack.length === 0 && this.tasks.length > 0) {
+                const next = this.tasks.shift()!;
+                next.detachOwner();
+                this.stack.publishStack();
+                if (next.cancelled || next.owner?.disposed) {
+                    next.resolve(Object.freeze({ status: 'cancelled' }));
+                    continue;
+                }
+                const res = await open(
+                    this.stack,
+                    next.key,
+                    next.params,
+                    next.owner ? { owner: next.owner } : undefined,
+                );
+                next.resolve(res);
+            }
+        } finally {
+            this.pumping = false;
+        }
     }
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -29,7 +29,24 @@ test('checks mini game resources against the delivered manifest', async (t) => {
         JSON.stringify({ subpackages: [{ name: 'res-lobby', root: 'subpackages/res-lobby/' }] }),
     );
     assert.deepEqual((await auditBuildOutput(output, { root })).diagnostics, []);
-    await writeFile(join(resource, 'config.json'), '{"name":"wrong-bundle"}');
+    const uuid = 'e16885a3-9e08-40ba-a250-9730260e814f';
+    await writeFile(join(root, 'forge.config.json'), JSON.stringify({ layout: { ...layout, excludedUuids: [uuid] } }));
+    await writeFile(
+        join(resource, 'config.json'),
+        JSON.stringify({ name: 'res-lobby', uuids: [encodeUuid(uuid) + '@frame'] }),
+    );
+    const plain = await auditBuildOutput(output, { root });
+    assert.deepEqual(
+        plain.diagnostics.map((d) => d.code),
+        ['FORGE_EXCLUDED_ASSET_EMITTED'],
+    );
+    await rename(join(resource, 'config.json'), join(resource, 'config.abcd-42.json'));
+    const hashed = await auditBuildOutput(output, { root });
+    assert.deepEqual(
+        hashed.diagnostics.map((d) => d.code),
+        ['FORGE_EXCLUDED_ASSET_EMITTED'],
+    );
+    await writeFile(join(resource, 'config.abcd-42.json'), '{"name":"wrong-bundle"}');
     assert.equal((await auditBuildOutput(output, { root })).diagnostics[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
 });
 
@@ -70,6 +87,7 @@ test('audits packaged Android and iOS layouts and rejects an incomplete native e
     await writeFile(apk, zipSync(entries));
     const android = await auditBuildOutput(apk, { root, channel: 'android-apk' });
     assert.deepEqual(android.diagnostics, []);
+    assert.ok('architectures' in android);
     assert.deepEqual(android.architectures, ['arm64-v8a']);
     assert.equal((await auditBuildOutput(root, { root, channel: 'android-apk' })).ok, false);
     const aab = join(root, 'starter.aab');

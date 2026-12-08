@@ -41,7 +41,7 @@ export function playCocosScaleFadeTransition(
         const animation = tween(state)
             .to(seconds, { progress: 1 }, { onUpdate: () => lease.write(apply) })
             .call(() => resolve());
-        scope.stopAnimation(() => {
+        scope.onDispose(() => {
             animation.stop();
             lease.write(restore);
             lease.release();

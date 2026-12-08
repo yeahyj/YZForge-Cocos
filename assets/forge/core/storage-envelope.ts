@@ -23,6 +23,7 @@ export function createMiniGameStorageBackend(api: MiniGameStorageApi | undefined
         'Mini-game synchronous storage APIs are required',
     );
     return {
+        storageIdentity: api,
         getItem(key: string): string | null {
             const value = api.getStorageSync(key);
             if (typeof value === 'string' && value.length > 0) {

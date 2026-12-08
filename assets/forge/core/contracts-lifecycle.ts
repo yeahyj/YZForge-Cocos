@@ -1,5 +1,3 @@
-import type { AssetLease } from './contracts-assets-ui';
-
 /**
  * Forge Next — Single Source of Truth Core Interface Contracts.
  *
@@ -33,11 +31,6 @@ export type SyncUpdater<T, R = T> = (value: T) => NotPromise<R>;
 /** Standard synchronous disposable handle. */
 export interface Disposable {
     dispose(): void;
-}
-
-/** Minimal pool return contract consumable by `Scope.returnToPool`. */
-export interface PoolReturnTarget<T> {
-    release(item: T): void;
 }
 
 /* ============================================================================
@@ -78,15 +71,6 @@ export interface ScopeContract extends Disposable {
 
     /** Subscribes to an event source and synchronously detaches on `dispose()`. */
     listen<E = void>(subscribe: (handler: (event: E) => void) => () => void, handler: (event: E) => void): () => void;
-
-    /** Registers an animation stop callback invoked synchronously on `dispose()`. */
-    stopAnimation<R = void>(stopper: SyncFn<R>): () => void;
-
-    /** Registers a pooled item to be returned synchronously on `dispose()`. */
-    returnToPool<T>(pool: PoolReturnTarget<T>, item: T): () => void;
-
-    /** Registers an asset lease to be released synchronously on `dispose()`. */
-    holdLease<T>(lease: AssetLease<T>): AssetLease<T>;
 
     /**
      * Executes `mutation` synchronously ONLY if `!this.disposed`.
@@ -154,7 +138,7 @@ export interface SignalOptions<T> {
 }
 
 /* ============================================================================
- * 3. Four-Track Clocks — Monotonic, Calendar, SimClock, SecondTicker
+ * 3. Four-Track Clocks — Monotonic, Calendar, FixedStepClock, SecondTicker
  * ========================================================================== */
 
 export interface ClockDriver {
@@ -213,7 +197,7 @@ export interface SimStepResult {
     readonly tickCount: number;
 }
 
-export interface SimClockContract {
+export interface FixedStepClockContract {
     readonly fixedDeltaMs: number;
     readonly timeScale: number;
     readonly paused: boolean;
@@ -242,6 +226,8 @@ export interface SecondTickerContract extends Disposable {
  * ========================================================================== */
 
 export interface StorageBackend {
+    /** Adapters over one physical storage share this identity within the JS runtime. */
+    readonly storageIdentity?: object;
     getItem(key: string): string | null;
     setItem(key: string, value: string): void;
     removeItem(key: string): void;
@@ -346,7 +332,7 @@ export interface ReceiptStoreContract<TState> {
     /** Persists a `pending` order record before invoking an external/simulated payment channel. */
     prepareOrder<TPayload>(input: PrepareOrderInput<TPayload>): ReceiptRecord<TPayload>;
     /**
-     * Atomically commits `applyState(state)` + `committed` receipt in one versioned, checksummed dual-slot snapshot.
+     * Atomically commits `applyState(state)` + `committed` receipt through the same checksummed transaction journal.
      * Duplicate callbacks with identical payload return `{ status: 'duplicate' }` without re-running `applyState`.
      * Mismatched payload for an existing `orderId` throws `FORGE_RECEIPT_CONFLICT`.
      */

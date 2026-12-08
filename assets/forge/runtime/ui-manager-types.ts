@@ -1,4 +1,12 @@
-import type { ManagedViewInstance, OpenResult, UILayer, ViewCachePolicy, ViewDescriptor, ViewKey } from '../contracts';
+import type {
+    ManagedViewInstance,
+    OpenResult,
+    ScopeContract,
+    UILayer,
+    ViewCachePolicy,
+    ViewDescriptor,
+    ViewKey,
+} from '../contracts';
 import type { Scope } from '../core/scope';
 import type { RuntimeNode } from './node-host';
 
@@ -23,6 +31,7 @@ export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
     readonly modal: boolean;
     readonly cachePolicy: ViewCachePolicy;
     state: 'preparing' | 'entering' | 'active' | 'suspended' | 'closing';
+    entered: boolean;
     inputLocked: boolean;
     settledResult: OpenResult<R> | null;
     closingPromise: Promise<void> | null;
@@ -44,7 +53,7 @@ export interface QueuedPopupTask {
     readonly priority: number;
     readonly key: ViewKey<unknown, unknown, 'popup'>;
     readonly params: unknown;
-    readonly owner?: Scope;
+    readonly owner?: ScopeContract;
     readonly resolve: (result: OpenResult<unknown>) => void;
     cancelled: boolean;
     detachOwner: () => void;

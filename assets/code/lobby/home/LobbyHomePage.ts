@@ -46,11 +46,12 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void> {
         });
 
         this.bindClick(this.btnPlay, () => {
-            void ui.open(BattleStagePageKey, vm.startBattle(1), { owner: session.scope }).then((result) => {
+            void ui.open(BattleStagePageKey, vm.startBattle(1)).then((result) => {
                 if (session.scope.disposed) return;
-                if (result.status === 'completed') {
-                    const feedback = vm.applyBattleResult(result.value);
-                    if (feedback) toasts.show(feedback);
+                if (result.status === 'completed' && result.value.earnedGold > 0) {
+                    toasts.show(
+                        `果园丰收 ${result.value.harvestedFruit} 颗果实，获得 +${result.value.earnedGold} 金币！`,
+                    );
                 } else if (result.status === 'failed') {
                     toasts.show('果园加载失败，请重试');
                 }

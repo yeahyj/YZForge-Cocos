@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createGeneratedAssets } from './generated-assets.mjs';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { formatWithPrettier } from './format.mjs';
-import { createClient } from './mcp.mjs';
+import { reconcileOutputs, writeOutputManifest } from './luban-outputs.mjs';
 
 function execProc(bin, args, cwd) {
     return new Promise((done) => {
@@ -29,7 +29,7 @@ async function fileExists(p) {
     return Boolean(await stat(p).catch(() => null));
 }
 
-async function resolveDotnet8(root) {
+export async function resolveDotnet8(root) {
     const localBin = resolve(root, 'tools/luban/.dotnet', process.platform === 'win32' ? 'dotnet.exe' : 'dotnet');
     if (await fileExists(localBin)) return localBin;
 
@@ -119,88 +119,14 @@ export async function setupLubanToolchain(root = process.cwd()) {
     return { dotnetBin, dllPath };
 }
 
-function deterministicMeta(relPosix, kind) {
-    const hex = createHash('sha256').update(`yzforge-luban:${relPosix}`).digest('hex').slice(0, 32);
-    const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-    if (kind === 'typescript') {
-        return {
-            ver: '4.0.24',
-            importer: 'typescript',
-            imported: true,
-            uuid,
-            files: [],
-            subMetas: {},
-            userData: {},
-        };
-    }
-    return {
-        ver: '2.0.1',
-        importer: 'json',
-        imported: true,
-        uuid,
-        files: ['.json'],
-        subMetas: {},
-        userData: {},
-    };
-}
-
 async function syncAssetFiles(root, writes) {
-    if (writes.length === 0) return;
-    const toCreate = writes.filter((w) => w.isNew);
-    const toUpdate = writes.filter((w) => !w.isNew);
-
-    for (const item of toUpdate) {
-        await mkdir(dirname(item.absPath), { recursive: true });
-        await writeFile(item.absPath, item.content, 'utf8');
-    }
-
-    let mcpSynced = false;
-    try {
-        const client = createClient(root);
-        if (toCreate.length > 0) {
-            // Ensure parent directories exist in AssetDB first
-            const code = `
-                for (const item of env.args.files) {
-                    await Editor.Message.request('asset-db', 'create-asset', item.dbUrl, item.content);
-                }
-                return true;
-            `;
-            await client.call('execute_javascript', {
-                context: 'editor',
-                code: `async function run(env) { ${code} }`,
-                args: {
-                    files: toCreate.map((w) => ({ dbUrl: `db://${w.relPosix}`, content: w.content })),
-                },
-            });
-        }
-        if (toUpdate.length > 0) {
-            const refreshCode = `
-                for (const url of env.args.urls) {
-                    await Editor.Message.request('asset-db', 'refresh-asset', url);
-                }
-                return true;
-            `;
-            await client.call('execute_javascript', {
-                context: 'editor',
-                code: `async function run(env) { ${refreshCode} }`,
-                args: { urls: toUpdate.map((w) => `db://${w.relPosix}`) },
-            });
-        }
-        mcpSynced = true;
-    } catch {
-        // Creator MCP is offline; fall back to direct file + deterministic .meta creation below.
-    }
-
-    if (!mcpSynced && toCreate.length > 0) {
-        for (const item of toCreate) {
-            await mkdir(dirname(item.absPath), { recursive: true });
-            await writeFile(item.absPath, item.content, 'utf8');
-            const metaPath = `${item.absPath}.meta`;
-            if (!(await fileExists(metaPath))) {
-                const meta = deterministicMeta(item.relPosix, item.kind);
-                await writeFile(metaPath, JSON.stringify(meta, null, 2) + '\n', 'utf8');
-            }
-        }
+    await createGeneratedAssets(
+        root,
+        writes.filter((item) => item.isNew),
+    );
+    for (const item of writes) {
+        if (!item.isNew)
+            await writeFile(item.absPath, item.content, { encoding: 'utf8', flag: item.restoreSource ? 'wx' : 'w' });
     }
 }
 
@@ -340,6 +266,8 @@ export async function compileLuban(root, lubanConfig, { write = true, stagedConf
             });
         }
 
+        diagnostics.push(...(await reconcileOutputs(root, lubanConfig, planned, write)));
+        if (diagnostics.length) return { diagnostics, metrics };
         const writes = [];
         for (const item of planned) {
             const existing = await readFile(item.absPath, 'utf8').catch((e) =>
@@ -361,7 +289,8 @@ export async function compileLuban(root, lubanConfig, { write = true, stagedConf
                     ),
                 );
             } else {
-                writes.push({ ...item, isNew: existing === null });
+                const restoreSource = existing === null && (await fileExists(item.absPath + '.meta'));
+                writes.push({ ...item, isNew: existing === null && !restoreSource, restoreSource });
             }
         }
 
@@ -369,6 +298,7 @@ export async function compileLuban(root, lubanConfig, { write = true, stagedConf
             await syncAssetFiles(root, writes);
         }
 
+        if (write) await writeOutputManifest(root, lubanConfig, planned);
         return { diagnostics, metrics };
     } finally {
         await rm(workDir, { recursive: true, force: true });

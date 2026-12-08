@@ -23,8 +23,9 @@ export function createMockSdkAdapter(): SdkAdapter {
                 ? Promise.reject(new SdkError('SDK_PLATFORM_ERROR', '模拟登录失败'))
                 : Promise.resolve({ kind: 'platform', provider: 'mock', code: 'MOCK_ONLY', simulated: true });
         },
-        rewardedVideo: (_id, signal) => {
+        rewardedVideo: (_id, signal, onShown) => {
             signal.throwIfAborted();
+            onShown();
             const status = simulation.nextAd;
             simulation.nextAd = 'skipped';
             return status === 'error'

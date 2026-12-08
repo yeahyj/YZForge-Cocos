@@ -1,0 +1,8 @@
+{
+  "platform": "wechatgame",
+  "debug": false,
+  "experimentalEraseModules": true,
+  "mainBundleCompressionType": "merge_dep",
+  "buildPath": "project://build",
+  "outputName": "wechatgame"
+}

@@ -2,8 +2,23 @@ import type { Disposable } from '../contracts';
 
 import type { PrivacyGate } from './pal-privacy';
 
+import {
+    IapRecoveryMachine,
+    type IapRecoveryMachineOptions,
+    type IapPlatformDriver,
+    type CashierInvokeResult,
+} from './iap-recovery';
+import type { ChannelCashier } from './sdk-contracts';
 import { ChannelSdkSession } from './channel-sdk-session';
-import * as sdkOperations from './sdk-operations';
+import { close, dispose, fullscreenBusy, initialize, inspect, notifyVisibility } from './sdk-operations';
+
+export type { ChannelCashier };
+export interface ChannelPurchaseDriver extends Pick<
+    IapPlatformDriver,
+    'queryUnfinishedTransactions' | 'finishTransaction'
+> {
+    requestPayment(orderId: string, productId: string, cashier: ChannelCashier): Promise<CashierInvokeResult>;
+}
 
 /**
  * Unified Forge Next Channel SDK Facade.
@@ -24,13 +39,21 @@ export class GameSdk implements Disposable {
         return this.sdk.auth;
     }
 
-    get payments() {
-        return this.sdk.payments;
-    }
-
-    /** Alias matching grouped `payment` naming alongside `payments`. */
-    get payment() {
-        return this.sdk.payment;
+    createPurchases<T, P>(
+        options: Omit<IapRecoveryMachineOptions<T, P>, 'driver'> & { readonly driver: ChannelPurchaseDriver },
+    ): IapRecoveryMachine<T, P> {
+        return new IapRecoveryMachine({
+            ...options,
+            privacy: options.privacy ?? this.sdk.privacy,
+            driver: {
+                queryUnfinishedTransactions: () => options.driver.queryUnfinishedTransactions(),
+                finishTransaction: (orderId, token) => options.driver.finishTransaction(orderId, token),
+                presentCashier: (use) =>
+                    this.sdk.presentCashier((cashier) =>
+                        use((orderId, productId) => options.driver.requestPayment(orderId, productId, cashier)),
+                    ),
+            },
+        });
     }
 
     get ads() {
@@ -41,37 +64,9 @@ export class GameSdk implements Disposable {
         return this.sdk.share;
     }
 
-    get sidebar() {
-        return this.sdk.sidebar;
-    }
-
-    get shortcut() {
-        return this.sdk.shortcut;
-    }
-
-    get gameStation() {
-        return this.sdk.gameStation;
-    }
-
-    get feed() {
-        return this.sdk.feed;
-    }
-
-    get recorder() {
-        return this.sdk.recorder;
-    }
-
     /** Grouped Douyin channel capabilities namespace. */
     get douyin() {
         return this.sdk.douyin;
-    }
-
-    get customerService() {
-        return this.sdk.customerService;
-    }
-
-    get input() {
-        return this.sdk.input;
     }
 
     /** Grouped customer service & safe text input namespace. */
@@ -79,11 +74,6 @@ export class GameSdk implements Disposable {
         return this.sdk.service;
     }
 
-    get system() {
-        return this.sdk.system;
-    }
-
-    /** Alias matching grouped `device` naming alongside `system`. */
     get device() {
         return this.sdk.device;
     }
@@ -105,27 +95,27 @@ export class GameSdk implements Disposable {
     }
 
     get fullscreenBusy(): boolean {
-        return sdkOperations.fullscreenBusy(this.sdk);
+        return fullscreenBusy(this.sdk);
     }
 
     initialize(): Promise<void> {
-        return sdkOperations.initialize(this.sdk);
+        return initialize(this.sdk);
     }
 
     notifyVisibility(visible: boolean): void {
-        return sdkOperations.notifyVisibility(this.sdk, visible);
+        return notifyVisibility(this.sdk, visible);
     }
 
     inspect() {
-        return sdkOperations.inspect(this.sdk);
+        return inspect(this.sdk);
     }
 
     dispose(): void {
-        return sdkOperations.dispose(this.sdk);
+        return dispose(this.sdk);
     }
 
     close(): Promise<void> {
-        return sdkOperations.close(this.sdk);
+        return close(this.sdk);
     }
 }
 
@@ -143,7 +133,6 @@ export {
     type ChannelCredential,
     type GamePaymentOptions,
     type DouyinDiamondPaymentOptions,
-    type MiguPaymentOptions,
     type WechatGoodsPaymentOptions,
     type SdkPaymentOptions,
     type RecorderSnapshot,

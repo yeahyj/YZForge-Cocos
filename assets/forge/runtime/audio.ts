@@ -1,4 +1,5 @@
 import type {
+    AssetTypeMap,
     AssetKey,
     AssetLease,
     AudioBgmOptions,
@@ -179,7 +180,7 @@ export class AudioEngine implements AudioEngineContract {
     private launchSfxImmediate(
         key: AssetKey<'AudioClip'>,
         clipAsset: unknown,
-        lease: AssetLease<'AudioClip'> | null,
+        lease: AssetLease<AssetTypeMap['AudioClip']> | null,
         channel: 'sfx' | 'voice',
         baseVolume: number,
         priority: number,
@@ -320,7 +321,11 @@ export class AudioEngine implements AudioEngineContract {
         return Object.freeze({ status: 'loading', keyId: key.id, stop: stopThisBgm });
     }
 
-    private activateBgmVoice(state: ActiveBgmState, clipAsset: unknown, lease: AssetLease<'AudioClip'> | null): void {
+    private activateBgmVoice(
+        state: ActiveBgmState,
+        clipAsset: unknown,
+        lease: AssetLease<AssetTypeMap['AudioClip']> | null,
+    ): void {
         state.lease = lease;
         try {
             state.handle = this.opts.backend.startBgm({

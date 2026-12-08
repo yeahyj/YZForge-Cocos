@@ -26,11 +26,11 @@ export {
 export {
     CalendarClock,
     SecondTicker,
-    SimClock,
+    FixedStepClock,
     SystemClockDriver,
     createStopwatch,
     foregroundDeadline,
-    type SimClockOptions,
+    type FixedStepClockOptions,
 } from './clock';
 export {
     TransactionalPersistStore,
@@ -38,7 +38,7 @@ export {
     readDualSlot,
     writeDualSlot,
     PersistStore,
-    ReceiptStore,
+    type ReceiptStore,
     computeChecksum,
     createMiniGameStorageBackend,
     type MiniGameStorageApi,

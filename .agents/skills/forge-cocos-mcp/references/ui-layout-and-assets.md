@@ -4,7 +4,7 @@
 
 - **Property ownership**:
   - `UITransform` owns `contentSize` and `anchorPoint`; keep layout `scale` at `1` instead of stretching UI art.
-  - `Widget` owns pinned edges/centers (`ONCE`, `ON_WINDOW_RESIZE`, or `ALWAYS`). Animate a child `Node` (`node_panel`) rather than properties rewritten by `Widget`.
+  - `Widget` owns pinned edges/centers (`ONCE`, `ON_WINDOW_RESIZE`, or `ALWAYS`). Animate the inner panel on a separate node.
   - Avoid placing competing `Layout` and `Widget` size drivers on the same node.
 - **ScrollView & Mask**:
   - Keep `ScrollView` root → masked `view` → `Layout`-driven `content`.
@@ -21,5 +21,5 @@
 
 ## 3. Prefab Naming & Binding Workflow
 
-1. Prefix interactive or bound nodes (`btn_`, `lbl_`, `spr_`, `node_`), save the Prefab in Creator, and add the field mapping to `project-settings/view-bindings.json`.
+1. Name business-facing children with typed prefixes such as `btn_play` or `lbl_price`. Use unique binding names per owning view and ordinary names for decorative content. Set role references on the view component in Creator and save the Prefab.
 2. Run `npm run generate` (`forge bind`) to emit `<ViewName>Binding.ts` and `npm run check` to verify zero drift between Prefab serialized components and TypeScript bindings.

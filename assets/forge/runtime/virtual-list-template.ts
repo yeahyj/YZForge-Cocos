@@ -1,7 +1,7 @@
 import type { NodeHostAdapter, RuntimeNode } from './node-host';
 import { forgeInvariant } from '../core/errors';
 export function resolveEmbeddedTemplate<TNode extends RuntimeNode>(
-    host: NodeHostAdapter<TNode>,
+    host: Pick<NodeHostAdapter<TNode>, 'getChildren' | 'getName' | 'getActive'>,
     contentNode: TNode,
     explicitNode?: TNode,
     templateName?: string,

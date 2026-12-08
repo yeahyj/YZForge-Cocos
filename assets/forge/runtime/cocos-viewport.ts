@@ -1,5 +1,6 @@
-import { director, Director, game, Game, isValid, Node, screen, view } from 'cc';
+import { game, Game, isValid, Node, screen, view } from 'cc';
 import type { ScopeContract } from '../contracts';
+import { onceCocosFrame } from './cocos-frame';
 import { viewportInvalidator } from './viewport-layout';
 
 interface PlatformViewport {
@@ -41,14 +42,7 @@ export function watchCocosViewport(
         }
         if (!container || isValid(container, true)) layout();
     };
-    const invalidate = viewportInvalidator(
-        scope,
-        (flush) => {
-            director.once(Director.EVENT_BEFORE_DRAW, flush);
-            return () => director.off(Director.EVENT_BEFORE_DRAW, flush);
-        },
-        apply,
-    );
+    const invalidate = viewportInvalidator(scope, (flush) => onceCocosFrame('layout', flush), apply);
     view.on('design-resolution-changed', invalidate);
     view.on('canvas-resize', invalidate);
     screen.on('window-resize', invalidate);

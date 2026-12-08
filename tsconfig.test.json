@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "types": [
+      "node",
+      "./temp/declarations/cc",
+      "./temp/declarations/cc.env",
+      "./temp/declarations/cc.custom-macro",
+      "./temp/declarations/jsb"
+    ],
+    "lib": ["ES2022", "DOM"],
+    "allowJs": true,
+    "checkJs": false
+  },
+  "include": ["assets/**/*.ts", "tests/**/*.ts"],
+  "exclude": ["node_modules", "temp", "library", "build", "extensions"]
+}

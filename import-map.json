@@ -3,14 +3,15 @@
     "@forge/contracts": "./assets/forge/contracts.ts",
     "@forge/core": "./assets/forge/core/index.ts",
     "@forge/runtime": "./assets/forge/runtime/index.ts",
+    "@forge/runtime/channels": "./assets/forge/runtime/pal-channel-sdk.ts",
+    "@forge/runtime/commerce": "./assets/forge/runtime/pal-commercial.ts",
+    "@forge/runtime/native": "./assets/forge/runtime/pal-native.ts",
     "@forge/runtime/cocos-bridge": "./assets/forge/runtime/cocos-bridge.ts",
     "@forge/runtime/forge-component": "./assets/forge/runtime/forge-component.ts",
     "@forge/kits/simulation": "./assets/forge/kits/simulation/index.ts",
     "@code/shared/contracts/app-contract": "./assets/code/shared/contracts/app-contract.ts",
     "@code/shared/contracts/lobby-contract": "./assets/code/shared/contracts/lobby-contract.ts",
     "@code/shared/contracts/battle-contract": "./assets/code/shared/contracts/battle-contract.ts",
-    "@code/shared/contracts/cfg/schema": "./assets/code/shared/contracts/cfg/schema.ts",
-    "@forge/": "./assets/forge/",
-    "@code/": "./assets/code/"
+    "@code/shared/contracts/cfg/schema": "./assets/code/shared/contracts/cfg/schema.ts"
   }
 }

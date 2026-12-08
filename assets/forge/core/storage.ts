@@ -7,8 +7,8 @@ import type {
 } from '../contracts';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 import { batch } from './signals';
-import { withSignalRollback } from './signal-rollback';
-import { computeChecksum, decodeEnvelope, encodeEnvelope, type EnvelopeV1 } from './storage-envelope';
+import { collectSignalWrites } from './signal-draft';
+import { computeChecksum, decodeEnvelope, encodeEnvelope, slotPaths, type EnvelopeV1 } from './storage-envelope';
 import { PersistStore } from './storage-preferences';
 import { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts';
 
@@ -20,11 +20,11 @@ export {
     type MiniGameStorageApi,
 } from './storage-envelope';
 export { PersistStore, ImmediatePersistStore, type PersistStoreOptions } from './storage-preferences';
-export { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts';
+export type { ReceiptStore, ReceiptStoreOptions } from './storage-receipts';
 
 let transactionOwner: symbol | undefined;
 type Writes = Map<string, string | null>;
-type TransactionStage = { writes: Writes; store: PersistStore; reserved: boolean; abort?: { error: unknown } };
+type TransactionStage = { writes: Writes; store: PersistStore; abort?: { error: unknown } };
 type WalEntries = readonly (readonly [string, string | null])[];
 
 function validateSlotEnvelope(raw: string): void {
@@ -56,11 +56,23 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     private readonly changed = new Map<string, PersistKey<unknown>>();
     private readonly journal: PersistKey<WalEntries>;
 
-    constructor(
+    private static readonly namespaces = new WeakMap<object, Map<string, TransactionalPersistStore>>();
+
+    static open(disk: StorageBackend, prefix: string, ordinary?: PersistStoreContract): TransactionalPersistStore {
+        const identity = disk.storageIdentity ?? disk;
+        let namespaces = this.namespaces.get(identity);
+        if (!namespaces) this.namespaces.set(identity, (namespaces = new Map()));
+        const existing = namespaces.get(prefix);
+        if (existing && !existing.disposed) return existing;
+        const coordinator = new TransactionalPersistStore(disk, prefix, ordinary);
+        namespaces.set(prefix, coordinator);
+        return coordinator;
+    }
+
+    private constructor(
         readonly disk: StorageBackend,
         readonly prefix: string,
         private readonly ordinary: PersistStoreContract = new PersistStore(prefix, disk),
-        private readonly allowKey: (id: string) => boolean = () => true,
     ) {
         this.journal = {
             id: 'transaction',
@@ -100,7 +112,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         if (!key.startsWith(this.prefix)) return false;
         const path = key.slice(this.prefix.length);
         const id = path.startsWith('@backup/') ? decodeURIComponent(path.slice(8)) : path;
-        return id.length > 0 && !id.startsWith('@') && this.allowKey(id);
+        return id.length > 0 && !id.startsWith('@');
     }
 
     private writeJournal(value: string): void {
@@ -111,18 +123,9 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         }
     }
 
-    private reserveStage(): void {
-        if (this.stage && !this.stage.reserved) {
-            this.writeJournal('[]');
-            this.stage.reserved = true;
-        }
-    }
-
     private stageWrite(writes: Writes, key: string, value: string | null): void {
         forgeInvariant(this.ownsSlot(key), 'FORGE_STORAGE_KEY_INVALID', key);
         if (value !== null) validateSlotEnvelope(value);
-        // Reserve the journal before the first ledger mutation. An empty journal replays no changes.
-        this.reserveStage();
         writes.set(key, value);
     }
 
@@ -159,33 +162,46 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         const previous = this.ordinary.flush(false);
         if (previous.failures.length) throw previous.failures[0].error;
         let result!: T;
-        batch(() => {
-            const writes: Writes = new Map();
-            const store = new PersistStore(this.prefix, this, { scheduleEndOfFrame: () => {} });
-            const stage: TransactionStage = { writes, store, reserved: false };
-            this.stage = stage;
-            transactionOwner = this.identity;
-            try {
-                withSignalRollback(() => {
-                    result = assertSyncValue(apply(), 'TransactionalPersistStore.transaction');
-                    if (stage.abort) throw stage.abort.error;
-                    const report = store.flush();
-                    if (report.failures.length) throw report.failures[0].error;
-                    if (writes.size) {
-                        this.writeJournal(encodeEnvelope(this.journal, Array.from(writes), 1));
-                        this.pending = writes;
+        const writes: Writes = new Map();
+        const store = new PersistStore(this.prefix, this, { scheduleEndOfFrame: () => {} });
+        const stage: TransactionStage = { writes, store };
+        this.stage = stage;
+        transactionOwner = this.identity;
+        let publish: () => void;
+        try {
+            publish = collectSignalWrites(() => {
+                result = assertSyncValue(apply(), 'TransactionalPersistStore.transaction');
+                if (stage.abort) throw stage.abort.error;
+                const report = store.flush();
+                if (report.failures.length) throw report.failures[0].error;
+                if (writes.size) {
+                    // Both replicas must describe this commit. An older balance paired with a newer receipt loses a grant.
+                    for (const [slot, value] of writes) {
+                        const id = slot.slice(this.prefix.length);
+                        if (!id.startsWith('@')) writes.set(slotPaths(this.prefix, id).backup, value);
                     }
-                });
-            } catch (error) {
-                this.stage = undefined;
-                this.changed.clear();
-                throw error;
-            } finally {
-                transactionOwner = undefined;
-            }
+                    this.writeJournal(encodeEnvelope(this.journal, Array.from(writes), 1));
+                    this.pending = writes;
+                }
+            });
+        } catch (error) {
+            this.changed.clear();
+            throw error;
+        } finally {
             this.stage = undefined;
+            transactionOwner = undefined;
+        }
+        // A checksummed WAL is the commit point. Replay is retried before the next writer.
+        try {
             this.finishCommit();
-        });
+        } catch (error) {
+            console.error('[Forge] Committed journal awaits replay', error);
+        }
+        try {
+            batch(publish);
+        } catch (error) {
+            console.error('[Forge] Subscriber failed after commit', error);
+        }
         return result;
     }
 
@@ -202,7 +218,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
             );
             return ledger;
         }
-        const ledger = new ReceiptStore(this.prefix, this, options);
+        const ledger = new ReceiptStore(this, options);
         this.ledgers.set(options.ledgerId, { version, ledger });
         return ledger;
     }
@@ -213,7 +229,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         apply?: (state: T) => void,
     ): ReceiptCommitOutcome<T, P> {
         forgeInvariant(
-            ledger.belongsTo(this),
+            ledger.journal === this,
             'FORGE_STORAGE_TRANSACTION_NAMESPACE',
             'Receipt belongs to another store',
         );
@@ -251,7 +267,6 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     set<T>(key: PersistKey<T>, value: T): void {
         this.assertWritable();
         if (this.stage) {
-            this.reserveStage();
             this.changed.set(key.id, key);
         }
         this.store.set(key, value);
@@ -259,7 +274,6 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     remove<T>(key: PersistKey<T>): void {
         this.assertWritable();
         if (this.stage) {
-            this.reserveStage();
             this.changed.set(key.id, key);
         }
         this.store.remove(key);
@@ -277,11 +291,10 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         );
         const existing = this.children.get(namespace);
         if (existing && !existing.disposed) return existing;
-        const child = new TransactionalPersistStore(
+        const child = TransactionalPersistStore.open(
             this.disk,
             this.prefix + '@ns/' + encodeURIComponent(namespace) + '/',
             this.ordinary.in(namespace),
-            this.allowKey,
         );
         this.children.set(namespace, child);
         return child;
@@ -295,12 +308,13 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         this.ledgers.clear();
         this.store.dispose();
         this.disposed = true;
+        TransactionalPersistStore.namespaces.get(this.disk.storageIdentity ?? this.disk)?.delete(this.prefix);
     }
 
     getItem(key: string): string | null {
-        this.finishCommit();
-        const value = this.stage?.writes.get(key);
-        return value === undefined ? this.disk.getItem(key) : value;
+        if (this.stage?.writes.has(key)) return this.stage.writes.get(key)!;
+        if (this.pending?.has(key)) return this.pending.get(key)!;
+        return this.disk.getItem(key);
     }
     setItem(key: string, value: string): void {
         this.assertWritable();

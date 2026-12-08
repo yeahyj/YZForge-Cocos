@@ -4,8 +4,8 @@ import {
     AssetManager,
     BlockInputEvents,
     Button,
-    Director,
-    director,
+    type Component,
+    type Constructor,
     EventMouse,
     EventTouch,
     Game,
@@ -22,15 +22,18 @@ import {
     SpriteFrame,
     UIOpacity,
     UITransform,
+    Widget,
 } from 'cc';
 import type { ManagedViewInstance, ScopeContract, ViewSessionHandle } from '../contracts';
 import { SystemClockDriver } from '../core/clock';
-import { ForgeError } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors';
+import { onCocosFrame, onceCocosFrame } from './cocos-frame';
 import { ForgeComponent } from './forge-component';
 import type { NodeHostAdapter } from './node-host';
 import { RichTextOrder } from './rich-text-order';
 import { playCocosScaleFadeTransition } from './cocos-transition';
 export { playCocosScaleFadeTransition } from './cocos-transition';
+export { onCocosFrame, onceCocosFrame, type CocosFramePhase } from './cocos-frame';
 export { watchCocosViewport } from './cocos-viewport';
 export { ForgeComponent } from './forge-component';
 export { RichTextOrder } from './rich-text-order';
@@ -91,7 +94,7 @@ export function assignWindowSortingOnce(rootNode: Node, baseOrder: number): void
  * Cocos Creator 3.8.8 Managed View Base Class & Engine Adapters.
  * Keeps strictly 1 `@ccclass` `Component` per `.ts` file as required by Creator 3.8 Scene compiler.
  * Integrates directly with Forge `UIManager` (`ManagedViewInstance<P, R, Node>`) with native transitions,
- * scoped per-frame `onViewTick`, and O(1) dictionary-cached path bindings.
+ * scoped per-frame ticks, and lazy typed view bindings.
  */
 @ccclass('forge.ForgeView')
 export class ForgeView<P = void, R = void> extends ForgeComponent implements ManagedViewInstance<P, R, Node> {
@@ -104,20 +107,48 @@ export class ForgeView<P = void, R = void> extends ForgeComponent implements Man
     protected session!: ViewSessionHandle<P, R>;
     protected enableDefaultPopupTransition = false;
     protected transitionDurationSec = 0.16;
+    private readonly boundNodes = new Map<string, Node>();
+    private readonly boundComponents = new Map<Constructor<Component>, Map<string, Component>>();
+
+    protected resolveBoundNode(path: string): Node {
+        if (path === '') return this.node;
+        const cached = this.boundNodes.get(path);
+        if (cached) return cached;
+        const node = this.node.getChildByPath(path);
+        forgeInvariant(node, 'FORGE_BINDING_NODE_MISSING', 'Missing bound node at "' + path + '"', { path });
+        this.boundNodes.set(path, node);
+        return node;
+    }
+
+    protected resolveBoundComponent<T extends Component>(path: string, type: Constructor<T>): T {
+        let instances = this.boundComponents.get(type);
+        const cached = instances?.get(path);
+        if (cached) return cached as T;
+        const component = this.resolveBoundNode(path).getComponent(type);
+        forgeInvariant(component, 'FORGE_BINDING_COMPONENT_MISSING', 'Missing ' + type.name + ' at "' + path + '"', {
+            path,
+        });
+        if (!instances) {
+            instances = new Map();
+            this.boundComponents.set(type, instances);
+        }
+        instances.set(path, component);
+        return component;
+    }
 
     onMount(session: ViewSessionHandle<P, R>): void {
         this.session = session;
-        this.ensureBoundDictionary();
+        session.scope.onDispose(() => {
+            this.boundNodes.clear();
+            this.boundComponents.clear();
+        });
         if (this.onViewTick !== ForgeView.prototype.onViewTick) {
             const tick = () => {
                 if (!session.scope.disposed && isValid(this.node, true) && this.node.activeInHierarchy) {
                     this.onViewTick(Math.min(game.deltaTime, 0.05), session);
                 }
             };
-            director.on(Director.EVENT_BEFORE_DRAW, tick);
-            session.scope.onDispose(() => {
-                director.off(Director.EVENT_BEFORE_DRAW, tick);
-            });
+            onCocosFrame('update', tick, session.scope);
         }
         this.onBind(session);
     }
@@ -170,15 +201,10 @@ export class ForgeView<P = void, R = void> extends ForgeComponent implements Man
             this.node,
         );
     }
-
-    onResetForPool(): void {
-        /* Keeps `pathMap` cached across `keepOne` pool reuse */
-    }
 }
 
 export function createCocosPrefabViewFactory<P, R, TView extends ForgeView<P, R>>(
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    viewCtor: new (...args: any[]) => TView,
+    viewCtor: Constructor<TView>,
     options?: {
         readonly popupTransition?: boolean;
         readonly sortingBaseOrder?: number;
@@ -187,16 +213,26 @@ export function createCocosPrefabViewFactory<P, R, TView extends ForgeView<P, R>
 ): (prefabAsset: unknown) => TView {
     return (prefabAsset: unknown): TView => {
         const node = instantiate(prefabAsset as Prefab);
-        const view = node.getComponent(viewCtor) ?? node.addComponent(viewCtor);
-        if (options?.popupTransition !== undefined) {
-            (view as unknown as { enableDefaultPopupTransition: boolean }).enableDefaultPopupTransition =
-                options.popupTransition;
+        try {
+            const view = node.getComponent(viewCtor);
+            forgeInvariant(
+                view,
+                'FORGE_PREFAB_VIEW_ROOT',
+                'Prefab "' + node.name + '" must have ' + viewCtor.name + ' on its root',
+            );
+            if (options?.popupTransition !== undefined) {
+                (view as unknown as { enableDefaultPopupTransition: boolean }).enableDefaultPopupTransition =
+                    options.popupTransition;
+            }
+            if (options?.sortingBaseOrder !== undefined) {
+                assignWindowSortingOnce(node, options.sortingBaseOrder);
+            }
+            options?.onCreated?.(view);
+            return view;
+        } catch (error) {
+            node.destroy();
+            throw error;
         }
-        if (options?.sortingBaseOrder !== undefined) {
-            assignWindowSortingOnce(node, options.sortingBaseOrder);
-        }
-        options?.onCreated?.(view);
-        return view;
     };
 }
 
@@ -209,14 +245,23 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
     const ensureOpacity = (node: Node): UIOpacity => node.getComponent(UIOpacity) ?? node.addComponent(UIOpacity);
 
     return {
-        scheduleEndOfFrame(callback) {
-            director.once(Director.EVENT_AFTER_DRAW, callback);
-            return () => director.off(Director.EVENT_AFTER_DRAW, callback);
-        },
+        scheduleEndOfFrame: (callback) => onceCocosFrame('afterDraw', callback),
         createNode: (name) => {
             const n = new Node(name);
             n.addComponent(UITransform);
             return n;
+        },
+        createFullscreenChild(parent, name) {
+            const child = new Node(name);
+            child.layer = parent.layer;
+            child.addComponent(UITransform);
+            parent.addChild(child);
+            const widget = child.addComponent(Widget);
+            widget.isAlignTop = widget.isAlignBottom = widget.isAlignLeft = widget.isAlignRight = true;
+            widget.top = widget.bottom = widget.left = widget.right = 0;
+            widget.alignMode = Widget.AlignMode.ALWAYS;
+            widget.updateAlignment();
+            return child;
         },
         cloneNode: (template) => instantiate(template),
         instantiatePrefab: (prefabAsset) => instantiate(prefabAsset as Prefab),
@@ -235,7 +280,6 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
         setActive: (node, active) => {
             if (node.active !== active) node.active = active;
         },
-        getParent: (node) => node.parent,
         getChildren: (node) => node.children,
         appendChild: (parent, child) => {
             if (child.parent !== parent) {
@@ -254,7 +298,6 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
                 node.setPosition(x, y, node.position.z);
             }
         },
-        getScale: (node) => ({ x: node.scale.x, y: node.scale.y }),
         setScale: (node, x, y) => {
             node.setScale(x, y, node.scale.z);
         },
@@ -281,21 +324,14 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
                 node.getComponent(BlockInputEvents) ?? (blocked ? node.addComponent(BlockInputEvents) : null);
             if (blocker) blocker.enabled = blocked;
         },
-        isInputBlocked: (node) => Boolean(node.getComponent(BlockInputEvents)?.enabled),
-        getComponent: (node, componentType) => {
-            const stripped = componentType.startsWith('cc.') ? componentType.slice(3) : componentType;
-            return node.getComponent(componentType) ?? node.getComponent(stripped);
-        },
         setLabelText: (node, text) => {
             const lbl = node.getComponent(Label) ?? node.addComponent(Label);
             lbl.string = text;
         },
-        getLabelText: (node) => node.getComponent(Label)?.string ?? '',
         setSpriteAsset: (node, spriteAsset) => {
             const spr = node.getComponent(Sprite) ?? node.addComponent(Sprite);
             spr.spriteFrame = (spriteAsset as SpriteFrame | null) ?? null;
         },
-        getSpriteAsset: (node) => node.getComponent(Sprite)?.spriteFrame ?? null,
         onClick: (node, handler) => {
             const btn = node.getComponent(Button) ?? node.addComponent(Button);
             node.on(Button.EventType.CLICK, handler);

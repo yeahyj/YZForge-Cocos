@@ -41,6 +41,7 @@ export interface UIStackEntrySnapshot {
 
 export interface UIStackSnapshot extends TimingInspection {
     readonly scene: UIStackEntrySnapshot | null;
+    readonly pendingScene: UIStackEntrySnapshot | null;
     readonly pages: readonly UIStackEntrySnapshot[];
     readonly popups: readonly UIStackEntrySnapshot[];
     readonly overlays: readonly UIStackEntrySnapshot[];

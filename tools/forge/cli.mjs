@@ -1,44 +1,51 @@
 #!/usr/bin/env node
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { runCreator388RoundtripSuite, validateBlueprint } from './blueprint.mjs';
-import { auditBuildOutput, auditForgeProject, readForgeProjectConfig } from './bundle-audit.mjs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, extname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { generateBundleAssetKeys } from './asset-keys.mjs';
+import {
+    CHANNEL_BUDGET_PROFILES,
+    auditBuildOutput,
+    auditForgeProject,
+    readForgeProjectConfig,
+} from './bundle-audit.mjs';
 import { createCliReport, createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { formatWithPrettier } from './format.mjs';
 import { auditGameBindings } from './game-bindings.mjs';
 import { compileLuban, setupLubanToolchain } from './luban.mjs';
-import {
-    generateBindingClassSource,
-    generateBundleAssetKeys,
-    parsePrefabBindings,
-    scanAssetMetadata,
-} from './prefab-parser.mjs';
-import { checkProjectArtifacts, projectExtension } from './project-artifacts.mjs';
+import { createSourceWorkspace } from './module-resolution.mjs';
 import { auditSourceLimits } from './source-limits.mjs';
 import { compileViewBindings } from './view-bindings.mjs';
 
-function parseArgs(argv) {
-    const positional = [];
-    const flags = {};
-    for (let i = 0; i < argv.length; i++) {
-        const arg = argv[i];
-        if (arg.startsWith('--')) {
-            const key = arg.slice(2);
-            const next = argv[i + 1];
-            if (next !== undefined && !next.startsWith('--')) {
-                flags[key] = next;
-                i++;
-            } else {
-                flags[key] = true;
-            }
-        } else {
-            positional.push(arg);
-        }
-    }
-    return { command: positional[0] ?? 'check', positional: positional.slice(1), flags };
-}
+const stringOption = { type: 'string' };
+const switchOption = { type: 'boolean' };
+const checkOptions = { check: switchOption };
+const budgetKeys = ['mainMaxBytes', 'subpackageMaxBytes', 'sharedChunksMaxBytes', 'totalMaxBytes'];
+const auditFlags = {
+    channel: stringOption,
+    buildDir: stringOption,
+    ...Object.fromEntries(budgetKeys.map((key) => [key, stringOption])),
+};
+const commandOptions = {
+    check: auditFlags,
+    config: checkOptions,
+    luban: checkOptions,
+    'luban-setup': {},
+    table: { name: stringOption, key: stringOption, set: stringOption, value: stringOption, write: switchOption },
+    audit: auditFlags,
+    'bundle-report': auditFlags,
+    'release-check': auditFlags,
+    bind: checkOptions,
+    'asset-keys': {
+        bundleDir: stringOption,
+        bundle: stringOption,
+        const: stringOption,
+        out: stringOption,
+        stdout: switchOption,
+    },
+};
+const allOptions = Object.assign({}, ...Object.values(commandOptions));
 
 function validateSafeCodeOutPath(outPath, inputPath, root) {
     const normOut = toPosixPath(resolve(outPath));
@@ -57,7 +64,7 @@ function validateSafeCodeOutPath(outPath, inputPath, root) {
         return createDiagnostic(
             'FORGE_CLI_UNSAFE_OUT_PATH',
             `Generated code output "--out ${outPath}" must be a .ts/.mts/.js file, never ${ext}`,
-            { root, file: outPath, hint: 'Specify a TypeScript path such as assets/code/.../MyPopupBinding.ts.' },
+            { root, file: outPath, hint: 'Specify a TypeScript path for the asset key registry.' },
         );
     }
     if (!/\.(?:[cm]?ts|[cm]?js)$/i.test(normOut)) {
@@ -78,30 +85,59 @@ function validateSafeCodeOutPath(outPath, inputPath, root) {
 }
 
 export async function runForgeCli(argv = process.argv.slice(2), root = process.cwd()) {
-    const { command, flags } = parseArgs(argv);
-    const project = await readForgeProjectConfig(root);
-    if (flags.buildDir !== undefined && (typeof flags.buildDir !== 'string' || !flags.buildDir.trim())) {
+    let parsed;
+    try {
+        parsed = parseArgs({ args: argv, options: allOptions, allowPositionals: true });
+    } catch (error) {
+        const command = argv[0] && !argv[0].startsWith('-') ? argv[0] : 'check';
+        return createCliReport(command, [createDiagnostic('FORGE_CLI_ARGS', error.message)]);
+    }
+    const {
+        values: flags,
+        positionals: [command = 'check', ...extra],
+    } = parsed;
+    if (!Object.hasOwn(commandOptions, command)) {
         return createCliReport(command, [
-            createDiagnostic('FORGE_BUILD_DIR_INVALID', '--buildDir requires a directory path.'),
+            createDiagnostic(
+                'FORGE_CLI_UNKNOWN_COMMAND',
+                `Unknown command "${command}". Supported: ${Object.keys(commandOptions).join(', ')}`,
+            ),
         ]);
     }
-
-    const parseAuditOptions = () => {
-        const budgetOverrides = {};
-        if (typeof flags.mainMaxBytes === 'string') budgetOverrides.mainMaxBytes = Number(flags.mainMaxBytes);
-        if (typeof flags.subpackageMaxBytes === 'string') {
-            budgetOverrides.subpackageMaxBytes = Number(flags.subpackageMaxBytes);
+    const invalidFlag = Object.keys(flags).find((key) => !Object.hasOwn(commandOptions[command], key));
+    if (invalidFlag || extra.length) {
+        const unexpected = invalidFlag ? '--' + invalidFlag : extra[0];
+        return createCliReport(command, [
+            createDiagnostic('FORGE_CLI_ARGS', `Unexpected argument "${unexpected}" for ${command}.`),
+        ]);
+    }
+    const emptyFlag = Object.keys(flags).find(
+        (key) => key !== 'value' && typeof flags[key] === 'string' && !flags[key].trim(),
+    );
+    if (emptyFlag) {
+        return createCliReport(command, [
+            createDiagnostic(
+                emptyFlag === 'buildDir' ? 'FORGE_BUILD_DIR_INVALID' : 'FORGE_CLI_ARGS',
+                `--${emptyFlag} requires a nonempty value.`,
+            ),
+        ]);
+    }
+    if (flags.channel !== undefined && !Object.hasOwn(CHANNEL_BUDGET_PROFILES, flags.channel)) {
+        return createCliReport(command, [createDiagnostic('FORGE_CLI_ARGS', `Unknown --channel "${flags.channel}".`)]);
+    }
+    const budgetOverrides = {};
+    for (const key of budgetKeys) {
+        if (flags[key] === undefined) continue;
+        const bytes = Number(flags[key]);
+        if (!Number.isSafeInteger(bytes) || bytes < 0) {
+            return createCliReport(command, [
+                createDiagnostic('FORGE_CLI_ARGS', `--${key} requires a nonnegative integer byte count.`),
+            ]);
         }
-        if (typeof flags.sharedChunksMaxBytes === 'string') {
-            budgetOverrides.sharedChunksMaxBytes = Number(flags.sharedChunksMaxBytes);
-        }
-        if (typeof flags.totalMaxBytes === 'string') budgetOverrides.totalMaxBytes = Number(flags.totalMaxBytes);
-        return {
-            channel: typeof flags.channel === 'string' ? flags.channel : undefined,
-            buildDir: typeof flags.buildDir === 'string' ? flags.buildDir : undefined,
-            budgetOverrides,
-        };
-    };
+        budgetOverrides[key] = bytes;
+    }
+    const auditOptions = { channel: flags.channel, buildDir: flags.buildDir, budgetOverrides };
+    const project = await readForgeProjectConfig(root);
 
     if (command === 'luban-setup') {
         const info = await setupLubanToolchain(root);
@@ -124,106 +160,47 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
 
     if (command === 'audit') {
-        const audit = await auditForgeProject(root, parseAuditOptions());
-        return createCliReport('audit', audit.diagnostics, {
+        const result = await auditForgeProject(root, auditOptions);
+        return createCliReport('audit', result.diagnostics, {
             checkedRoot: root,
-            channel: audit.channel,
-            sourceFootprint: audit.sourceFootprint,
-            buildReport: audit.buildReport,
+            channel: result.channel,
+            sourceFootprint: result.sourceFootprint,
+            buildReport: result.buildReport,
         });
     }
 
     if (command === 'bundle-report' || command === 'release-check') {
-        const opts = parseAuditOptions();
-        if (command === 'release-check' && (!opts.channel || !opts.buildDir))
+        if (command === 'release-check' && (!flags.channel || !flags.buildDir))
             return createCliReport(command, [
                 createDiagnostic(
                     'FORGE_RELEASE_INPUT_REQUIRED',
                     'Pass --channel and --buildDir pointing to a finished channel artifact.',
                 ),
             ]);
-        if (opts.buildDir) {
-            const report = await auditBuildOutput(resolve(root, opts.buildDir), {
+        if (flags.buildDir) {
+            const report = await auditBuildOutput(resolve(root, flags.buildDir), {
                 root,
-                channel: opts.channel ?? 'wechat',
-                budgetOverrides: { ...project.budgetOverrides, ...opts.budgetOverrides },
+                channel: flags.channel ?? 'wechat',
+                budgetOverrides: { ...project.budgetOverrides, ...budgetOverrides },
             });
             return createCliReport(command, report.diagnostics, report);
         }
-        const audit = await auditForgeProject(root, opts);
-        return createCliReport('bundle-report', audit.diagnostics, {
-            channel: audit.channel,
-            sourceFootprint: audit.sourceFootprint,
+        const result = await auditForgeProject(root, auditOptions);
+        return createCliReport('bundle-report', result.diagnostics, {
+            channel: result.channel,
+            sourceFootprint: result.sourceFootprint,
         });
     }
 
-    if (command === 'bind' && !flags.prefab && project.gameBindings?.schema) {
-        const result = await compileViewBindings(root, project.gameBindings, { write: !flags.check });
-        return createCliReport('bind', result.diagnostics, result.summary);
-    }
-    if (command === 'bind' && !flags.prefab && project.bindings?.length) {
-        const diagnostics = [];
-        let fields = 0;
-        for (const binding of project.bindings) {
-            const report = await runForgeCli(
-                ['bind', '--prefab', binding.prefab, '--class', binding.class, '--out', binding.out],
-                root,
-            );
-            diagnostics.push(...report.diagnostics);
-            fields += report.summary.fieldCount ?? 0;
-        }
-        return createCliReport('bind', diagnostics, { prefabs: project.bindings.length, fields });
-    }
     if (command === 'bind') {
-        const prefabArg = flags.prefab;
-        if (typeof prefabArg !== 'string') {
-            return createCliReport('bind', [
-                createDiagnostic(
-                    'FORGE_CLI_ARGS',
-                    'Usage: cli.mjs bind --prefab <path> [--class <Name>] [--out <file.ts>] [--stdout]',
-                ),
-            ]);
-        }
-        const prefabPath = resolve(root, prefabArg);
-        const outPath = typeof flags.out === 'string' ? resolve(root, flags.out) : null;
-        if (outPath) {
-            const unsafeDiag = validateSafeCodeOutPath(outPath, prefabPath, root);
-            if (unsafeDiag) {
-                return createCliReport('bind', [unsafeDiag]);
-            }
-        }
-        const metaIndex = await scanAssetMetadata(resolve(root, 'assets'));
-        const parsed = await parsePrefabBindings(prefabPath, { root, metaIndex });
-        const className = typeof flags.class === 'string' ? flags.class : `${parsed.prefabName}Binding`;
-        let source = null;
-        if (!parsed.diagnostics.some((d) => d.severity === 'error')) {
-            source = await formatWithPrettier(
-                generateBindingClassSource({ className, fields: parsed.fields, outPath }),
-                outPath ?? resolve(root, `${className}.ts`),
-            );
-            if (outPath) {
-                await mkdir(dirname(outPath), { recursive: true });
-                await writeFile(outPath, source);
-            }
-        }
-        return createCliReport('bind', parsed.diagnostics, {
-            prefabName: parsed.prefabName,
-            className,
-            fieldCount: parsed.fields.length,
-            fields: parsed.fields.map((f) => ({
-                prop: f.propName,
-                path: f.nodePath,
-                type: f.componentType,
-                tsType: f.tsType ?? 'TNode',
-            })),
-            ...(flags.stdout ? { source } : {}),
-        });
+        const result = await compileViewBindings(root, project.gameBindings, { write: !flags.check });
+        return createCliReport(command, result.diagnostics, result.summary);
     }
 
     if (command === 'asset-keys') {
         const bundleDirArg = flags.bundleDir;
         const bundleNameArg = flags.bundle;
-        if (typeof bundleDirArg !== 'string' || typeof bundleNameArg !== 'string') {
+        if (!bundleDirArg || !bundleNameArg) {
             return createCliReport('asset-keys', [
                 createDiagnostic(
                     'FORGE_CLI_ARGS',
@@ -232,8 +209,8 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             ]);
         }
         const bundleDir = resolve(root, bundleDirArg);
-        const constName = typeof flags.const === 'string' ? flags.const : 'BundleAssets';
-        const outPath = typeof flags.out === 'string' ? resolve(root, flags.out) : null;
+        const constName = flags.const ?? 'BundleAssets';
+        const outPath = flags.out ? resolve(root, flags.out) : null;
         if (outPath) {
             const unsafeDiag = validateSafeCodeOutPath(outPath, bundleDir, root);
             if (unsafeDiag) {
@@ -255,104 +232,32 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
         });
     }
 
-    if (command === 'blueprint-validate') {
-        const bpArg = flags.file;
-        if (typeof bpArg !== 'string') {
-            return createCliReport('blueprint-validate', [
-                createDiagnostic('FORGE_CLI_ARGS', 'Usage: cli.mjs blueprint-validate --file <path.ui.json>'),
-            ]);
-        }
-        const bpPath = resolve(root, bpArg);
-        const raw = JSON.parse(await readFile(bpPath, 'utf8'));
-        const res = validateBlueprint(raw, { root, file: bpPath });
-        return createCliReport('blueprint-validate', res.diagnostics, {
-            name: raw.name ?? null,
-            valid: res.valid,
-        });
-    }
-
-    if (command === 'blueprint-roundtrip') {
-        const explicitWorkDir = typeof flags.workDir === 'string' ? resolve(root, flags.workDir) : null;
-        const parentTempDir = explicitWorkDir ?? (await mkdtemp(join(tmpdir(), 'forge-roundtrip-parent-')));
-        const cleanupParent = explicitWorkDir === null;
-        try {
-            const suite = await runCreator388RoundtripSuite(parentTempDir, {
-                projectRoot: root,
-                keepArtifacts: flags.keep === true,
-            });
-            const diags = [...suite.diagnostics];
-            if (!suite.ok) {
-                diags.push(
-                    createDiagnostic('FORGE_ROUNDTRIP_FAILED', 'One or more blueprint roundtrip checks failed', {
-                        hint: JSON.stringify(suite.checks),
-                    }),
-                );
-            }
-            return createCliReport('blueprint-roundtrip', diags, {
-                mode: 'offline-schema',
-                workDir: suite.workDir,
-                checks: suite.checks,
-                hostFields: suite.hostFields,
-                variantFields: suite.variantFields,
-            });
-        } catch (err) {
-            return createCliReport('blueprint-roundtrip', [
-                createDiagnostic(err.code ?? 'FORGE_CLI_UNSAFE_WORKDIR', err.message ?? String(err), { root }),
-            ]);
-        } finally {
-            if (cleanupParent) {
-                await rm(parentTempDir, { recursive: true, force: true });
-            }
-        }
-    }
-
-    if (command === 'creator-roundtrip') {
-        const { runLiveCreatorRoundtrip } = await import('./creator-roundtrip.mjs');
-        try {
-            const report = await runLiveCreatorRoundtrip(root, flags.project);
-            return createCliReport('creator-roundtrip', report.diagnostics, report.summary);
-        } catch (error) {
-            return createCliReport('creator-roundtrip', [
-                createDiagnostic(error.code ?? 'FORGE_CREATOR_ROUNDTRIP_FAILED', error.message, { root }),
-            ]);
-        }
-    }
-
     if (command === 'check') {
+        const workspace = createSourceWorkspace();
         const diagnostics = [];
-        const audit = await auditForgeProject(root, parseAuditOptions());
-        diagnostics.push(...audit.diagnostics);
+        const result = await auditForgeProject(root, { ...auditOptions, workspace });
+        diagnostics.push(...result.diagnostics);
 
-        const plugin = await projectExtension(root, project);
-        const [luban, specific, outputs, limits] = await Promise.all([
+        const plugin = project.extension
+            ? await import(pathToFileURL(resolve(root, project.extension)).href)
+            : undefined;
+        const [luban, ui, limits, extra] = await Promise.all([
             compileLuban(root, project.luban, { write: false }),
-            plugin?.check
-                ? plugin.check(root)
-                : project.gameBindings
-                  ? auditGameBindings(root, project.gameBindings).then((ui) => ({
-                        diagnostics: ui.diagnostics,
-                        summary: { ui: ui.metrics },
-                    }))
-                  : undefined,
-            checkProjectArtifacts(root, project, runForgeCli),
-            auditSourceLimits(root),
+            auditGameBindings(root, project.gameBindings, workspace),
+            auditSourceLimits(root, workspace),
+            plugin?.check?.(root),
         ]);
-        diagnostics.push(...luban.diagnostics, ...outputs, ...limits, ...(specific?.diagnostics ?? []));
+        diagnostics.push(...luban.diagnostics, ...ui.diagnostics, ...limits, ...(extra?.diagnostics ?? []));
         return createCliReport('check', diagnostics, {
-            auditOk: audit.ok,
-            channel: audit.channel,
+            ...extra?.summary,
+            auditOk: result.ok,
+            channel: result.channel,
             lubanTables: luban.metrics,
-            ...(specific?.summary ?? {}),
-            bindings: project.bindings?.length ?? 0,
+            ui: ui.metrics,
         });
     }
 
-    return createCliReport(command, [
-        createDiagnostic(
-            'FORGE_CLI_UNKNOWN_COMMAND',
-            `Unknown command "${command}". Supported: check, config, luban, luban-setup, table, audit, bundle-report, release-check, bind, asset-keys, blueprint-validate, blueprint-roundtrip, creator-roundtrip`,
-        ),
-    ]);
+    throw Error('Missing Forge command implementation for ' + command);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

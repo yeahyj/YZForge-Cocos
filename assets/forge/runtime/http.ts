@@ -48,9 +48,10 @@ export class HttpError extends ForgeError {
     readonly status?: number;
     declare readonly response?: HttpResponse;
 
-    constructor(code: string, message: string, status?: number, response?: HttpResponse) {
+    constructor(code: string, message: string, status?: number, response?: HttpResponse, cause?: unknown) {
         super(code, message, status === undefined ? undefined : { status });
         this.name = 'HttpError';
+        if (cause !== undefined) Object.defineProperty(this, 'cause', { value: cause });
         this.status = status;
         if (response) {
             Object.defineProperty(this, 'response', {
@@ -287,7 +288,7 @@ export class HttpClient {
                 if (timedOut) throw new HttpError('HTTP_TIMEOUT', 'HTTP request timed out');
                 if (controller.signal.aborted) throw controller.signal.reason;
                 if (error instanceof HttpError) throw error;
-                throw new HttpError('HTTP_NETWORK', 'Network transport failed');
+                throw new HttpError('HTTP_NETWORK', 'Network transport failed', undefined, undefined, error);
             } finally {
                 offAbort();
                 clearTimer();
@@ -395,7 +396,7 @@ export interface MiniGameRequestApi {
         method: string;
         data?: string;
         header: Readonly<Record<string, string>>;
-        dataType: 'text';
+        dataType: 'text' | 'string';
         responseType: 'text';
         success(response: { statusCode: number; data: string; header: Record<string, string> }): void;
         fail(error: unknown): void;
@@ -426,7 +427,7 @@ export function createWechatTransport(api: MiniGameRequestApi, platformLabel = '
                         ...request,
                         data: request.body,
                         header: request.headers,
-                        dataType: 'text',
+                        dataType: platformLabel === 'Douyin' ? 'string' : 'text',
                         responseType: 'text',
                         success: (response) =>
                             finish(undefined, {
@@ -438,8 +439,17 @@ export function createWechatTransport(api: MiniGameRequestApi, platformLabel = '
                                         .join('\n'),
                                 ),
                             }),
-                        fail: () =>
-                            finish(signal.reason ?? new HttpError('HTTP_NETWORK', `${platformLabel} request failed`)),
+                        fail: (cause) =>
+                            finish(
+                                signal.reason ??
+                                    new HttpError(
+                                        'HTTP_NETWORK',
+                                        `${platformLabel} request failed`,
+                                        undefined,
+                                        undefined,
+                                        cause,
+                                    ),
+                            ),
                     });
                     if (signal.aborted) task.abort();
                 } catch (error) {

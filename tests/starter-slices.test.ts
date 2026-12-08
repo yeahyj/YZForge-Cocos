@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import type { StorageBackend } from '@forge/contracts';
-import { createStopwatch, parseLubanTable, Scope, SystemClockDriver } from '@forge/core';
+import { TransactionalPersistStore, createStopwatch, parseLubanTable, Scope, SystemClockDriver } from '@forge/core';
 import { TbCrops, TbShopItems } from '@code/shared/contracts/cfg/schema';
 import { AccountStore } from '../assets/code/lobby/account/AccountStore';
 import { LobbyHomeViewModel } from '../assets/code/lobby/home/LobbyHomeViewModel';
@@ -31,7 +31,7 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
     it('drives LobbyShopViewModel daily free claim and gold exchange atomically via TbShopItems', async () => {
         const disk = createMemoryStorage();
         let day = '2026-12-02';
-        const account = new AccountStore(disk, undefined, () => day);
+        const account = new AccountStore(TransactionalPersistStore.open(disk, 'test:'), () => day);
         const shopTable = parseLubanTable(TbShopItems, await loadLubanJson('assets/res/lobby/config/shop-items.json'));
         const shopVm = new LobbyShopViewModel(account, shopTable);
 
@@ -61,14 +61,20 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
 
         day = '2026-12-03';
         assert.equal(account.canClaimDailyFree(), true);
+        assert.equal(shopVm.claimFree().ok, true);
+        day = '2026-12-02';
+        assert.equal(account.canClaimDailyFree(), false);
+        assert.equal(shopVm.claimFree().ok, false);
     });
 
-    it('runs deterministic OrchardSimSession via Luban TbCrops and settles reward into LobbyHomeViewModel', async () => {
+    it('runs deterministic OrchardSimSession via Luban TbCrops and settles independently of the launching page', async () => {
         const disk = createMemoryStorage();
-        const account = new AccountStore(disk);
+        const account = new AccountStore(TransactionalPersistStore.open(disk, 'test:'));
         const homeVm = new LobbyHomeViewModel(account);
         const cropsTable = parseLubanTable(TbCrops, await loadLubanJson('assets/res/battle/config/crops.json'));
-        const stageVm = new BattleStageViewModel(cropsTable, homeVm.startBattle(1));
+        const stageVm = new BattleStageViewModel(cropsTable, homeVm.startBattle(1), (result) => {
+            account.settleBattleReward(result.runId, result.earnedGold);
+        });
 
         assert.equal(stageVm.canHarvest(), false);
         assert.equal(stageVm.harvest(), false);
@@ -78,17 +84,15 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
         assert.equal(stageVm.canHarvest(), true);
         assert.equal(stageVm.harvest(), true);
 
-        const result = stageVm.buildResult();
+        const result = stageVm.settle();
         assert.equal(result.harvestedFruit, 3);
         assert.equal(result.earnedGold, 30);
 
-        const toast = homeVm.applyBattleResult(result);
-        assert.ok(toast && toast.includes('+30'));
         assert.equal(account.gold(), 80);
         assert.equal(homeVm.walletSummary(), '金币: 80   钻石: 0');
-        assert.equal(homeVm.applyBattleResult(stageVm.buildResult()), null);
-        const reopened = new LobbyHomeViewModel(new AccountStore(disk));
-        assert.equal(reopened.applyBattleResult(result), null);
+        assert.equal(stageVm.settle(), result);
+        const reopened = new LobbyHomeViewModel(new AccountStore(TransactionalPersistStore.open(disk, 'test:')));
+        assert.equal(account.settleBattleReward(result.runId, result.earnedGold), false);
         assert.equal(reopened.walletSummary(), '金币: 80   钻石: 0');
         assert.notEqual(reopened.startBattle(1).runId, result.runId);
     });
@@ -96,11 +100,11 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
     it('distinguishes new purchases after restarting from retries of the same order', async () => {
         const disk = createMemoryStorage();
         const table = parseLubanTable(TbShopItems, await loadLubanJson('assets/res/lobby/config/shop-items.json'));
-        const first = new AccountStore(disk);
+        const first = new AccountStore(TransactionalPersistStore.open(disk, 'test:'));
         first.settleBattleReward(first.reserveActionId(), 30);
         const orderId = first.reserveActionId();
         assert.equal(new LobbyShopViewModel(first, table).buyPack(orderId).ok, true);
-        const reopened = new AccountStore(disk);
+        const reopened = new AccountStore(TransactionalPersistStore.open(disk, 'test:'));
         const shop = new LobbyShopViewModel(reopened, table);
         assert.equal(shop.buyPack().ok, true);
         assert.deepEqual([reopened.gold(), reopened.diamonds()], [20, 100]);
@@ -117,7 +121,7 @@ describe('Starter Template Slices with Luban Tables (Store -> ViewModel -> Simul
             const clock = new SystemClockDriver(false, () => now);
             const scope = new Scope('stage');
             const elapsed = createStopwatch(clock, scope);
-            const stage = new BattleStageViewModel(table, { stageId: 1, runId: 1 });
+            const stage = new BattleStageViewModel(table, { stageId: 1, runId: 1 }, () => {});
             for (let frame = 1; frame <= fps; frame++) {
                 now = (frame * 1000) / fps;
                 stage.advanceTo(elapsed());

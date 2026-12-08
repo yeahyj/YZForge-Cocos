@@ -1,17 +1,6 @@
-import {
-    AudioClip,
-    AudioSource,
-    Director,
-    director,
-    EventKeyboard,
-    Input,
-    input,
-    isValid,
-    KeyCode,
-    Node,
-    native,
-} from 'cc';
+import { AudioClip, AudioSource, EventKeyboard, Input, input, isValid, KeyCode, Node, native } from 'cc';
 import type { ClockDriver, ScopeContract } from '../contracts';
+import { onceCocosFrame } from './cocos-frame';
 import { createNativeAudioBackend, type AudioBackendDriver } from './audio';
 import { NativeOrderedEventBridge, type AndroidBackRouter } from './pal-native';
 
@@ -23,10 +12,7 @@ export function createCocosNativeEventBridge(
     const bridge = owner.own(
         new NativeOrderedEventBridge({
             clock,
-            scheduleNextSafeFrame(callback) {
-                director.once(Director.EVENT_BEFORE_UPDATE, callback);
-                return () => director.off(Director.EVENT_BEFORE_UPDATE, callback);
-            },
+            scheduleNextSafeFrame: (callback) => onceCocosFrame('beforeUpdate', callback),
         }),
     );
     if (eventName) {

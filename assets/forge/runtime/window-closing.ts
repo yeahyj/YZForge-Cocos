@@ -3,7 +3,6 @@ import { foregroundDeadline } from '../core/clock';
 import type { ActiveViewRecord } from './ui-manager-types';
 import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
-import * as windowLayers from './window-layers';
 
 export async function closeTop<TNode extends RuntimeNode>(
     stack: WindowStackState<TNode>,
@@ -21,7 +20,15 @@ export async function closeTop<TNode extends RuntimeNode>(
         }
     }
 
+    const cancelPreparing = (layer: 'page' | 'popup') => {
+        const latest = Array.from(stack.preparing.values())
+            .reverse()
+            .find((request) => request.entry.layer === layer);
+        latest?.scope.dispose();
+        return Boolean(latest);
+    };
     if (!targetLayer || targetLayer === 'popup') {
+        if (cancelPreparing('popup')) return true;
         for (let i = stack.popupStack.length - 1; i >= 0; i--) {
             const topPopup = stack.popupStack[i];
             if (topPopup.state !== 'closing') {
@@ -35,6 +42,7 @@ export async function closeTop<TNode extends RuntimeNode>(
         if (targetLayer === 'popup') return false;
     }
 
+    if (cancelPreparing('page')) return true;
     if (stack.pageStack.length > 1 || targetLayer === 'page') {
         const topPage = stack.pageStack[stack.pageStack.length - 1];
         if (topPage) {
@@ -53,7 +61,14 @@ export async function closeView<TNode extends RuntimeNode, P, R>(
     stack: WindowStackState<TNode>,
     key: ViewKey<P, R>,
 ): Promise<boolean> {
-    const all = windowLayers.allActiveRecords(stack);
+    const pending = Array.from(stack.preparing.values())
+        .reverse()
+        .find((request) => request.entry.viewId === key.id);
+    if (pending) {
+        pending.scope.dispose();
+        return true;
+    }
+    const all = stack.allActiveRecords();
     for (let i = all.length - 1; i >= 0; i--) {
         if (all[i].descriptor.key.id === key.id) {
             await beginTwoPhaseClose(stack, all[i], Object.freeze({ status: 'cancelled' }));
@@ -90,9 +105,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
     });
     record.closingPromise = closingPromise;
     record.settledResult = result;
-    record.state = 'closing';
-    record.inputLocked = true;
-    record.timestamps.closingAtMs = stack.opts.clock.deviceNowMs();
+    stack.markClosing(record);
 
     const fail = (error: unknown) => {
         if (record.settledResult?.status !== 'failed') record.settledResult = { status: 'failed', error };
@@ -121,13 +134,12 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
         });
         // The exit animation, deadline and all per-open leases belong to this scope.
         attempt(() => record.visualScope.dispose());
-        attempt(() =>
-            windowLayers.removeFromLayer(stack, record as unknown as ActiveViewRecord<unknown, unknown, TNode>),
-        );
+        attempt(() => stack.removeFromLayer(record as unknown as ActiveViewRecord<unknown, unknown, TNode>));
         attempt(() => {
             if (record.blockerNode && !host.isDestroyed(record.blockerNode)) host.destroyNode(record.blockerNode);
         });
 
+        attempt(() => stack.updateInput());
         const id = record.descriptor.key.id;
         let pooled = false;
         if (
@@ -166,7 +178,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
             });
             attempt(() => record.shellScope.dispose());
         }
-        attempt(() => windowLayers.publishStack(stack));
+        attempt(() => stack.publishStack());
         timing?.cache(pooled ? 'pooled' : null);
         timing?.stage('release');
         timing?.end(
@@ -178,7 +190,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
         );
         record.resolveOpen(record.settledResult!);
         resolveClosing();
-        if (record.descriptor.key.layer === 'popup') stack.onPopupClosed();
+        if (record.descriptor.key.layer === 'popup') void stack.popupQueue.pump();
     };
 
     // Owner or manager disposal can re-enter while the business scope is tearing down.
@@ -191,7 +203,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
     });
     attempt(() => record.businessScope.dispose());
     if (finished) return closingPromise;
-    attempt(() => windowLayers.publishStack(stack));
+    attempt(() => stack.publishStack());
     if (
         forceImmediate ||
         stack.disposed ||
@@ -227,16 +239,13 @@ export function dispose<TNode extends RuntimeNode>(stack: WindowStackState<TNode
     stack.disposed = true;
     stack.detachLowMemory();
 
-    const queued = stack.popupQueue.splice(0, stack.popupQueue.length);
-    for (let i = 0; i < queued.length; i++) {
-        queued[i].detachOwner();
-        queued[i].resolve(Object.freeze({ status: 'cancelled' }));
-    }
+    stack.popupQueue.dispose();
 
-    for (const rec of windowLayers.allActiveRecords(stack)) {
+    for (const rec of stack.allActiveRecords()) {
         void beginTwoPhaseClose(stack, rec, Object.freeze({ status: 'cancelled' }), true);
     }
 
-    windowLayers.purgeIdlePool(stack);
+    stack.purgeIdlePool();
     stack.rootScope.dispose();
+    for (const root of Object.values<TNode>(stack.layerRoots)) stack.opts.host.destroyNode(root);
 }

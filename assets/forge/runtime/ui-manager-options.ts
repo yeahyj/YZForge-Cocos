@@ -13,7 +13,17 @@ export const OVERLAY_ORDER: Readonly<Record<OverlayKind, number>> = Object.freez
 
 export interface UIManagerOptions<TNode extends RuntimeNode> {
     readonly rootNode: TNode;
-    readonly host: NodeHostAdapter<TNode>;
+    readonly host: Pick<
+        NodeHostAdapter<TNode>,
+        | 'createFullscreenChild'
+        | 'destroyNode'
+        | 'isDestroyed'
+        | 'setActive'
+        | 'appendChild'
+        | 'removeFromParent'
+        | 'setSiblingIndex'
+        | 'setInputBlocked'
+    >;
     readonly assets: AssetCache;
     readonly clock: ClockDriver;
     readonly telemetry?: RuntimeTelemetry;

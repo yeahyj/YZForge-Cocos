@@ -14,8 +14,23 @@ import {
     SpriteFrame,
     Texture2D,
 } from 'cc';
-import type { AssetKey } from '../contracts';
+import type { AssetKey, AssetKind, AssetTypeMap } from '../contracts';
 import type { AssetBackendDriver, LoadedAssetPayload } from './asset-cache';
+
+declare module '../core/contracts-assets-ui' {
+    interface AssetTypeMap {
+        Prefab: Prefab;
+        SpriteFrame: SpriteFrame;
+        SpriteAtlas: SpriteAtlas;
+        Texture2D: Texture2D;
+        ImageAsset: ImageAsset;
+        JsonAsset: JsonAsset;
+        AudioClip: AudioClip;
+        SkeletonData: sp.SkeletonData;
+        Material: Material;
+        Font: Font;
+    }
+}
 
 function resolveCcAssetCtor(type: AssetKey['type']) {
     switch (type) {
@@ -70,10 +85,10 @@ export function createCocosAssetDriver(): AssetBackendDriver {
     };
 
     return {
-        async load<T>(key: AssetKey<T>): Promise<LoadedAssetPayload<T>> {
+        async load<K extends AssetKind>(key: AssetKey<K>): Promise<LoadedAssetPayload<AssetTypeMap[K]>> {
             const bundle = await loadBundle(key.bundle);
             const ctor = resolveCcAssetCtor(key.type);
-            return new Promise<LoadedAssetPayload<T>>((resolve, reject) => {
+            return new Promise<LoadedAssetPayload<AssetTypeMap[K]>>((resolve, reject) => {
                 bundle.load(key.path, ctor, (err, loaded) => {
                     if (err || !loaded) {
                         reject(err ?? new Error(`Failed loading asset "${key.id}"`));
@@ -81,7 +96,7 @@ export function createCocosAssetDriver(): AssetBackendDriver {
                     }
                     loaded.addRef();
                     resolve({
-                        asset: loaded as unknown as T,
+                        asset: loaded as AssetTypeMap[K],
                         byteSize: key.estimatedBytes ?? estimateAssetBytes(loaded),
                     });
                 });

@@ -1,6 +1,6 @@
 import type { ReadonlySignal } from '@forge/contracts';
 import { computed, requireLubanRow } from '@forge/core';
-import type { BattleStageParams, BattleStageResult } from '@code/shared/contracts/battle-contract';
+import type { BattleStageParams, BattleStageResult, SettleBattle } from '@code/shared/contracts/battle-contract';
 import type { TbCrops } from '@code/shared/contracts/cfg/schema';
 import { OrchardSimSession } from '../domain/OrchardSimSession';
 
@@ -11,6 +11,7 @@ import { OrchardSimSession } from '../domain/OrchardSimSession';
 export class BattleStageViewModel {
     private readonly sim: OrchardSimSession;
     private elapsedMs = 0;
+    private settled?: BattleStageResult;
     readonly statusText: ReadonlySignal<string>;
     readonly basketText: ReadonlySignal<string>;
     readonly canHarvest: ReadonlySignal<boolean>;
@@ -18,6 +19,7 @@ export class BattleStageViewModel {
     constructor(
         cropsTable: TbCrops,
         private readonly stage: BattleStageParams,
+        private readonly settleBattle: SettleBattle,
     ) {
         const crop = requireLubanRow(cropsTable, 'plum', 'TbCrops');
         this.sim = new OrchardSimSession(crop);
@@ -42,12 +44,16 @@ export class BattleStageViewModel {
         return this.sim.harvest();
     }
 
-    buildResult(): BattleStageResult {
+    settle(): BattleStageResult {
+        if (this.settled) return this.settled;
         const harvestedFruit = this.sim.harvestedFruit();
-        return {
+        const result = {
             runId: this.stage.runId,
             harvestedFruit,
             earnedGold: harvestedFruit * this.sim.goldPerFruit,
         };
+        this.settleBattle(result);
+        this.settled = result;
+        return result;
     }
 }

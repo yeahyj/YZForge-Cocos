@@ -1,5 +1,5 @@
 import type { Disposable } from '../contracts';
-import type { NodeHostAdapter, RuntimeNode } from './node-host';
+import type { NodeHostAdapter, PooledOverlayHost, RuntimeNode } from './node-host';
 import { NodePool } from './sprite-slot';
 
 /* ============================================================================
@@ -13,7 +13,7 @@ export interface ToastShowOptions {
 
 export interface ToastQueueOptions<TNode extends RuntimeNode> {
     readonly container: TNode;
-    readonly host: NodeHostAdapter<TNode>;
+    readonly host: PooledOverlayHost<TNode> & Pick<NodeHostAdapter<TNode>, 'setLabelText'>;
     readonly createToastNode?: () => TNode;
     readonly maxVisible?: number;
     readonly maxQueued?: number;

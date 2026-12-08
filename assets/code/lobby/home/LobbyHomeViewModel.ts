@@ -1,6 +1,6 @@
 import type { ReadonlySignal } from '@forge/contracts';
 import { computed } from '@forge/core';
-import type { BattleStageParams, BattleStageResult } from '@code/shared/contracts/battle-contract';
+import type { BattleStageParams } from '@code/shared/contracts/battle-contract';
 import type { AccountStore } from '../account/AccountStore';
 
 /**
@@ -16,11 +16,5 @@ export class LobbyHomeViewModel {
 
     startBattle(stageId: number): BattleStageParams {
         return { stageId, runId: this.account.reserveActionId() };
-    }
-
-    applyBattleResult(result: BattleStageResult | undefined): string | null {
-        if (!result || result.earnedGold <= 0) return null;
-        const committed = this.account.settleBattleReward(result.runId, result.earnedGold);
-        return committed ? `果园丰收 ${result.harvestedFruit} 颗果实，获得 +${result.earnedGold} 金币！` : null;
     }
 }

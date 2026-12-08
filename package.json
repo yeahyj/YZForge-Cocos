@@ -18,18 +18,20 @@
         "luban:setup": "node tools/forge/cli.mjs luban-setup",
         "generate": "node tools/forge/cli.mjs config && node tools/forge/cli.mjs bind",
         "check": "node tools/forge/cli.mjs check",
-        "typecheck": "tsc --noEmit -p tsconfig.json",
+        "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
         "lint": "eslint . --max-warnings 0",
         "lint:fix": "eslint . --fix --max-warnings 0",
         "format": "prettier . --write",
         "format:check": "prettier . --check",
         "test": "node --import ./tools/forge/register-tests.mjs --test tests/*.test.ts",
+        "test:preview": "node tools/forge/preview-smoke.mjs",
         "mcp": "node tools/forge/mcp.mjs",
         "verify": "npm run lint && npm run format:check && npm run check && npm run typecheck && npm test",
         "verify:release": "npm run verify && node tools/forge/cli.mjs release-check"
     },
     "devDependencies": {
         "@eslint/js": "10.0.1",
+        "@types/node": "22.20.7",
         "eslint": "10.11.0",
         "eslint-config-prettier": "10.1.8",
         "fflate": "0.8.3",
@@ -37,6 +39,7 @@
         "prettier": "3.9.8",
         "typescript": "5.9.3",
         "typescript-eslint": "8.70.0",
-        "xlsx-populate": "1.21.0"
+        "xlsx-populate": "1.21.0",
+        "yauzl": "3.4.0"
     }
 }

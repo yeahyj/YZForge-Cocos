@@ -1,4 +1,4 @@
-import type { AssetLease, Disposable, PoolReturnTarget, ScopeContract, ScopeSnapshot, SyncFn } from '../contracts';
+import type { Disposable, ScopeContract, ScopeSnapshot, SyncFn } from '../contracts';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 
 let nextScopeId = 0;
@@ -93,58 +93,6 @@ export class Scope implements ScopeContract {
             unregister();
             rawOff();
         };
-    }
-
-    stopAnimation<R = void>(stopper: SyncFn<R>): () => void {
-        assertSyncFunction(stopper, 'Scope.stopAnimation');
-        let stopped = false;
-        const unregister = this.onDispose(() => {
-            if (stopped) return;
-            stopped = true;
-            assertSyncValue(stopper(), 'Scope.stopAnimation');
-        });
-        return () => {
-            if (stopped) return;
-            stopped = true;
-            unregister();
-            assertSyncValue(stopper(), 'Scope.stopAnimation');
-        };
-    }
-
-    returnToPool<T>(pool: PoolReturnTarget<T>, item: T): () => void {
-        this.assertActive('returnToPool');
-        let returned = false;
-        const unregister = this.onDispose(() => {
-            if (returned) return;
-            returned = true;
-            pool.release(item);
-        });
-        return () => {
-            if (returned) return;
-            returned = true;
-            unregister();
-            pool.release(item);
-        };
-    }
-
-    holdLease<T>(lease: AssetLease<T>): AssetLease<T> {
-        this.assertActive('holdLease');
-        if (lease.released) {
-            return lease;
-        }
-        const unregister = this.onDispose(() => {
-            if (!lease.released) {
-                lease.release();
-            }
-        });
-        if (!Object.isFrozen(lease)) {
-            const origRelease = lease.release.bind(lease);
-            (lease as { release: () => void }).release = () => {
-                unregister();
-                origRelease();
-            };
-        }
-        return lease;
     }
 
     commit<R = void>(mutation: SyncFn<R>): boolean {

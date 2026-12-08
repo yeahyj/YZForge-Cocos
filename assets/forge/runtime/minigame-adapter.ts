@@ -64,11 +64,12 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
 
     let cancelInput: (() => void) | undefined;
     let keyboardClosing = false;
-    let shareTitle = '咔嗞饼干';
+    let shareTitle = '';
+    let shareTopic = '';
     let passiveShareHandler: (() => { title: string; imageUrl?: string; query?: string }) | undefined;
     const recorderBinding =
         platform === 'douyin'
-            ? createDouyinRecorder(host, () => ({ title: shareTitle, topic: '咔嗞饼干' }))
+            ? createDouyinRecorder(host, () => ({ title: shareTitle, topic: shareTopic }))
             : undefined;
 
     let adCleanupFailed = false;
@@ -112,7 +113,8 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
                 return Promise.reject(new SdkError('SDK_APP_ID_MISMATCH', '实际平台 AppID 与当前渠道配置不一致'));
             }
             const defaultShare = config.sdk.share.default;
-            if (defaultShare?.title) shareTitle = defaultShare.title;
+            shareTitle = defaultShare?.title ?? '';
+            shareTopic = defaultShare?.topic ?? '';
             if (platform === 'douyin' && host.onShareAppMessage && defaultShare && !passiveShareHandler) {
                 passiveShareHandler = () => {
                     const enterQuery = adapter.enter?.().query ?? {};
@@ -365,7 +367,7 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
               }
             : undefined,
         rewardedVideo: host.createRewardedVideoAd
-            ? (adUnitId, signal) => {
+            ? (adUnitId, signal, onShown) => {
                   signal.throwIfAborted();
                   if (adCleanupFailed) {
                       throw new SdkError('SDK_AD_CLEANUP_FAILED', '上一个广告未能销毁，请重新启动 SDK');
@@ -428,7 +430,7 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
                           video.onClose(closed);
                           video.onError(failed);
                           detach = signal.onAbort((reason) => {
-                              if (!presenting) void finish(false, reason);
+                              if (!presenting || video.destroy) void finish(false, reason);
                           });
                           if (done) {
                               detach();
@@ -440,7 +442,9 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
                                   if (done) return;
                                   signal.throwIfAborted();
                                   presenting = true;
-                                  return video.show();
+                                  return video.show().then(() => {
+                                      if (!done) onShown();
+                                  });
                               })
                               .catch(failed);
                       } catch (error) {

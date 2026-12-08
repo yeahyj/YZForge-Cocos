@@ -42,7 +42,10 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
     private disposed = false;
 
     constructor(
-        private readonly host: NodeHostAdapter<TNode>,
+        private readonly host: Pick<
+            NodeHostAdapter<TNode>,
+            'getPosition' | 'getSize' | 'getAnchor' | 'getActive' | 'isDestroyed' | 'onClick'
+        >,
         viewport: FocusRect = { left: -375, bottom: -667, right: 375, top: 667 },
     ) {
         this.viewportBounds = viewport;

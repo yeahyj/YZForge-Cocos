@@ -1,4 +1,4 @@
-import type { AssetCacheContract, AssetKey, AssetLease, ClockDriver, ScopeContract } from '../contracts';
+import type { AssetTypeMap, AssetCacheContract, AssetKey, AssetLease, ClockDriver, ScopeContract } from '../contracts';
 import type { AudioBackendDriver, BackendVoiceHandle } from './audio-backend';
 
 /* ============================================================================
@@ -20,7 +20,7 @@ export interface ActiveSfxInstance {
     baseVolume: number;
     readonly startedAtMs: number;
     readonly handle: BackendVoiceHandle;
-    readonly lease: AssetLease<'AudioClip'> | null;
+    readonly lease: AssetLease<AssetTypeMap['AudioClip']> | null;
     readonly detachOwner: () => void;
     stop: () => void;
 }
@@ -32,6 +32,6 @@ export interface ActiveBgmState {
     readonly loop: boolean;
     handle: BackendVoiceHandle | null;
     loadScope?: ScopeContract;
-    lease: AssetLease<'AudioClip'> | null;
+    lease: AssetLease<AssetTypeMap['AudioClip']> | null;
     detachOwner: () => void;
 }

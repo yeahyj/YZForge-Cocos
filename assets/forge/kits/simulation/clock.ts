@@ -9,30 +9,49 @@ interface Scheduled<T> {
 }
 
 /** 每局独立的逻辑时钟。整数微秒调度、稳定同刻排序，不读取真实时间或引擎时间。 */
-export class SimulationClock<T> {
+export class DiscreteEventClock<T> {
     private timeUs = 0;
     private fractionUs = 0;
     private nextId = 0;
     private advancing = false;
-    private readonly queue: Scheduled<T>[] = [];
-    private readonly paused = new Set<string>();
+    private queue: Scheduled<T>[] = [];
+    private readonly paused = new Map<string, { since: number; events: Scheduled<T>[] }>();
     private readonly offsets = new Map<string, number>();
+    private count = 0;
 
     nowFor(group: string): number {
-        return this.timeUs - (this.offsets.get(group) ?? 0);
+        return (this.paused.get(group)?.since ?? this.timeUs) - (this.offsets.get(group) ?? 0);
     }
+
     setPaused(group: string, paused: boolean): void {
-        if (paused) this.paused.add(group);
-        else this.paused.delete(group);
-    }
-    private moveTime(to: number): void {
-        const delta = to - this.timeUs;
-        if (delta && this.paused.size) {
-            for (const group of this.paused) this.offsets.set(group, (this.offsets.get(group) ?? 0) + delta);
-            for (const event of this.queue) if (event.group && this.paused.has(event.group)) event.atUs += delta;
-            this.queue.sort((a, b) => a.atUs - b.atUs || a.priority - b.priority || a.id - b.id);
+        const current = this.paused.get(group);
+        if (paused && !current) {
+            const held = { since: this.timeUs, events: this.queue.filter((event) => event.group === group) };
+            for (const event of held.events) event.atUs -= this.timeUs;
+            this.queue = this.queue.filter((event) => event.group !== group);
+            this.paused.set(group, held);
+        } else if (!paused && current) {
+            this.paused.delete(group);
+            this.offsets.set(group, (this.offsets.get(group) ?? 0) + this.timeUs - current.since);
+            for (const event of current.events) {
+                event.atUs += this.timeUs;
+                this.insert(event);
+            }
         }
-        this.timeUs = to;
+    }
+
+    // Earliest event is at the tail. Firing it does not shift the rest of the queue.
+    private insert(event: Scheduled<T>): void {
+        let low = 0,
+            high = this.queue.length;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            const other = this.queue[mid];
+            const order = other.atUs - event.atUs || other.priority - event.priority || other.id - event.id;
+            if (order > 0) low = mid + 1;
+            else high = mid;
+        }
+        this.queue.splice(low, 0, event);
     }
 
     get nowUs(): number {
@@ -40,7 +59,7 @@ export class SimulationClock<T> {
     }
 
     get pending(): number {
-        return this.queue.length;
+        return this.count;
     }
 
     scheduleAt(atUs: number, value: T, priority = 0, group?: string): number {
@@ -50,28 +69,30 @@ export class SimulationClock<T> {
             '调度时间必须是当前或未来的安全整数微秒',
         );
         const item = { id: ++this.nextId, atUs, priority, value, group };
-        // 按时间、优先级与插入顺序稳定出队。
-        let low = 0;
-        let high = this.queue.length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            const other = this.queue[mid];
-            if (other.atUs < atUs || (other.atUs === atUs && other.priority <= priority)) low = mid + 1;
-            else high = mid;
-        }
-        this.queue.splice(low, 0, item);
+        const held = group === undefined ? undefined : this.paused.get(group);
+        if (held) {
+            item.atUs -= this.timeUs;
+            held.events.push(item);
+        } else this.insert(item);
+        this.count++;
         return item.id;
     }
 
     cancel(id: number): boolean {
-        const index = this.queue.findIndex((event) => event.id === id);
-        if (index < 0) return false;
-        this.queue.splice(index, 1);
-        return true;
+        const remove = (queue: Scheduled<T>[]) => {
+            const index = queue.findIndex((event) => event.id === id);
+            if (index < 0) return false;
+            queue.splice(index, 1);
+            this.count--;
+            return true;
+        };
+        if (remove(this.queue)) return true;
+        for (const held of this.paused.values()) if (remove(held.events)) return true;
+        return false;
     }
 
     clear(): void {
-        this.queue.length = 0;
+        this.queue.length = this.count = 0;
         this.paused.clear();
         this.fractionUs = 0;
     }
@@ -86,7 +107,7 @@ export class SimulationClock<T> {
         const exact = seconds * 1_000_000 + this.fractionUs;
         const whole = Math.floor(exact + 1e-7);
         invariant(Number.isSafeInteger(this.timeUs + whole), 'FORGE_SIMULATION_OVERFLOW', '逻辑时间超出安全范围');
-        this.fractionUs = exact - whole;
+        this.fractionUs = Math.max(0, exact - whole);
         this.step(whole, consume);
     }
 
@@ -107,17 +128,17 @@ export class SimulationClock<T> {
         try {
             let processed = 0;
             while (this.queue.length) {
-                const index = this.paused.size ? this.queue.findIndex((e) => !e.group || !this.paused.has(e.group)) : 0;
-                if (index < 0 || this.queue[index].atUs > end) break;
+                if (this.queue[this.queue.length - 1].atUs > end) break;
                 invariant(++processed <= 100_000, 'FORGE_SIMULATION_LOOP', '同次推进中的调度次数异常');
-                const event = this.queue.splice(index, 1)[0];
-                this.moveTime(event.atUs);
+                const event = this.queue.pop()!;
+                this.count--;
+                this.timeUs = event.atUs;
                 if (!consume(event.value)) {
                     this.fractionUs = 0;
                     return;
                 }
             }
-            this.moveTime(end);
+            this.timeUs = end;
         } finally {
             this.advancing = false;
         }

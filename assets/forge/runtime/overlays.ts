@@ -1,4 +1,4 @@
-import type { Disposable, QualityTier, ScopeContract, SimClockContract } from '../contracts';
+import type { Disposable, QualityTier, ScopeContract, FixedStepClockContract } from '../contracts';
 import { forgeInvariant } from '../core/errors';
 import { Scope } from '../core/scope';
 import type { NodeHostAdapter, RuntimeNode } from './node-host';
@@ -39,9 +39,12 @@ export interface CombatHitFeedbackRequest<TNode extends RuntimeNode> {
 }
 
 export interface FeedbackControllerOptions<TNode extends RuntimeNode> {
-    readonly host: NodeHostAdapter<TNode>;
+    readonly host: Pick<
+        NodeHostAdapter<TNode>,
+        'getOpacity' | 'setOpacity' | 'getPosition' | 'setPosition' | 'isDestroyed'
+    >;
     readonly cameraOrStageRoot?: TNode;
-    readonly simClock?: SimClockContract;
+    readonly simClock?: FixedStepClockContract;
     readonly flashAdapter?: FlashAdapter<TNode>;
     readonly minHitstopIntervalMs?: number;
     readonly getShakeScale?: () => number;

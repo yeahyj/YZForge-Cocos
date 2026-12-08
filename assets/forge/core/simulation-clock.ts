@@ -1,17 +1,17 @@
-import type { SimClockContract, SimStepResult } from '../contracts';
+import type { FixedStepClockContract, SimStepResult } from '../contracts';
 import { forgeInvariant } from './errors';
 
 /* ============================================================================
  * Track 3: Gameplay Simulation Clock (Timescale + Hitstop + Fixed Step)
  * ========================================================================== */
 
-export interface SimClockOptions {
+export interface FixedStepClockOptions {
     readonly fixedDeltaMs?: number;
     readonly maxCatchUpSteps?: number;
     readonly initialTimeScale?: number;
 }
 
-export class SimClock implements SimClockContract {
+export class FixedStepClock implements FixedStepClockContract {
     readonly fixedDeltaMs: number;
     private readonly maxCatchUpSteps: number;
     private _timeScale: number;
@@ -21,7 +21,7 @@ export class SimClock implements SimClockContract {
     private _elapsedSimMs = 0;
     private _tickCount = 0;
 
-    constructor(options: SimClockOptions = {}) {
+    constructor(options: FixedStepClockOptions = {}) {
         const fixedDeltaMs = options.fixedDeltaMs ?? 1000 / 60;
         const maxCatchUpSteps = options.maxCatchUpSteps ?? 8;
         const initialTimeScale = options.initialTimeScale ?? 1;

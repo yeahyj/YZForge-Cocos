@@ -1,7 +1,7 @@
 import { _decorator, type Node } from 'cc';
 import { parseLubanTable } from '@forge/core';
 import { createCocosPrefabViewFactory } from '@forge/runtime/cocos-bridge';
-import type { FeatureBundleInstallContext, FeatureBundleInstaller } from '@code/shared/contracts/app-contract';
+import type { BattleInstallContext } from '@code/shared/contracts/app-contract';
 import {
     BATTLE_ENTRY_CLASS,
     BattleAssets,
@@ -19,9 +19,9 @@ const { ccclass } = _decorator;
  * Lazily acquires its own Luban `TbCrops` table from `res-battle` on demand.
  */
 @ccclass(BATTLE_ENTRY_CLASS)
-export class BattleModuleEntry implements FeatureBundleInstaller<Node> {
-    install(ctx: FeatureBundleInstallContext<Node>): void {
-        const { rootScope, ui, assets, clock, toasts } = ctx;
+export class BattleModuleEntry {
+    install(ctx: BattleInstallContext<Node>): void {
+        const { scope, ui, assets, clock, toasts, settleBattle } = ctx;
 
         const stageFactory = createCocosPrefabViewFactory<BattleStageParams, BattleStageResult, BattleStagePage>(
             BattleStagePage,
@@ -29,7 +29,7 @@ export class BattleModuleEntry implements FeatureBundleInstaller<Node> {
                 popupTransition: false,
             },
         );
-        rootScope.own(
+        scope.own(
             ui.register({
                 key: BattleStagePageKey,
                 prefab: BattleAssets.stagePrefab,
@@ -41,7 +41,7 @@ export class BattleModuleEntry implements FeatureBundleInstaller<Node> {
                         assets.getSync(BattleAssets.cropsTable),
                         BattleAssets.cropsTable.id,
                     );
-                    return stageFactory(prefab).attachDeps({ clock, cropsTable, toasts });
+                    return stageFactory(prefab).attachDeps({ clock, cropsTable, toasts, settleBattle });
                 },
             }),
         );

@@ -1,0 +1,17 @@
+{
+  "typescript/schema.ts": {
+    "path": "assets/code/shared/contracts/cfg/schema.ts",
+    "uuid": "638a8641-f72e-49b5-aaf7-d1c34cb1a382",
+    "sha256": "a9cbf6d2fd0eb3fe17fab82450d92e588f7dba17049d896de5ab2803f8348c71"
+  },
+  "json/crops.json": {
+    "path": "assets/res/battle/config/crops.json",
+    "uuid": "3401f0bd-0c92-4c63-afd1-7cd822c1c647",
+    "sha256": "db36f98769589881613d0fdbadbab82804a3ef7ee2932b9a7c163bfff101b8ad"
+  },
+  "json/shop-items.json": {
+    "path": "assets/res/lobby/config/shop-items.json",
+    "uuid": "e16885a3-9e08-40ba-a250-9730260e814f",
+    "sha256": "49638f7e6ee5fb8e1f29586c6834bd37b37423f3c48d0039e7d20a850e72be51"
+  }
+}

@@ -1,14 +1,7 @@
-export {
-    MockRuntimeNode,
-    createMemoryNodeHost,
-    type MemoryPrefabAsset,
-    type NodeHostAdapter,
-    type RuntimeNode,
-} from './node-host';
+export type { NodeHostAdapter, NodePoolHost, RuntimeNode, VirtualListHost } from './node-host';
 export { AssetCache, type AssetBackendDriver, type AssetCacheOptions, type LoadedAssetPayload } from './asset-cache';
 export { acquireLubanTable, acquireLubanTables } from './luban-loader';
 export { NodePool, SpriteSlotBinder, type NodePoolOptions } from './sprite-slot';
-export { ForgeBoundView, type BindingDescriptor } from './bound-view';
 export { VirtualListEngine } from './virtual-list';
 export { UIManager, type UIManagerOptions } from './ui-manager';
 export {
@@ -66,49 +59,7 @@ export {
     type GuideTargetLease,
 } from './guide';
 export { PrivacyGate, type MiniGamePrivacyHost, type PrivacyGateOptions } from './pal-privacy';
-export {
-    AndroidBackRouter,
-    HotUpdateValidator,
-    NativeOrderedEventBridge,
-    canonicalizeManifestForSignature,
-    type AndroidBackRouterOptions,
-    type DeliveredNativeEvent,
-    type HotUpdateApplyResult,
-    type HotUpdateBundleEntry,
-    type HotUpdateFileEntry,
-    type HotUpdateFsAdapter,
-    type HotUpdateReleaseManifest,
-    type HotUpdateStatePointer,
-    type HotUpdateValidatorOptions,
-    type NativeBridgeEnvelope,
-    type NativeOrderedEventBridgeOptions,
-} from './pal-native';
-export {
-    IapRecoveryMachine,
-    MemoryGovernor,
-    QualityManager,
-    RewardedAdController,
-    TelemetryQueue,
-    evaluateInitialHardwareTier,
-    type CashierInvokeResult,
-    type DeviceHardwareSpec,
-    type HapticDriver,
-    type HapticIntensity,
-    type IapPlatformDriver,
-    type IapPurchaseResult,
-    type IapRecoveryMachineOptions,
-    type MemoryGovernorOptions,
-    type PlatformIapTransaction,
-    type QualityManagerOptions,
-    type RewardedAdControllerOptions,
-    type RewardedAdDriver,
-    type RewardedAdOutcome,
-    type RewardedAdState,
-    type ServerVerifyDecision,
-    type TelemetryEventRecord,
-    type TelemetryQueueOptions,
-    type ThermalLevel,
-} from './pal-commercial';
+export { AndroidBackRouter, NativeOrderedEventBridge, type AndroidBackRouterOptions } from './native-events';
 export {
     SAFE_HUD_ROW_GAP,
     SafeEdge,
@@ -142,54 +93,6 @@ export {
     type MiniGameRequestApi,
     type TransportRequest,
 } from './http';
-export {
-    GameSdk,
-    SdkError,
-    bannerPosition,
-    createBanner,
-    createInterstitial,
-    createMiniGameSdkAdapter,
-    createMockSdkAdapter,
-    createPlatformSdkAdapter,
-    freezeGameConfig,
-    resolveSdkRuntime,
-    standaloneGameConfig,
-    type AdWindow,
-    type BannerHandle,
-    type ChannelCredential,
-    type DouyinDiamondPaymentOptions,
-    type GameConfig,
-    type GamePaymentOptions,
-    type GamePaymentResult,
-    type GamePlatform,
-    type GameSelection,
-    type GameStationProgress,
-    type InterstitialResult,
-    type JsonValue,
-    type LaunchInfo,
-    type MiguPaymentOptions,
-    type WechatGoodsPaymentOptions,
-    type MiniGameBanner,
-    type MiniGameRecorder,
-    type MiniGameSdkHost,
-    type MiniGameVideo,
-    type PlatformCredential,
-    type RecorderSnapshot,
-    type RecorderStopResult,
-    type RewardedResult,
-    type SdkAdapter,
-    type SdkCredential,
-    type SdkIntegrationContext,
-    type SdkIntegrationFactory,
-    type SdkLifecycle,
-    type SdkPaymentOptions,
-    type SdkPlatformRegistration,
-    type SdkRecorder,
-    type SdkRuntime,
-    type SdkSimulation,
-    type ShareResult,
-    type ShareTemplate,
-} from './pal-channel-sdk';
 export { RuntimeTelemetry, type TimingSample } from './telemetry';
 export { TransformOwnership, type TransformLease, type TransformField } from './transform-ownership';
 

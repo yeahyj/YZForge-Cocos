@@ -1,4 +1,4 @@
-import { _decorator, Color, Director, director, Game, game, Label, Node, sys, UIOpacity, UITransform } from 'cc';
+import { _decorator, Color, Game, game, Label, Node, sys, UIOpacity, UITransform } from 'cc';
 import { BYTEDANCE, WECHAT } from 'cc/env';
 import type { StorageBackend } from '@forge/contracts';
 import {
@@ -6,6 +6,7 @@ import {
     ForgeError,
     PersistStore,
     Scope,
+    TransactionalPersistStore,
     createMiniGameStorageBackend,
     type MiniGameStorageApi,
 } from '@forge/core';
@@ -16,9 +17,16 @@ import {
     createCocosClockDriver,
     createCocosNodeHost,
     loadCocosCodeBundleEntry,
+    onCocosFrame,
+    onceCocosFrame,
 } from '@forge/runtime/cocos-bridge';
 import { ForgeComponent } from '@forge/runtime/forge-component';
-import type { FeatureBundleInstallContext, FeatureBundleInstaller } from '@code/shared/contracts/app-contract';
+import type {
+    BattleInstallContext,
+    AccountInstallContext,
+    LobbyModule,
+    FeatureBundleInstaller,
+} from '@code/shared/contracts/app-contract';
 import { BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS } from '@code/shared/contracts/battle-contract';
 import { LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS, LobbyHomePageKey } from '@code/shared/contracts/lobby-contract';
 
@@ -51,15 +59,16 @@ function resolveStorageBackend(): StorageBackend {
     };
 }
 
-function resolveInstaller(loaded: unknown): FeatureBundleInstaller<Node> {
+async function loadInstaller<C, R>(bundle: string, entry: string): Promise<FeatureBundleInstaller<C, R>> {
+    const loaded = await loadCocosCodeBundleEntry<unknown>(bundle, entry);
     if (loaded && typeof loaded === 'function') {
         const proto = (loaded as { prototype?: { install?: unknown } }).prototype;
         if (typeof proto?.install === 'function') {
-            return new (loaded as new () => FeatureBundleInstaller<Node>)();
+            return new (loaded as new () => FeatureBundleInstaller<C, R>)();
         }
     }
     if (loaded && typeof loaded === 'object' && typeof (loaded as { install?: unknown }).install === 'function') {
-        return loaded as FeatureBundleInstaller<Node>;
+        return loaded as FeatureBundleInstaller<C, R>;
     }
     throw new ForgeError('FORGE_BUNDLE_INSTALLER_INVALID', 'Loaded bundle entry does not implement install()');
 }
@@ -89,7 +98,7 @@ export class GameRoot extends ForgeComponent {
         const storageBackend = resolveStorageBackend();
         const persist = rootScope.own(
             new PersistStore('yzforge:', storageBackend, {
-                scheduleEndOfFrame: host.scheduleEndOfFrame ? (cb) => host.scheduleEndOfFrame!(cb) : undefined,
+                scheduleEndOfFrame: (flush) => onceCocosFrame('afterDraw', flush),
             }),
         );
 
@@ -122,8 +131,7 @@ export class GameRoot extends ForgeComponent {
         const stepToasts = () => {
             toasts.step(Math.min(game.deltaTime, 0.05) * 1000);
         };
-        director.on(Director.EVENT_AFTER_UPDATE, stepToasts);
-        rootScope.onDispose(() => director.off(Director.EVENT_AFTER_UPDATE, stepToasts));
+        onCocosFrame('update', stepToasts, rootScope);
 
         const onHide = () => {
             persist.flush();
@@ -141,36 +149,45 @@ export class GameRoot extends ForgeComponent {
         );
         bindCocosAndroidBackKey(backRouter, rootScope);
 
-        const installContext: FeatureBundleInstallContext<Node> = Object.freeze({
-            rootScope,
-            ui,
-            assets,
-            redDots,
-            clock,
-            calendarClock,
-            storageBackend,
-            persist,
-            toasts,
-        });
-
-        const installed = new Map<string, Promise<void>>();
-        const installOnce = (bundleName: string, entryClass: string): Promise<void> => {
-            const existing = installed.get(bundleName);
-            if (existing) return existing;
-            const task = (async () => {
-                const raw = await loadCocosCodeBundleEntry<unknown>(bundleName, entryClass);
-                if (rootScope.disposed) return;
-                await resolveInstaller(raw).install(installContext);
-            })().catch((err: unknown) => {
-                installed.delete(bundleName);
-                throw err;
-            });
-            installed.set(bundleName, task);
-            return task;
+        const storage = rootScope.own(TransactionalPersistStore.open(storageBackend, 'yzforge:', persist));
+        const feature = <T, R>(label: string, load: () => Promise<T>, install: (loaded: T, scope: Scope) => R) => {
+            let installed: Promise<R> | undefined;
+            return () => {
+                if (installed) return installed;
+                const scope = rootScope.child(label);
+                installed = load()
+                    .then((loaded) => {
+                        if (scope.disposed) throw new ForgeError('FORGE_SCOPE_DISPOSED', label);
+                        return install(loaded, scope);
+                    })
+                    .catch((error: unknown) => {
+                        installed = undefined;
+                        scope.dispose();
+                        throw error;
+                    });
+                return installed;
+            };
         };
-
-        rootScope.own(ui.registerBundleLoader('lobby.', () => installOnce(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS)));
-        rootScope.own(ui.registerBundleLoader('battle.', () => installOnce(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS)));
+        const account = feature(
+            'lobby.account',
+            () => loadInstaller<AccountInstallContext, LobbyModule<Node>>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),
+            (entry) => entry.install({ calendarClock, storage }),
+        );
+        const lobby = feature('lobby.views', account, (module, scope) =>
+            module.registerViews({ scope, ui, assets, toasts, redDots }),
+        );
+        const battle = feature(
+            'battle.views',
+            () =>
+                Promise.all([
+                    loadInstaller<BattleInstallContext<Node>, void>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
+                    account(),
+                ]),
+            ([entry, module], scope) =>
+                entry.install({ scope, ui, assets, toasts, clock, settleBattle: module.settleBattle }),
+        );
+        rootScope.own(ui.registerBundleLoader('lobby.', lobby));
+        rootScope.own(ui.registerBundleLoader('battle.', battle));
 
         void ui.open(LobbyHomePageKey, undefined, { owner: rootScope }).then((result) => {
             if (result.status === 'failed' && !rootScope.disposed) {

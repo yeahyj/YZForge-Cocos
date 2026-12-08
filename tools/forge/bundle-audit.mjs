@@ -4,7 +4,7 @@ import ts from 'typescript';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { auditEagerImports } from './module-cycles.mjs';
 import { FEATURE_BUNDLE_DOMAINS, walkFiles, computeDirectoryBytes, readForgeProjectConfig } from './project-files.mjs';
-import { extractImports, readProjectAliases } from './module-resolution.mjs';
+import { createSourceWorkspace, readProjectAliases } from './module-resolution.mjs';
 import { auditBuildOutput } from './build-output-audit.mjs';
 export { readForgeProjectConfig } from './project-files.mjs';
 export { CHANNEL_BUDGET_PROFILES, auditBuildOutput } from './build-output-audit.mjs';
@@ -13,6 +13,7 @@ export { CHANNEL_BUDGET_PROFILES, auditBuildOutput } from './build-output-audit.
  * Checks core purity, business bundle boundaries, import maps and delivery budgets.
  */
 export async function auditForgeProject(root = process.cwd(), options = {}) {
+    const workspace = options.workspace ?? createSourceWorkspace();
     const diagnostics = [];
     const projectCfg = await readForgeProjectConfig(root);
     const channel = options.channel ?? projectCfg.channel ?? 'wechat';
@@ -130,8 +131,9 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         ts.sys,
         root,
     );
+    const moduleCache = ts.createModuleResolutionCache(root, (name) => name, parsedTs.options);
     const resolveTarget = (containingFile, spec) => {
-        const res = ts.resolveModuleName(spec, containingFile, parsedTs.options, ts.sys);
+        const res = ts.resolveModuleName(spec, containingFile, parsedTs.options, ts.sys, moduleCache);
         return res.resolvedModule?.resolvedFileName ? toPosixPath(resolve(res.resolvedModule.resolvedFileName)) : null;
     };
 
@@ -149,8 +151,8 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     // Core and contracts are engine-free. The runtime must never depend on business code.
     for (const file of await walkFiles(resolve(root, 'assets/forge'), '.ts')) {
         const norm = toPosixPath(file);
-        const text = await readFile(file, 'utf8');
-        const edges = extractImports(file, text);
+        const text = await workspace.text(file);
+        const edges = workspace.imports(file, text);
         importsByFile.set(norm, edges);
 
         const isCoreOrContract = norm.startsWith(forgeCoreDir) || norm === forgeContractsFile;
@@ -211,8 +213,8 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         const norm = toPosixPath(file);
         const relFromCode = norm.slice(codeDomainPrefix.length);
         const ownerDomain = norm.startsWith(codeDomainPrefix) ? relFromCode.split('/')[0] : undefined;
-        const text = await readFile(file, 'utf8');
-        const edges = extractImports(file, text);
+        const text = await workspace.text(file);
+        const edges = workspace.imports(file, text);
         importsByFile.set(norm, edges);
 
         for (const edge of edges) {
@@ -360,8 +362,8 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     // 6. Cocos Creator 3.8 ESM import-map `.ts` extension & 1-Component-per-file checks
     const forgeAndCodeFiles = [...(await walkFiles(resolve(root, 'assets/forge'), '.ts')), ...businessFiles];
     for (const file of forgeAndCodeFiles) {
-        const text = await readFile(file, 'utf8');
-        const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+        const text = await workspace.text(file);
+        const sf = workspace.tree(file, text);
         let ccclassCount = 0;
         const countDecorators = (node) => {
             if (ts.isDecorator(node)) {
@@ -392,7 +394,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
             );
         }
 
-        for (const edge of extractImports(file, text)) {
+        for (const edge of workspace.imports(file, text)) {
             if (!edge.spec.startsWith('@')) continue;
             const exactMapped = importMap[edge.spec];
             if (typeof exactMapped === 'string') {

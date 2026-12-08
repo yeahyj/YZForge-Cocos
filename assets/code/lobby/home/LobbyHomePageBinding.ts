@@ -2,19 +2,19 @@
 import { ForgeView } from '@forge/runtime/cocos-bridge';
 import { Button, Label, type Node } from 'cc';
 export abstract class LobbyHomePageBinding<P = void, R = void> extends ForgeView<P, R> {
-    get lblTitle(): Label {
-        return this.resolveBoundComponent('node_content/lbl_title', Label);
-    }
-    get lblWallet(): Label {
-        return this.resolveBoundComponent('node_content/lbl_wallet', Label);
-    }
     get btnPlay(): Button {
-        return this.resolveBoundComponent('node_content/btn_play', Button);
+        return this.resolveBoundComponent('Content/btn_play', Button);
     }
     get btnShop(): Button {
-        return this.resolveBoundComponent('node_content/btn_shop', Button);
+        return this.resolveBoundComponent('Content/btn_shop', Button);
+    }
+    get lblTitle(): Label {
+        return this.resolveBoundComponent('Content/lbl_title', Label);
+    }
+    get lblWallet(): Label {
+        return this.resolveBoundComponent('Content/lbl_wallet', Label);
     }
     get nodeShopRed(): Node {
-        return this.resolveBoundNode('node_content/btn_shop/node_red');
+        return this.resolveBoundNode('Content/btn_shop/node_shop_red');
     }
 }

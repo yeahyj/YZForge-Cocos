@@ -2,16 +2,16 @@
 import { ForgeView } from '@forge/runtime/cocos-bridge';
 import { Button, Label } from 'cc';
 export abstract class BattleStagePageBinding<P = void, R = void> extends ForgeView<P, R> {
-    get lblStatus(): Label {
-        return this.resolveBoundComponent('node_content/lbl_status', Label);
-    }
-    get lblBasket(): Label {
-        return this.resolveBoundComponent('node_content/lbl_basket', Label);
-    }
     get btnHarvest(): Button {
-        return this.resolveBoundComponent('node_content/btn_harvest', Button);
+        return this.resolveBoundComponent('Content/btn_harvest', Button);
     }
     get btnSettle(): Button {
-        return this.resolveBoundComponent('node_content/btn_settle', Button);
+        return this.resolveBoundComponent('Content/btn_settle', Button);
+    }
+    get lblBasket(): Label {
+        return this.resolveBoundComponent('Content/lbl_basket', Label);
+    }
+    get lblStatus(): Label {
+        return this.resolveBoundComponent('Content/lbl_status', Label);
     }
 }

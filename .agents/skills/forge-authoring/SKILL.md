@@ -1,6 +1,6 @@
 ---
 name: forge-authoring
-description: "Author Forge Next vertical slices, Signal Stores, ViewModels, ForgeBoundView pages/popups, prefab bindings, UI blueprints, asset registries, and Luban config tables in Cocos Creator 3.8.8. Use whenever adding scripts/views/configs, updating import-map/tsconfig aliases, or fixing forge check diagnostics."
+description: "Author Forge Next vertical slices, Signal Stores, ViewModels, prefab-prefix bindings, asset registries, and Luban config tables in Cocos Creator 3.8.8. Use whenever adding scripts/views/configs, updating import-map/tsconfig aliases, or fixing forge check diagnostics."
 ---
 
 # Forge Next Authoring, Luban Config & Prefab Binding
@@ -23,7 +23,7 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, Forg
 | Compile game tables (`config-tables/` → `schema.ts` + bundle JSONs) + generate `*Binding.ts` | `npm run generate`                                                                                        |
 | Compile Luban tables only                                                                    | `npm run forge -- config` (alias: `npm run forge -- luban`)                                               |
 | Run full static architecture, Luban `--strict` check, role & binding audit                   | `npm run check`                                                                                           |
-| Generate all `*Binding.ts` registered in `project-settings/view-bindings.json`               | `npm run forge -- bind`                                                                                   |
+| Generate all `*Binding.ts` from authored Prefab roots                                        | `npm run forge -- bind`                                                                                   |
 | Generate bundle `AssetKey` manifest                                                          | `npm run forge -- asset-keys --bundleDir <dir> --bundle <bundleName> --const <ConstName> --out <path.ts>` |
 | Audit a completed mini game directory or native package                                      | `npm run forge -- release-check --buildDir <artifact> --channel wechat\|douyin\|android-apk\|ios-app`     |
 | Inspect a registered map row or preview a field edit                                         | `npm run forge -- table --name <table> --key <key> [--set <field> --value <value>]`                       |
@@ -41,8 +41,7 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, Forg
 
 ## 4. View Roles & Typed Prefab Bindings
 
-1. **Declare View Roles (`project-settings/view-roles.json`)**:
-   - Keep full-screen root (`forgeMaskHost: ""`) separate from inner animated content (`forgeContent` / `forgePanel`).
-2. **Declare Field Bindings (`project-settings/view-bindings.json`)**:
-   - Register `{ class, base, target, imports, fields }` and run `npm run generate` to emit `<ViewName>Binding.ts`.
-   - Never call `getChildByName`, `getChildByPath`, or `find` in business scripts (`FORGE_BINDING_UNTYPED`).
+1. Start a decorated view class extending `ForgeView`, attach it to its Prefab root in Creator and set `forgeMaskHost` to the root. Assign `forgeContent` and `forgePanel` to inner nodes of the same view.
+2. Give business-facing nodes typed names such as `btn_buy_pack`, `lbl_buy_pack`, or `node_badge`. For `comp_`, attach exactly one exported project component to the node. Use ordinary names for decorative nodes. Binding field names must be unique within the owning view.
+3. Save the Prefab, run `npm run forge -- bind`, and extend the generated sibling `*Binding` class. The generator follows nested Prefabs, checks actual component types and validates role references per instance. A nested view owns its own children.
+4. Run `npm run check` to verify generated getters, their base-class connection and the effective layout of scene instances and variants. Access authored children through those getters.

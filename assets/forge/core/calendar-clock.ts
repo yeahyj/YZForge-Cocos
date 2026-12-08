@@ -14,18 +14,19 @@ import { signal } from './signals';
  * Track 2: Server-Anchored Calendar Clock & Reactive Cross-Day Signal
  * ========================================================================== */
 
-interface ServerAnchor {
+interface CalendarAnchor {
     readonly utcMs: number;
     readonly monoMs: number;
     readonly epoch: number;
-    readonly errorMs: number;
+    readonly deviceMs: number;
+    readonly fromServer: boolean;
 }
 
 export class CalendarClock implements CalendarClockContract {
     readonly rules: Required<CalendarRules>;
-    private anchor: ServerAnchor | null = null;
+    private anchor: CalendarAnchor | null = null;
     private lastEstimateMs: number;
-    private maxObservedDayIdx: number;
+    private observedDayIdx: number;
     private readonly notifiedDayKeys = new Set<string>();
     private readonly dayKeySig;
     private readonly dayListeners: Array<{
@@ -43,7 +44,7 @@ export class CalendarClock implements CalendarClockContract {
         this.rules = normalizeCalendarRules(rules);
         const initialNow = validEpoch(Math.floor(clock.deviceNowMs()));
         this.lastEstimateMs = initialNow;
-        this.maxObservedDayIdx = dayIndex(initialNow, this.rules);
+        this.observedDayIdx = dayIndex(initialNow, this.rules);
         const initialKey = computeDayKey(initialNow, this.rules);
         this.notifiedDayKeys.add(initialKey);
         this.dayKeySig = signal<string>(initialKey);
@@ -52,10 +53,19 @@ export class CalendarClock implements CalendarClockContract {
             if (!this.clock.background) {
                 this.refreshBoundary();
             } else {
+                if (this.anchor) {
+                    const utcMs = this.nowMs();
+                    this.anchor = {
+                        ...this.anchor,
+                        utcMs,
+                        deviceMs: this.clock.deviceNowMs(),
+                        monoMs: this.clock.monotonicMs(),
+                    };
+                }
                 this.stopWake();
             }
         });
-        this.scheduleNextBoundaryWake();
+        this.scheduleNextBoundaryWake(initialNow);
     }
 
     get dayKey(): ReadonlySignal<string> {
@@ -63,17 +73,21 @@ export class CalendarClock implements CalendarClockContract {
     }
 
     get anchored(): boolean {
-        return this.anchor !== null && this.anchor.epoch === this.clock.epoch;
+        return this.anchor?.fromServer === true && this.anchor.epoch === this.clock.epoch;
     }
 
     nowMs(): number {
         if (this.anchor === null) {
             return validEpoch(Math.floor(this.clock.deviceNowMs()));
         }
+        const monoMs = this.clock.monotonicMs();
         if (this.anchor.epoch !== this.clock.epoch) {
-            return this.lastEstimateMs;
+            // The monotonic clock may restart on resume. Carry the server offset over elapsed device time.
+            const deviceMs = this.clock.deviceNowMs();
+            const utcMs = Math.max(this.lastEstimateMs, this.anchor.utcMs + deviceMs - this.anchor.deviceMs);
+            this.anchor = { utcMs, deviceMs, monoMs, epoch: this.clock.epoch, fromServer: false };
         }
-        const delta = Math.max(0, this.clock.monotonicMs() - this.anchor.monoMs);
+        const delta = Math.max(0, monoMs - this.anchor.monoMs);
         this.lastEstimateMs = validEpoch(Math.floor(this.anchor.utcMs + delta));
         return this.lastEstimateMs;
     }
@@ -89,19 +103,10 @@ export class CalendarClock implements CalendarClockContract {
             utcMs: estimatedUtc,
             monoMs: this.clock.monotonicMs(),
             epoch: this.clock.epoch,
-            errorMs: sample.rttMs / 2 + 1,
+            deviceMs: this.clock.deviceNowMs(),
+            fromServer: true,
         };
         this.lastEstimateMs = estimatedUtc;
-        // Update current dayKey to authoritative server time WITHOUT lowering maxObservedDayIdx
-        // or clearing notifiedDayKeys, so rolling back and crossing forward again NEVER fires twice!
-        const serverIdx = dayIndex(estimatedUtc, this.rules);
-        if (serverIdx < this.maxObservedDayIdx) {
-            const serverKey = computeDayKey(estimatedUtc, this.rules);
-            this.notifiedDayKeys.add(serverKey);
-            this.dayKeySig.set(serverKey);
-            this.scheduleNextBoundaryWake();
-            return;
-        }
         this.refreshBoundary();
     }
 
@@ -110,10 +115,12 @@ export class CalendarClock implements CalendarClockContract {
         const now = this.nowMs();
         const currentIdx = dayIndex(now, this.rules);
         const nextKey = computeDayKey(now, this.rules);
+        const notify = currentIdx > this.observedDayIdx && !this.notifiedDayKeys.has(nextKey);
+        this.observedDayIdx = currentIdx;
+        this.notifiedDayKeys.add(nextKey);
+        this.scheduleNextBoundaryWake(now);
         this.dayKeySig.set(nextKey);
-        if (currentIdx > this.maxObservedDayIdx && !this.notifiedDayKeys.has(nextKey)) {
-            this.maxObservedDayIdx = currentIdx;
-            this.notifiedDayKeys.add(nextKey);
+        if (notify) {
             const snapshot = this.dayListeners.slice();
             for (let i = 0; i < snapshot.length; i++) {
                 const entry = snapshot[i];
@@ -121,10 +128,7 @@ export class CalendarClock implements CalendarClockContract {
                     entry.listener(nextKey, now);
                 }
             }
-        } else if (currentIdx > this.maxObservedDayIdx) {
-            this.maxObservedDayIdx = currentIdx;
         }
-        this.scheduleNextBoundaryWake();
         return this.dayKeySig.peek();
     }
 
@@ -143,10 +147,9 @@ export class CalendarClock implements CalendarClockContract {
         };
     }
 
-    private scheduleNextBoundaryWake(): void {
+    private scheduleNextBoundaryWake(now: number): void {
         this.stopWake();
         if (this.disposed || this.clock.background) return;
-        const now = this.nowMs();
         const boundaryMs = nextBoundary(now, 'day', this.rules);
         const waitMs = Math.max(1, boundaryMs - now);
         this.stopWake = this.clock.wake(() => {
