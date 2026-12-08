@@ -2,6 +2,32 @@
 
 基于 **Cocos Creator 3.8.8**、**Forge Next** 与 **Luban 5.1.0** 提纯的零包袱标准新项目脚手架。
 
+## 从一个商店按钮读懂框架
+
+在编辑器中打开 [LobbyShopPopup.ts](assets/code/lobby/shop/LobbyShopPopup.ts)，从 `onBind` 开始读。把鼠标放在 `bindClick`、`session.scope` 或 `vm.buyPack` 上可以看到中文用法，按 F12 可以跳到对应定义。
+
+| 想做的事                     | 从哪里开始                                                                                                                                                                                                              |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 改按钮显示什么、按下去做什么 | [商店弹窗](assets/code/lobby/shop/LobbyShopPopup.ts) 的 `onBind` 负责按钮监听和界面刷新。文件末尾的 `ShopPopup` 声明打开弹窗时要加载的预制体和配置表。                                                                  |
+| 改何时能买、显示哪个报价     | [商店 ViewModel](assets/code/lobby/shop/LobbyShopViewModel.ts) 的 `canBuyPack` 和 `packButtonCaption` 根据账户及表数据计算。界面用 `effect` 读取它们，余额变化后自动刷新。                                              |
+| 改实际扣款、发奖或重试规则   | [AccountStore](assets/code/lobby/account/AccountStore.ts) 的 `buy` 接受订单号和商品行，返回兑换结果。重试同一次购买要沿用原订单号。[WalletLedger](assets/code/shared/wallet/WalletLedger.ts) 持有大厅和战斗共用的账本。 |
+| 找到按钮对应的预制体节点     | [商店绑定类](assets/code/lobby/shop/LobbyShopPopupBinding.ts) 的每个属性都注明节点路径。调整预制体后运行 `npm run generate` 即可更新。                                                                                  |
+
+例如，下面这段可以写在商店弹窗的 `onBind` 中。`vm` 是该次打开创建的 ViewModel，`toasts` 来自传入的依赖。
+
+```ts
+effect(() => {
+    this.btnBuyPack.interactable = vm.canBuyPack();
+}, session.scope);
+
+this.bindClick(this.btnBuyPack, () => {
+    const result = vm.buyPack();
+    toasts.show(result.toast);
+});
+```
+
+`vm.canBuyPack()` 会登记响应式依赖，账户余额变化时重新计算按钮状态。关闭这一轮弹窗时，`session.scope` 结束，订阅和按钮监听随之解除。完整示例还处理了存档异常。[查看商店弹窗实现](assets/code/lobby/shop/LobbyShopPopup.ts)
+
 ## 目录拓扑
 
 ```text

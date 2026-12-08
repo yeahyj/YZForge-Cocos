@@ -1,41 +1,68 @@
 import type { SyncFn } from '../contracts';
 import { assertSyncFunction, assertSyncValue } from './errors';
 
+/** 信号依赖图中的值提供者，通过版本号决定下游是否需要重算。 */
 export interface ProducerNode {
+    /** 可观察的值改变时递增的版本号。 */
     version: number;
+    /** 订阅此值的链表头。 */
     firstSub: DepLink | null;
+    /** 订阅此值的链表尾。 */
     lastSub: DepLink | null;
+    /** 确保当前值和版本反映最新依赖。 */
     refresh(): void;
+    /** 获得首个或失去末个观察者时更新上游订阅。 */
     setObserved?(observed: boolean): void;
 }
 
+/** 一次派生计算或副作用在依赖图中的记录，用于跟踪它实际读取的信号。 */
 export interface ConsumerNode {
+    /** 区分缓存计算和有副作用的回调。 */
     readonly kind: 'computed' | 'effect';
+    /** 当前是否需要维护上游到本节点的通知链。 */
     readonly trackingSubscribers: boolean;
+    /** 节点当前是否需要重新检查或执行。 */
     state: number;
+    /** 本节点依赖链表的首项。 */
     firstDep: DepLink | null;
+    /** 本节点依赖链表的末项。 */
     lastDep: DepLink | null;
+    /** 下一条可在本轮读取中复用的旧依赖。 */
     nextDepToReuse: DepLink | null;
+    /** 当前依赖收集轮次编号。 */
     trackingPass: number;
+    /** 接收上游状态变化并安排检查。 */
     notify(state: number): void;
 }
 
+/** 连接一个值提供者与一个读取者，分别记录两端链表的位置。 */
 export interface DepLink {
+    /** 被读取的上游节点。 */
     producer: ProducerNode;
+    /** 使用此值的下游节点。 */
     consumer: ConsumerNode;
+    /** 读取者上次见到的值版本。 */
     seenVersion: number;
+    /** 最近一次访问此依赖的收集轮次。 */
     pass: number;
+    /** 上游订阅表中的前一项。 */
     prevSub: DepLink | null;
+    /** 上游订阅表中的后一项。 */
     nextSub: DepLink | null;
+    /** 读取者依赖表中的前一项。 */
     prevDep: DepLink | null;
+    /** 读取者依赖表中的后一项。 */
     nextDep: DepLink | null;
+    /** 当前是否已加入上游通知链。 */
     subscribed: boolean;
 }
 
+/** 当前正在收集依赖的派生值或副作用，无追踪读取时为 null。 */
 export let activeConsumer: ConsumerNode | null = null;
 
 let globalPassCounter = 0;
 
+/** 记录一次实际依赖读取，尽可能复用上一轮已存在的连接。 */
 export function linkProducerToConsumer(producer: ProducerNode, consumer: ConsumerNode): void {
     const reuse = consumer.nextDepToReuse;
     if (reuse !== null && reuse.producer === producer) {
@@ -77,6 +104,7 @@ export function linkProducerToConsumer(producer: ProducerNode, consumer: Consume
     insertDepBefore(consumer, link, reuse);
 }
 
+/** 将连接挂入提供者的订阅链，使下游能在上游变化时收到通知。 */
 export function subscribeToProducer(link: DepLink): void {
     if (link.subscribed) return;
     link.subscribed = true;
@@ -128,6 +156,7 @@ function insertDepBefore(consumer: ConsumerNode, link: DepLink, before: DepLink 
     }
 }
 
+/** 从提供者一侧解除该订阅，必要时同步更新是否仍有人观察。 */
 export function unlinkSubFromProducer(link: DepLink): void {
     if (!link.subscribed) return;
     link.subscribed = false;
@@ -147,6 +176,7 @@ export function unlinkSubFromProducer(link: DepLink): void {
     if (producer.firstSub === null) producer.setObserved?.(false);
 }
 
+/** 开始记录一次派生计算或副作用的依赖，返回之前的追踪上下文。 */
 export function beginTracking(consumer: ConsumerNode): ConsumerNode | null {
     const prev = activeConsumer;
     activeConsumer = consumer;
@@ -155,6 +185,7 @@ export function beginTracking(consumer: ConsumerNode): ConsumerNode | null {
     return prev;
 }
 
+/** 移除这一轮未读到的旧依赖，并恢复上一次追踪上下文。 */
 export function endTracking(consumer: ConsumerNode, prev: ConsumerNode | null): void {
     activeConsumer = prev;
     // Prune any upstream dependencies not visited in this pass (conditional branch cleanup!)
@@ -170,6 +201,7 @@ export function endTracking(consumer: ConsumerNode, prev: ConsumerNode | null): 
     consumer.nextDepToReuse = null;
 }
 
+/** 解除读取者的全部上游依赖，用于销毁或重建追踪关系。 */
 export function clearAllDeps(consumer: ConsumerNode): void {
     let cursor = consumer.firstDep;
     while (cursor !== null) {
@@ -184,6 +216,7 @@ export function clearAllDeps(consumer: ConsumerNode): void {
     consumer.nextDepToReuse = null;
 }
 
+/** 先刷新上游值，再比较版本，判断当前读取者是否确实需要重算。 */
 export function haveDependenciesChanged(consumer: ConsumerNode): boolean {
     for (let link = consumer.firstDep; link !== null; link = link.nextDep) {
         link.producer.refresh();
@@ -194,19 +227,21 @@ export function haveDependenciesChanged(consumer: ConsumerNode): boolean {
     return false;
 }
 
+/** 将失效状态通知给当前订阅此值的下游节点。 */
 export function propagateDirty(producer: ProducerNode, stateToMark: number): void {
     for (let link = producer.firstSub; link !== null; link = link.nextSub) {
         link.consumer.notify(stateToMark);
     }
 }
 
-/** Temporarily suspend dependency tracking without allocating a callback on a hot peek. */
+/** 替换正在追踪依赖的节点，并返回此前的节点以便恢复。 */
 export function swapActiveConsumer(next: ConsumerNode | null): ConsumerNode | null {
     const previous = activeConsumer;
     activeConsumer = next;
     return previous;
 }
 
+/** 同步执行一次读取并返回结果，期间读取的信号不会成为外层 computed 或 effect 的依赖。 */
 export function untracked<R>(fn: SyncFn<R>): R {
     assertSyncFunction(fn, 'untracked');
     const prev = swapActiveConsumer(null);

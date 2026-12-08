@@ -12,15 +12,22 @@ import { LobbyHomeViewModel } from './LobbyHomeViewModel';
 
 const { ccclass } = _decorator;
 
+/** 大厅页面在挂载时收到的服务。 */
 export interface LobbyHomeDeps {
+    /** 提供金币、钻石与新操作编号。 */
     readonly account: AccountStore;
+    /** 打开商店弹窗或进入果园。 */
     readonly ui: UIManagerContract<Node>;
+    /** 把商店补给资格显示为红点。 */
     readonly redDots: RedDotEngineContract<Node>;
+    /** 显示加载失败或奖励到账的短提示。 */
     readonly toasts: ToastPort;
 }
 
+/** 大厅页面组件，显示钱包、绑定商店红点并提供商店和果园入口。 */
 @ccclass('lobby.LobbyHomePage')
 export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDeps> {
+    /** 订阅当前会话的钱包数据，给按钮注册当前页面的点击处理。 */
     protected override onBind(session: ViewSessionHandle<void, void>, deps: LobbyHomeDeps): void {
         const { account, ui, redDots, toasts } = deps;
         const vm = new LobbyHomeViewModel(account);
@@ -62,6 +69,7 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
     }
 }
 
+/** 大厅页面的注册声明，允许关闭后缓存一份可复用的界面。 */
 export const HomePage = definePage({
     key: LobbyHomePageKey,
     prefab: LobbyAssets.homePrefab,

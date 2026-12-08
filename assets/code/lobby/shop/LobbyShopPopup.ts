@@ -12,16 +12,23 @@ import { LobbyShopViewModel } from './LobbyShopViewModel';
 
 const { ccclass } = _decorator;
 
+/** 商店挂载时所需的数据，由弹窗声明的 prepare 填齐。 */
 export interface LobbyShopDeps {
+    /** 执行兑换和每日领取的账户。 */
     readonly account: AccountStore;
+    /** 包含每日补给与钻石袋价格的配置表。 */
     readonly shopTable: TbShopItems;
+    /** 向玩家显示操作结果。 */
     readonly toasts: ToastPort;
 }
 
+/** 补给商店弹窗。订阅 ViewModel 并显示本次购买、领取或核对的反馈。 */
 @ccclass('lobby.LobbyShopPopup')
 export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopDeps> {
+    /** 启用框架内置的弹窗缩放淡入淡出。 */
     protected override enableDefaultPopupTransition = true;
 
+    /** 把报价和可购买状态绑定到控件，监听领取、兑换和关闭按钮。 */
     protected override onBind(session: ViewSessionHandle<void, void>, deps: LobbyShopDeps): void {
         const { account, shopTable, toasts } = deps;
         const vm = new LobbyShopViewModel(account, shopTable);
@@ -53,6 +60,7 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
     }
 }
 
+/** 商店弹窗的注册声明，在打开时加载商品表并准备账户和提示服务。 */
 export const ShopPopup = definePopup({
     key: LobbyShopPopupKey,
     prefab: LobbyAssets.shopPrefab,

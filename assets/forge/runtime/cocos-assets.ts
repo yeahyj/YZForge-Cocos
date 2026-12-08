@@ -69,9 +69,7 @@ function estimateAssetBytes(asset: Asset, fallback = 64 * 1024): number {
     return fallback;
 }
 
-/**
- * Cocos Creator 3.8.8 `AssetManager` backend driver with explicit `addRef()` / `decRef()` tracking.
- */
+/** 用 Creator 的分包与资产管理器实现资源加载和释放，传给 AssetCache。 */
 export function createCocosAssetDriver(): AssetBackendDriver {
     const loadBundle = (bundleName: string): Promise<AssetManager.Bundle> => {
         const existing = assetManager.getBundle(bundleName);

@@ -6,6 +6,7 @@ import { TransformOwnership } from './transform-ownership';
 
 const ownership = new TransformOwnership(DEBUG || PREVIEW);
 
+/** 对面板播放缩放与透明度入场或退场动画，时长用秒。作用域结束时停止并恢复动画前的值。 */
 export function playCocosScaleFadeTransition(
     panel: Node,
     mode: 'enter' | 'exit',

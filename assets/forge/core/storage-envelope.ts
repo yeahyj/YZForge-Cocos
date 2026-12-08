@@ -1,17 +1,19 @@
 import type { PersistKey, PersistReadResult, StorageBackend } from '../contracts';
 import { ForgeError, forgeInvariant } from './errors';
 
+/** 对接微信、抖音等小游戏的同步键值存储接口。 */
 export interface MiniGameStorageApi {
+    /** 按原始键读取宿主存储值。 */
     getStorageSync(key: string): unknown;
+    /** 列出宿主已有存储键，帮助区分缺键与空值。 */
     getStorageInfoSync(): { keys: string[] };
+    /** 把字符串写入指定宿主键。 */
     setStorageSync(key: string, value: string): void;
+    /** 删除指定宿主键。 */
     removeStorageSync(key: string): void;
 }
 
-/**
- * Adapts WeChat/Douyin mini-game synchronous storage without mistaking a corrupted empty string `""`
- * for a brand-new player (Douyin returns `""` for missing keys, so `getStorageInfoSync().keys` is checked).
- */
+/** 将小游戏的同步存储 API 适配成框架后端。读取会区分缺键与已经写入的空字符串。 */
 export function createMiniGameStorageBackend(api: MiniGameStorageApi | undefined): StorageBackend {
     forgeInvariant(
         api !== undefined &&
@@ -46,7 +48,7 @@ export function createMiniGameStorageBackend(api: MiniGameStorageApi | undefined
     };
 }
 
-/** Deterministic 32-bit FNV-1a hex checksum for save envelope & receipt payload verification. */
+/** 为字符串计算确定性的 32 位 FNV-1a 十六进制校验值，用来检测存档或收据数据变化。 */
 export function computeChecksum(input: string): string {
     let hash = 0x811c9dc5;
     for (let i = 0; i < input.length; i++) {
@@ -56,14 +58,21 @@ export function computeChecksum(input: string): string {
     return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+/** 一份双槽存档的版本、序号、校验值与序列化内容。 */
 export interface EnvelopeV1 {
+    /** 标识当前存档封装格式。 */
     readonly format: 'forge-save-v1';
+    /** 业务数据结构版本。 */
     readonly version: number;
+    /** 此键的写入序号。 */
     readonly seq: number;
+    /** 根据版本、序号和内容计算的校验值。 */
     readonly checksum: string;
+    /** 业务值的 JSON 文本。 */
     readonly payload: string;
 }
 
+/** 验证业务值和 JSON 往返结果，连同版本、序号与校验信息编码为磁盘文本。 */
 export function encodeEnvelope<T>(key: PersistKey<T>, value: T, seq: number): string {
     forgeInvariant(key.validate(value), 'FORGE_STORAGE_INVALID', `Invalid value for key "${key.id}"`);
     const payload = JSON.stringify(value);
@@ -86,6 +95,7 @@ export function encodeEnvelope<T>(key: PersistKey<T>, value: T, seq: number): st
     return JSON.stringify(env);
 }
 
+/** 验证存档封装、版本和校验值，必要时执行迁移，返回业务值、序号及迁移标记。 */
 export function decodeEnvelope<T>(key: PersistKey<T>, raw: string): { value: T; seq: number; migrated: boolean } {
     let parsed: unknown;
     try {
@@ -138,6 +148,7 @@ export function decodeEnvelope<T>(key: PersistKey<T>, raw: string): { value: T; 
     return { value: data, seq: env.seq, migrated };
 }
 
+/** 判断读档结果是否带可用的业务值，可作为 TypeScript 类型守卫。 */
 export function hasReadValue<T>(res: PersistReadResult<T>): res is {
     readonly status: 'loaded' | 'migrated' | 'recovered' | 'defaulted';
     readonly value: T;
@@ -146,6 +157,7 @@ export function hasReadValue<T>(res: PersistReadResult<T>): res is {
     return res.status !== 'corrupted' && res.status !== 'incompatible';
 }
 
+/** 由命名空间前缀和业务键生成主槽及备份槽的物理路径。 */
 export function slotPaths(prefix: string, keyId: string): { primary: string; backup: string } {
     forgeInvariant(
         typeof keyId === 'string' && keyId.length > 0 && !keyId.startsWith('@'),
@@ -158,6 +170,7 @@ export function slotPaths(prefix: string, keyId: string): { primary: string; bac
     };
 }
 
+/** 读取一份带版本和校验的主备存档，返回读取、迁移、备份恢复或异常状态，供需要区分恢复情况的调用方使用。 */
 export function readDualSlot<T>(
     backend: Pick<StorageBackend, 'getItem'>,
     prefix: string,
@@ -210,6 +223,7 @@ export function readDualSlot<T>(
     });
 }
 
+/** 按给定序号和键定义写入双槽存档，保留可用的上一份数据供恢复。 */
 export function writeDualSlot<T>(
     backend: StorageBackend,
     prefix: string,

@@ -3,6 +3,7 @@ import { callbackCall, type MiniGameSdkHost } from './minigame-host';
 import { type RecorderSnapshot, type RecorderStopResult, SdkError, type SdkRecorder } from './sdk-contracts';
 import type { MiniGameRecorder } from './channel-ads';
 
+/** 将抖音录屏管理器适配为有状态的录制与分享操作。 */
 export function createDouyinRecorder(
     host: MiniGameSdkHost,
     shareMeta: () => { title: string; topic: string },

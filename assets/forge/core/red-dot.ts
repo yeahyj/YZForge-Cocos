@@ -13,21 +13,35 @@ import type {
 import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 import { Scope } from './scope';
 import { batch, computed, effect, signal } from './signals';
+/** 红点引擎更新界面所需的宿主能力，可在纯逻辑测试中替换。 */
 export interface RedDotHost<TNode> {
+    /** 判断节点是否已被销毁。 */
     isDestroyed(node: TNode): boolean;
+    /** 切换徽标节点的可见性。 */
     setActive(node: TNode, active: boolean): void;
+    /** 更新数字徽标的文字。 */
     setLabelText(node: TNode, text: string): void;
 }
 
+/** 红点引擎内部的节点记录，保存计数来源、依赖与注销关系。 */
 interface RedDotSlot {
+    /** 红点标识。 */
     readonly id: string;
+    /** 记录当前是叶子、汇总还是尚待配置的节点。 */
     kind: 'unconfigured' | 'leaf' | 'signal' | 'group';
+    /** 本节点对外暴露的数值来源。 */
     source?: ReadonlySignal<number | boolean>;
+    /** 叶子节点可写的计数信号。 */
     readonly leafSignal: Signal<number>;
+    /** 驱动当前有效状态刷新的信号。 */
     readonly activeFlag: Signal<boolean>;
+    /** 该汇总节点依赖的子节点键。 */
     childIds: readonly string[];
+    /** 将子计数合并成父计数的同步函数。 */
     aggregator: RedDotAggregateMode | RedDotComputeFn;
+    /** 发布最终计数的派生信号。 */
     readonly computedOut: Computed<number>;
+    /** 移除当前登记时使用的清理函数。 */
     detachRegistration: (() => void) | null;
 }
 
@@ -43,19 +57,13 @@ function normalizeCount(raw: number | boolean): number {
     return raw;
 }
 
-/**
- * Declarative Red-Dot DAG Engine built on `@forge/core` `Computed` Signals.
- *
- * - Supports true Directed Acyclic Graphs (a single leaf or sub-group can feed multiple parent groups!)
- * - Static/runtime cycle check (`FORGE_REDDOT_CYCLE`) when wiring group edges
- * - Order-independent lazy slot resolution (subscribe or define parent groups BEFORE or AFTER leaves!)
- * - Zero leaked upstream signal subscriptions when UI `bindNode` scopes dispose
- */
+/** 把叶子计数或业务信号汇总为红点树，并随界面作用域绑定徽标。 */
 export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode> {
     private readonly rootScope = new Scope('red-dot-engine');
     private readonly slots = new Map<string, RedDotSlot>();
     private disposed = false;
 
+    /** 可传宿主节点操作以支持 bindNode，纯逻辑计数也可单独使用。 */
     constructor(private readonly host?: RedDotHost<TNode>) {}
 
     private ensureSlot(id: string): RedDotSlot {
@@ -181,6 +189,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         return Object.freeze({ dispose: release });
     }
 
+    /** 定义可手动更新的叶子节点，返回句柄用于注销。 */
     defineLeaf(key: RedDotKey, initialCount = 0, owner?: ScopeContract): Disposable {
         const count = normalizeCount(initialCount);
         const slot = this.assertAvailableForRegistration(key, owner);
@@ -190,6 +199,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         });
     }
 
+    /** 让红点跟随数值或布尔信号，返回句柄用于解除关联。 */
     bindSignal(key: RedDotKey, source: ReadonlySignal<number | boolean>, owner?: ScopeContract): Disposable {
         const slot = this.assertAvailableForRegistration(key, owner);
         return this.registerSlot(slot, owner, () => {
@@ -198,6 +208,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         });
     }
 
+    /** 定义一组子红点的汇总方式，可选预置规则或同步计算函数。 */
     defineGroup(
         key: RedDotKey,
         children: readonly RedDotKey[],
@@ -233,6 +244,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         });
     }
 
+    /** 更新已定义叶子节点的提醒数量。 */
     setCount(key: RedDotKey, count: number): void {
         forgeInvariant(!this.disposed, 'FORGE_REDDOT_DISPOSED', 'RedDotEngine is disposed');
         const validCount = normalizeCount(count);
@@ -245,15 +257,18 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         slot.leafSignal.set(validCount);
     }
 
+    /** 读取指定红点当前的数量。 */
     getCount(key: RedDotKey): number {
         const slot = this.slots.get(key.id);
         return slot ? slot.computedOut.peek() : 0;
     }
 
+    /** 取得红点计数的只读信号，适合 ViewModel 订阅。 */
     signalOf(key: RedDotKey): ReadonlySignal<number> {
         return this.ensureSlot(key.id).computedOut;
     }
 
+    /** 把计数绑定到徽标节点，返回解绑函数。owner 释放时自动解绑。 */
     bindNode(
         key: RedDotKey,
         badgeNode: TNode,
@@ -295,6 +310,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         return () => bindScope.dispose();
     }
 
+    /** 读取红点槽位总数、已配置节点数和引擎释放状态。 */
     inspect(): { readonly slotCount: number; readonly activeCount: number; readonly disposed: boolean } {
         let activeCount = 0;
         for (const slot of this.slots.values()) {
@@ -307,6 +323,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         });
     }
 
+    /** 移除已注册的红点及相关监听。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

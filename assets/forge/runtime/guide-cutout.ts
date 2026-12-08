@@ -13,18 +13,23 @@ import {
     isPointInsideFocus,
 } from './guide-focus';
 
-/* ============================================================================
- * 3. Engine-Agnostic CutoutFocusController (Testable in Node & Cocos)
- * ========================================================================== */
+// 高亮控制器负责动画和输入命中，可脱离 Creator 测试。
 
+/** 单步引导的文字、高亮过渡时长及形状。 */
 export interface GuideFocusStepOptions {
+    /** 显示给玩家的步骤提示。 */
     readonly message: string;
+    /** 高亮孔移动到新目标的动画时长，毫秒。 */
     readonly durationMs?: number;
+    /** 需要绘制和命中测试的孔形状。 */
     readonly shape?: FocusShape;
+    /** 高亮孔在目标四周额外留出的边距。 */
     readonly padding?: number;
+    /** 圆角矩形使用的圆角半径。 */
     readonly radius?: number;
 }
 
+/** 管理引导高亮、输入放行和点击等待，适合自定义遮罩宿主。 */
 export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> implements Disposable {
     private currentFrame: FocusFrame | null = null;
     private activeWait: {
@@ -41,6 +46,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
     private message = '';
     private disposed = false;
 
+    /** 传入支持节点位置、尺寸、锚点、显隐及点击的宿主，可另给本地视口矩形。 */
     constructor(
         private readonly host: Pick<
             NodeHostAdapter<TNode>,
@@ -51,18 +57,22 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
         this.viewportBounds = viewport;
     }
 
+    /** 用本地矩形更新显示区域。 */
     setViewport(viewport: FocusRect): void {
         this.viewportBounds = viewport;
     }
 
+    /** 遮罩当前是否可见。 */
     get isVisible(): boolean {
         return this.visible;
     }
 
+    /** 当前步骤显示的提示文字。 */
     get currentMessage(): string {
         return this.message;
     }
 
+    /** 当前高亮孔与遮罩的绘制数据，未显示时可能为 null。 */
     get frame(): FocusFrame | null {
         return this.currentFrame;
     }
@@ -81,11 +91,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
         };
     }
 
-    /**
-     * Returns `true` when the shield SHOULD BLOCK the pointer event at `(localX, localY)`.
-     * Only passes through when `focused === true`, `target.isCurrent()`, AND `(localX, localY)` is inside BOTH
-     * the geometric cutout (`isPointInsideFocus`) AND the target node's own bounds!
-     */
+    /** 输入应被遮罩拦截时返回 true，坐标须与高亮孔使用同一本地坐标系。 */
     shouldBlockInputAt(localX: number, localY: number): boolean {
         if (!this.visible) return false;
         const wait = this.activeWait;
@@ -104,6 +110,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
         return !inNode;
     }
 
+    /** 聚焦已注册的目标并等待点击，步骤作用域结束或目标失效会结束等待。 */
     waitForClick(
         target: GuideTargetLease<TNode>,
         options: GuideFocusStepOptions,
@@ -185,6 +192,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
         });
     }
 
+    /** 以毫秒推进聚焦动画。 */
     step(dtMs: number): void {
         if (this.disposed || dtMs < 0 || !this.activeWait) return;
         const w = this.activeWait;
@@ -198,6 +206,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
         w.focused = progress >= 1;
     }
 
+    /** 关闭当前高亮并结束尚未完成的等待。 */
     close(): void {
         if (this.activeWait) {
             this.activeWait.finish(new ForgeError('FORGE_GUIDE_FOCUS_CLOSED', 'Guide focus session closed'));
@@ -207,6 +216,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
         this.currentFrame = null;
     }
 
+    /** 关闭控制器并清理当前步骤。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

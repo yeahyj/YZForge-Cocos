@@ -1,12 +1,6 @@
 import { ForgeError, forgeInvariant } from './errors';
 
-/**
- * Zero-Engine Luban (`typescript-json`) Runtime Helpers.
- *
- * - Validates external JSON payload shape once at the asset boundary (`unwrapLubanJson`).
- * - Supports both standalone table loading (`parseLubanTable(TbShopItems, asset)`) for lazy
- *   per-bundle tables and grouped `Tables` loading with cross-table `_ref` resolution.
- */
+/** 从 Creator JsonAsset 或原始 JSON 数组取出行数据。格式不符时抛错，sourceName 用于定位配置。 */
 
 export function unwrapLubanJson(assetOrJson: unknown, sourceName = 'luban-json'): unknown[] {
     const raw =
@@ -22,6 +16,7 @@ export function unwrapLubanJson(assetOrJson: unknown, sourceName = 'luban-json')
     return raw;
 }
 
+/** 在纯 TypeScript 中将行数组或 JsonAsset 转成 Luban 表实例。可用 table.get(id) 按键查询，适合 ViewModel 单测。 */
 export function parseLubanTable<TTable>(
     TableCtor: new (json: unknown[]) => TTable,
     assetOrJson: unknown,
@@ -30,6 +25,7 @@ export function parseLubanTable<TTable>(
     return new TableCtor(unwrapLubanJson(assetOrJson, sourceName));
 }
 
+/** 按键取出必须存在的配置行。缺失时抛 FORGE_CONFIG_NOT_FOUND 并带上表名与键。允许缺行时直接使用表的 get。 */
 export function requireLubanRow<TKey, TRow>(
     table: { get(key: TKey): TRow | undefined },
     key: TKey,

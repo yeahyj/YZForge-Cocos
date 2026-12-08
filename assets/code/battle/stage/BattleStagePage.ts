@@ -11,17 +11,24 @@ import { BattleStageViewModel } from './BattleStageViewModel';
 
 const { ccclass } = _decorator;
 
+/** 每次打开果园前准备的数据，由分包的 prepare 注入视图。 */
 export interface BattleStageDeps {
+    /** 按本场原始奖励结算，返回实际到账状态。 */
     readonly settleBattle: SettleBattle;
+    /** 提供前台计时，驱动作物生长。 */
     readonly clock: ClockDriver;
+    /** 本次页面使用的作物配置表。 */
     readonly cropsTable: TbCrops;
+    /** 发布采摘、结算和存档失败提示。 */
     readonly toasts: ToastPort;
 }
 
+/** 果园页面组件。把采摘、结算按钮绑定到本场 ViewModel，并在页面有效期内推进模拟。 */
 @ccclass('battle.BattleStagePage')
 export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, BattleStageResult, BattleStageDeps> {
     private advanceSimulation?: () => void;
 
+    /** 用当前局参数和已加载的配表初始化画面、按钮与计时器。 */
     protected override onBind(
         session: ViewSessionHandle<BattleStageParams, BattleStageResult>,
         deps: BattleStageDeps,
@@ -59,11 +66,13 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         });
     }
 
+    /** 页面更新时把前台经过的时间交给模拟。 */
     protected override onViewTick(): void {
         this.advanceSimulation?.();
     }
 }
 
+/** 果园页面的注册声明。框架在挂载前加载作物表，再构造本场依赖。 */
 export const StagePage = definePage({
     key: BattleStagePageKey,
     prefab: BattleAssets.stagePrefab,

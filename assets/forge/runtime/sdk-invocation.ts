@@ -6,6 +6,7 @@ import { createSdkAbortController, isScopeDisposedError, scopeDisposedError, typ
 import type { ChannelSdkSession } from './channel-sdk-session';
 import * as sdkScheduling from './sdk-scheduling';
 
+/** 在已就绪的会话内立即调用宿主，保留需要当前用户手势的调用时机。同时跟踪取消及超时。 */
 export function invokeImmediate<T>(
     sdk: ChannelSdkSession,
     owner: ScopeContract,
@@ -67,6 +68,7 @@ export function invokeImmediate<T>(
     return owner.guardAsync(promise, undefined, 'sdk');
 }
 
+/** 在会话就绪且作用域有效时执行渠道请求，对等待应用超时和作用域约束。 */
 export function invoke<T>(
     sdk: ChannelSdkSession,
     owner: ScopeContract,
@@ -79,6 +81,7 @@ export function invoke<T>(
     return owner.guardAsync(wait(sdk, owner, action, timeoutMs), undefined, 'sdk');
 }
 
+/** 将一次渠道任务绑定到调用方及会话作用域，超时或关闭时通知底层取消，并继续跟踪实际收尾。 */
 export function wait<T>(
     sdk: ChannelSdkSession,
     owner: ScopeContract,
@@ -138,6 +141,7 @@ export function wait<T>(
     });
 }
 
+/** 将渠道监听登记在指定集合和 owner 上，返回可提前移除的函数。 */
 export function subscribe<T>(
     sdk: ChannelSdkSession,
     listeners: Set<Subscription<T>>,

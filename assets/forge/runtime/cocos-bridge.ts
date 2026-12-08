@@ -44,7 +44,7 @@ const { ccclass, property } = _decorator;
 
 const assignedFrames = new WeakMap<ScopeContract, Map<Sprite, { original: SpriteFrame | null; last: SpriteFrame }>>();
 
-/** A pooled node must release references to per-open frames when their visual lease ends. */
+/** 将精灵帧赋给 Sprite。owner 结束时，若仍显示本次设置的帧就恢复原帧，原帧失效时清空。 */
 export function assignScopedSpriteFrame(owner: ScopeContract, sprite: Sprite, frame: SpriteFrame): void {
     let assigned = assignedFrames.get(owner);
     if (!assigned) {
@@ -67,10 +67,7 @@ export function assignScopedSpriteFrame(owner: ScopeContract, sprite: Sprite, fr
     sprite.spriteFrame = frame;
 }
 
-/**
- * Assigns a static window-layer base offset once on mount for Prefabs carrying imported `cc.Sorting2D`
- * or `RichTextOrder` components, without attaching per-node hierarchy listeners.
- */
+/** 遍历窗口节点并从 baseOrder 起分配绘制顺序，使预制体中的 UI 渲染器按窗口层次显示。 */
 export function assignWindowSortingOnce(rootNode: Node, baseOrder: number): void {
     let cursor = 0;
     const visit = (node: Node): void => {
@@ -90,29 +87,31 @@ export function assignWindowSortingOnce(rootNode: Node, baseOrder: number): void
     visit(rootNode);
 }
 
-/**
- * Cocos Creator 3.8.8 Managed View Base Class & Engine Adapters.
- * Keeps strictly 1 `@ccclass` `Component` per `.ts` file as required by Creator 3.8 Scene compiler.
- * Integrates directly with Forge `UIManager` (`ManagedViewInstance<P, R, Node>`) with native transitions,
- * scoped per-frame ticks, and lazy typed view bindings.
- */
+/** 窗口的 Creator 基类。业务页面继承生成的 Binding，在 onBind 中连接 ViewModel、按钮和本次窗口会话。 */
 @ccclass('forge.ForgeView')
 export class ForgeView<P = void, R = void, Data = unknown>
     extends ForgeComponent
     implements ManagedViewInstance<P, R, Node, Data>
 {
+    /** 在预制体中指定执行缩放或淡入淡出的面板。 */
     @property({ type: Node, tooltip: 'Authored node used for transition scale and opacity.' })
     protected forgePanel: Node | null = null;
+    /** 在预制体中指定承载内容及安全区布局的容器。 */
     @property({ type: Node, tooltip: 'Container for viewport and safe-area layout.' })
     protected forgeContent: Node | null = null;
+    /** 在预制体中指定模态遮罩的父节点，放在动画面板外。 */
     @property({ type: Node, tooltip: 'Parent for the managed modal backdrop, outside the transition panel.' })
     protected forgeMaskHost: Node | null = null;
+    /** 当前挂载的窗口会话，可读 params、完成窗口及绑定订阅。 */
     protected session!: ViewSessionHandle<P, R>;
+    /** 开启后在指定面板上播放默认弹窗过渡。 */
     protected enableDefaultPopupTransition = false;
+    /** 默认过渡时长，单位秒。 */
     protected transitionDurationSec = 0.16;
     private readonly boundNodes = new Map<string, Node>();
     private readonly boundComponents = new Map<Constructor<Component>, Map<string, Component>>();
 
+    /** 供生成的绑定访问器按路径解析节点并缓存。业务代码直接使用绑定字段。 */
     protected resolveBoundNode(path: string): Node {
         if (path === '') return this.node;
         const cached = this.boundNodes.get(path);
@@ -123,6 +122,7 @@ export class ForgeView<P = void, R = void, Data = unknown>
         return node;
     }
 
+    /** 供生成的绑定访问器解析并缓存对应组件。 */
     protected resolveBoundComponent<T extends Component>(path: string, type: Constructor<T>): T {
         let instances = this.boundComponents.get(type);
         const cached = instances?.get(path);
@@ -139,6 +139,7 @@ export class ForgeView<P = void, R = void, Data = unknown>
         return component;
     }
 
+    /** 由 UI 管理器调用，接收会话与准备数据，再进入子类 onBind。 */
     onMount(session: ViewSessionHandle<P, R>, data: Data): void {
         this.session = session;
         session.scope.onDispose(() => {
@@ -157,10 +158,12 @@ export class ForgeView<P = void, R = void, Data = unknown>
         assertSyncValue(this.onBind(session, data), 'ForgeView.onBind');
     }
 
+    /** 每次打开时在这里绑定界面，数据来自视图声明的 prepare。 */
     protected onBind(_session: ViewSessionHandle<P, R>, _data: Data): void {
         /* Overridden by concrete Page / Popup / Overlay classes */
     }
 
+    /** 把按钮点击绑定到当前会话，关闭时自动解除，输入锁定时忽略。 */
     protected bindClick(button: Button, handler: () => void): void {
         const session = this.session;
         const click = () => {
@@ -172,28 +175,34 @@ export class ForgeView<P = void, R = void, Data = unknown>
         });
     }
 
+    /** 可选的逐帧更新钩子，dt 单位为秒，调用随交互会话结束。 */
     protected onViewTick(_dt: number, _session: ViewSessionHandle<P, R>): void {
         /* Optional per-frame tick automatically disposed with `session.scope` */
     }
 
+    /** 页面被覆盖时调用，子类可暂停表现。 */
     onSuspend(): void {
         /* Optional hook when covered by another Page */
     }
 
+    /** 页面重新露出时调用，子类可恢复表现。 */
     onResume(): void {
         /* Optional hook when uncovered */
     }
 
+    /** 返回本次过渡应作用的面板，未启用默认过渡时返回 null。 */
     protected resolveTransitionPanelNode(): Node | null {
         return this.enableDefaultPopupTransition ? this.forgePanel : null;
     }
 
+    /** 用传入的过渡作用域播放入场效果。 */
     playEnterTransition(transitionScope: ScopeContract): Promise<void> | void {
         const panel = this.resolveTransitionPanelNode();
         if (!panel) return;
         return playCocosScaleFadeTransition(panel, 'enter', this.transitionDurationSec, transitionScope, this.node);
     }
 
+    /** 用传入的过渡作用域播放退场效果。 */
     playExitTransition(transitionScope: ScopeContract): Promise<void> | void {
         const panel = this.resolveTransitionPanelNode();
         if (!panel) return;
@@ -207,6 +216,7 @@ export class ForgeView<P = void, R = void, Data = unknown>
     }
 }
 
+/** 为窗口描述生成 createView。从实际预制体实例取得指定类型的根视图组件。 */
 export function createCocosPrefabViewFactory<P, R, TView extends ForgeView<P, R>>(
     viewCtor: Constructor<TView>,
     options?: {
@@ -240,9 +250,7 @@ export function createCocosPrefabViewFactory<P, R, TView extends ForgeView<P, R>
     };
 }
 
-/**
- * Adapts real Cocos Creator 3.8.8 `cc.Node` trees to `NodeHostAdapter<Node>`.
- */
+/** 创建基于 Creator Node、UITransform 等组件的节点适配器，传给 UI、列表或节点池。 */
 export function createCocosNodeHost(): NodeHostAdapter<Node> {
     const ensureTransform = (node: Node): UITransform =>
         node.getComponent(UITransform) ?? node.addComponent(UITransform);
@@ -386,10 +394,7 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
     };
 }
 
-/**
- * Creates a `SystemClockDriver` wired directly to Cocos `Game.EVENT_HIDE` / `Game.EVENT_SHOW`
- * so backgrounding pauses foreground timers/transitions and increments monotonic epoch on resume.
- */
+/** 创建监听 Creator 前后台事件的时钟，监听随 owner 自动移除。 */
 export function createCocosClockDriver(owner: ScopeContract, continuesInBackground = false): SystemClockDriver {
     const clock = new SystemClockDriver(continuesInBackground);
     const onHide = () => clock.setBackground(true);
@@ -403,10 +408,7 @@ export function createCocosClockDriver(owner: ScopeContract, continuesInBackgrou
     return clock;
 }
 
-/**
- * Dynamically loads a local Cocos Code Bundle (e.g. `forge-lobby-code`, configured as mini-game `subpackage`)
- * and resolves its `@ccclass` installer without any static cross-bundle TypeScript value import.
- */
+/** 按分包名加载代码，再按注册类名取入口。启动层可据此延迟注册大厅或战斗功能。 */
 export async function loadCocosCodeBundleEntry<TEntry>(bundleName: string, className: string): Promise<TEntry> {
     if (!assetManager.getBundle(bundleName)) {
         await new Promise<AssetManager.Bundle>((resolve, reject) => {

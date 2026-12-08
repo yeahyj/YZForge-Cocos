@@ -39,6 +39,7 @@ function launchInfo(value: unknown): LaunchInfo {
     });
 }
 
+/** 将微信或抖音的宿主对象适配为统一 SDK，按平台实际提供的接口暴露能力。 */
 export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: MiniGameSdkHost): SdkAdapter {
     const activeVideos = new Set<() => Promise<void>>();
     const activePayments = new Set<() => void>();

@@ -7,6 +7,7 @@ import {
     type MiniGameInnerAudioContext,
 } from './audio-backend';
 
+/** 创建使用小游戏 InnerAudioContext 的音频后端，可为特殊资产提供地址解析函数。 */
 export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions): AudioBackendDriver {
     const maxPool = Math.max(1, options.maxSfxPoolSize ?? 12);
     const resolveSrc = options.resolveClipSrc ?? defaultResolveClipSrc;

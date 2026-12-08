@@ -36,37 +36,41 @@ export {
     QualityManager,
 } from './hardware-quality';
 
-/* ============================================================================
- * 4. MemoryGovernor — 3-Level Low-Memory Flood Relief
- *    - `moderate` (WeChat/Douyin 5): halt warmups, trim AssetCache LRU 50%, trim audio SFX pool
- *    - `low`      (WeChat/Douyin 10): + purge UIManager keepOne pool + trim AssetCache 100% + trim node pools
- *    - `critical` (WeChat/Douyin 15 / iOS warning / Android TRIM_MEMORY_RUNNING_CRITICAL):
- *                 + release zero-ref chapter bundles + step QualityManager down to `low`
- * ========================================================================== */
+// 按内存压力逐级清理。中度告警收缩资源与音频缓存，低内存时清理闲置窗口和节点池，严重时回收分包并降低画质。
 
+/** 指定内存告警时可参与回收的各子系统。 */
 export interface MemoryGovernorOptions<TNode = unknown> {
+    /** 提供闲置资源回收的共享缓存。 */
     readonly assets: AssetCacheContract;
+    /** 可清理闲置窗口实例的管理器。 */
     readonly ui?: UIManagerContract<TNode>;
+    /** 可清理闲置播放上下文的音频引擎。 */
     readonly audio?: { trimIdlePool(): number };
+    /** 严重告警时用于降低画质的管理器。 */
     readonly quality?: QualityManager;
 }
 
+/** 将宿主内存告警映射为分级回收动作，并返回本次实际清理的数据。 */
 export class MemoryGovernor<TNode = unknown> implements Disposable {
     private readonly nodePoolTrimmers = new Set<() => number>();
     private readonly bundleCollectors = new Set<() => readonly string[]>();
     private warmupsHalted = false;
     private disposed = false;
 
+    /** 指定可清理的资源缓存及其他子系统。 */
     constructor(private readonly opts: MemoryGovernorOptions<TNode>) {}
 
+    /** 当前是否已要求暂停预热。 */
     get areWarmupsHalted(): boolean {
         return this.warmupsHalted;
     }
 
+    /** 解除预热暂停标记，供恢复后续预热使用。 */
     resumeWarmups(): void {
         this.warmupsHalted = false;
     }
 
+    /** 登记清理闲置节点池的函数，返回句柄可注销。 */
     registerPoolTrimmer(trimmer: () => number): Disposable {
         this.nodePoolTrimmers.add(trimmer);
         return Object.freeze({
@@ -76,6 +80,7 @@ export class MemoryGovernor<TNode = unknown> implements Disposable {
         });
     }
 
+    /** 登记回收未使用分包的函数，返回句柄可注销。 */
     registerUnusedBundleCollector(collector: () => readonly string[]): Disposable {
         this.bundleCollectors.add(collector);
         return Object.freeze({
@@ -85,12 +90,14 @@ export class MemoryGovernor<TNode = unknown> implements Disposable {
         });
     }
 
+    /** 将小游戏数值告警级别转成框架内存压力等级。 */
     static mapMiniGameWarningLevel(rawLevel?: number): MemoryPressureLevel {
         if (rawLevel === undefined || rawLevel >= 15) return 'critical';
         if (rawLevel >= 10) return 'low';
         return 'moderate';
     }
 
+    /** 按告警等级依次处理资源、窗口或池，并返回本次回收报告。 */
     handleMemoryWarning(level: MemoryPressureLevel): MemoryReliefReport {
         if (this.disposed) {
             return Object.freeze({
@@ -153,6 +160,7 @@ export class MemoryGovernor<TNode = unknown> implements Disposable {
         });
     }
 
+    /** 解除已登记的回收函数并停用管理器。 */
     dispose(): void {
         this.disposed = true;
         this.nodePoolTrimmers.clear();
@@ -160,31 +168,45 @@ export class MemoryGovernor<TNode = unknown> implements Disposable {
     }
 }
 
-/* ============================================================================
- * 5. TelemetryQueue — End-of-Frame Coalesced Batch Reporter with Privacy Gate
- * ========================================================================== */
+// 业务埋点在帧末合并发送，可按隐私同意状态控制采集与上报。
 
+/** 可批量发送或落盘的一条业务埋点。 */
 export interface TelemetryEventRecord {
+    /** 队列分配的顺序号。 */
     readonly seq: number;
+    /** 业务事件名。 */
     readonly event: string;
+    /** 记录此事件的毫秒时间戳。 */
     readonly timestampMs: number;
+    /** 事件的轻量业务字段。 */
     readonly props: Readonly<Record<string, string | number | boolean | null>>;
+    /** 按隐私设置取得的可选设备上下文。 */
     readonly deviceContext?: Readonly<Record<string, string>>;
 }
 
+/** 配置埋点发送、排队、隐私检查和离线落盘。 */
 export interface TelemetryQueueOptions {
+    /** 上传一批事件，成功接收返回 true。 */
     readonly transport: (batch: readonly TelemetryEventRecord[]) => Promise<boolean>;
+    /** 在采集设备信息和上报前使用的隐私门禁。 */
     readonly privacy?: PrivacyGateContract;
-    /** Sensitive device-context provider — ONLY invoked after `privacy.consented === true`! */
+    /** 可选的设备信息读取函数，配置 privacy 时仅在允许后执行。 */
     readonly readDeviceContext?: () => Readonly<Record<string, string>>;
+    /** 把自动发送安排到帧末，可返回取消函数。 */
     readonly scheduleEndOfFrame?: (cb: () => void) => (() => void) | void;
+    /** 保存未发送事件的同步存储后端。 */
     readonly storage?: StorageBackend;
+    /** 离线队列使用的存储键。 */
     readonly storageKey?: string;
+    /** 一批最多发送的事件数。 */
     readonly maxBatchSize?: number;
+    /** 内存中最多保留的排队事件数。 */
     readonly maxQueueSize?: number;
+    /** 记录事件时间戳的毫秒时钟。 */
     readonly nowMs?: () => number;
 }
 
+/** 收集业务事件、分批上传并可将未完成事件写到本地以供恢复。 */
 export class TelemetryQueue implements Disposable {
     private readonly buffer: TelemetryEventRecord[] = [];
     private readonly maxBatchSize: number;
@@ -202,6 +224,7 @@ export class TelemetryQueue implements Disposable {
     private droppedEvents = 0;
     private disposed = false;
 
+    /** 传入上传方法，可配置存储、隐私和帧末调度。 */
     constructor(private readonly opts: TelemetryQueueOptions) {
         this.maxBatchSize = Math.max(1, opts.maxBatchSize ?? 25);
         this.maxQueueSize = Math.max(this.maxBatchSize, opts.maxQueueSize ?? 200);
@@ -236,6 +259,7 @@ export class TelemetryQueue implements Disposable {
         }
     }
 
+    /** 记录一条事件及简单业务字段，返回是否成功接收。 */
     track(event: string, props: Readonly<Record<string, string | number | boolean | null>> = {}): boolean {
         if (this.disposed) return false;
         forgeInvariant(event.trim().length > 0, 'FORGE_TELEMETRY_EVENT_INVALID', 'Telemetry event name required');
@@ -282,6 +306,7 @@ export class TelemetryQueue implements Disposable {
         this.cancelFlush = typeof cancel === 'function' ? cancel : null;
     }
 
+    /** 立即发送等待中的事件，返回本次成功发送的记录数。 */
     async flushNow(): Promise<number> {
         if (this.disposed || this.sending || this.buffer.length === 0) return 0;
         if (this.opts.privacy && !this.opts.privacy.consented) return 0;
@@ -316,7 +341,7 @@ export class TelemetryQueue implements Disposable {
         }
     }
 
-    /** Synchronously spools unsent events to storage on `EVENT_HIDE` / shutdown. */
+    /** 同步将尚未送达的记录保存到配置的后端，返回保存条数。 */
     spoolToDiskSync(): number {
         const pending = [...this.inFlight, ...this.buffer];
         if (!this.opts.storage) return 0;
@@ -334,6 +359,7 @@ export class TelemetryQueue implements Disposable {
         }
     }
 
+    /** 读取已缓冲、正在发送及丢弃等诊断计数。 */
     inspect(): {
         readonly bufferedCount: number;
         readonly sentBatches: number;
@@ -348,6 +374,7 @@ export class TelemetryQueue implements Disposable {
         });
     }
 
+    /** 结束队列并处理尚未发送的事件。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

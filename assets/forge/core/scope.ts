@@ -3,16 +3,11 @@ import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from 
 
 let nextScopeId = 0;
 
-/**
- * Pure synchronous deterministic disposal tree.
- *
- * Calling `dispose()` synchronously marks the entire subtree disposed, disposes children
- * in LIFO order, and runs all registered synchronous cleanups in LIFO order within 0 ticks.
- * In-flight async promises never delay `dispose()`; late completions are intercepted so
- * stale UI mutations are skipped and underlying resource leases are returned immediately.
- */
+/** 管理一次窗口、玩法或游戏会话的生命周期。子作用域和清理回调按登记的逆序同步释放。 */
 export class Scope implements ScopeContract {
+    /** 当前作用域的实例编号。 */
     readonly id = ++nextScopeId;
+    /** 调试用名称，例如 shop 或 battle。 */
     readonly label: string;
 
     private _disposed = false;
@@ -21,14 +16,17 @@ export class Scope implements ScopeContract {
     private readonly cleanups = new Set<() => void>();
     private readonly inFlight = new Set<Promise<void>>();
 
+    /** 创建独立的根作用域，可用 label 在诊断中定位。需要随父级销毁时调用 parent.child。 */
     constructor(label = 'root') {
         this.label = label;
     }
 
+    /** 开始销毁后即为 true，可据此拦截迟到的回调。 */
     get disposed(): boolean {
         return this._disposed;
     }
 
+    /** 仍在等待完成的异步操作数量。 */
     get inFlightCount(): number {
         return this.inFlight.size;
     }
@@ -42,6 +40,7 @@ export class Scope implements ScopeContract {
         );
     }
 
+    /** 创建随当前作用域一同销毁的子作用域，label 用于诊断。 */
     child(label: string): Scope {
         this.assertActive('child');
         const sub = new Scope(`${this.label}/${label}`);
@@ -50,6 +49,7 @@ export class Scope implements ScopeContract {
         return sub;
     }
 
+    /** 登记同步清理函数，返回的函数可撤销这次登记。 */
     onDispose<R = void>(cleanup: SyncFn<R>): () => void {
         assertSyncFunction(cleanup, 'Scope.onDispose');
         this.assertActive('onDispose');
@@ -62,6 +62,7 @@ export class Scope implements ScopeContract {
         };
     }
 
+    /** 托管实现 dispose 的对象，返回原对象，便于边创建边登记。 */
     own<D extends Disposable>(resource: D): D {
         forgeInvariant(
             resource !== null && typeof resource === 'object' && typeof resource.dispose === 'function',
@@ -74,6 +75,7 @@ export class Scope implements ScopeContract {
         return resource;
     }
 
+    /** 传入会返回解绑函数的事件订阅器和处理函数，作用域销毁时自动解绑。 */
     listen<E = void>(subscribe: (handler: (event: E) => void) => () => void, handler: (event: E) => void): () => void {
         assertSyncFunction(handler, 'Scope.listen');
         this.assertActive('listen');
@@ -95,6 +97,7 @@ export class Scope implements ScopeContract {
         };
     }
 
+    /** 仍存活时同步执行 mutation 并返回 true，已经销毁时返回 false。 */
     commit<R = void>(mutation: SyncFn<R>): boolean {
         assertSyncFunction(mutation, 'Scope.commit');
         if (this._disposed) {
@@ -111,6 +114,7 @@ export class Scope implements ScopeContract {
         }
     }
 
+    /** 跟踪已启动的 Promise 直至底层任务结束。成功结果若到达得太晚，先交给 onLateResolve 回收，再以 FORGE_SCOPE_DISPOSED 拒绝。底层失败会传回原异常。 */
     guardAsync<T>(task: Promise<T>, onLateResolve?: (value: T) => void, label = 'async-task'): Promise<T> {
         // Track settlement up the ancestor chain so parent.whenSettled() observes child in-flight work
         // even after synchronous child removal during dispose().
@@ -176,6 +180,7 @@ export class Scope implements ScopeContract {
         );
     }
 
+    /** 等待本作用域跟踪的异步操作结束，适用于测试及退出流程。 */
     async whenSettled(): Promise<void> {
         while (this.inFlight.size > 0) {
             await Promise.allSettled(Array.from(this.inFlight));
@@ -190,6 +195,7 @@ export class Scope implements ScopeContract {
         }
     }
 
+    /** 同步释放子树及已登记的清理。需要等异步任务收尾时再调用 whenSettled。 */
     dispose(): void {
         if (this._disposed) {
             return;
@@ -234,6 +240,7 @@ export class Scope implements ScopeContract {
         }
     }
 
+    /** 读取子作用域、清理函数和在途任务的诊断快照。 */
     inspect(): ScopeSnapshot {
         return Object.freeze({
             id: this.id,
@@ -246,6 +253,20 @@ export class Scope implements ScopeContract {
     }
 }
 
+/**
+ * 创建独立的根作用域。窗口内部通常直接使用现有 session.scope。结束根会话时调用 dispose。
+ *
+ * @example
+ * ```ts
+ * import { createScope, effect, signal } from '@forge/core';
+ *
+ * const screen = createScope('shop');
+ * const coins = signal(10);
+ * effect(() => console.log(coins()), screen); // 打开时输出 10
+ * coins.set(20); // 订阅收到 20
+ * screen.dispose(); // 后续更新不再触发这个订阅
+ * ```
+ */
 export function createScope(label = 'root'): Scope {
     return new Scope(label);
 }

@@ -10,48 +10,55 @@ import type {
 import type { RuntimeTelemetry } from './telemetry';
 import { ForgeError, forgeInvariant } from '../core/errors';
 
-/**
- * Dual-Speed Asset Cache with Byte-Budgeted Heavy-Asset LRU & Safe Late-Arrival Leases:
- *
- * - `getSync(key)`: 0-microtask synchronous fast path for resident or warm LRU assets.
- * - `acquire(key, owner)`: Deduplicated physical loads; holds an internal adapter lease while
- *   in flight. If `owner` disposes mid-load, the physical load completes safely and parks/evicts
- *   the asset without leaking or destroying textures still referenced by other views.
- * - Byte-budgeted LRU: Idle zero-ref assets stay warm up to `maxLruBytes`, tracking peak bytes,
- *   evictions, and reload-after-eviction metrics, and purging immediately on `onLowMemory()`.
- */
+/** 资源后端完成加载后交给缓存的结果。 */
 
 export interface LoadedAssetPayload<T = unknown> {
+    /** 可分配给视图或游戏逻辑的资产对象。 */
     readonly asset: T;
+    /** 实际或估算的资产大小，单位字节。有值时用于缓存预算。 */
     readonly byteSize?: number;
 }
 
+/** 接入引擎资源系统所需的加载与释放方法。 */
 export interface AssetBackendDriver {
+    /** 按 AssetKey 异步加载并返回资产及可选字节数。 */
     load<K extends AssetKind>(key: AssetKey<K>): Promise<LoadedAssetPayload<AssetTypeMap[K]>>;
+    /** 缓存逐出该资产时归还底层持有。 */
     release(key: AssetKey, asset: unknown): void;
 }
 
+/** 设置闲置资源的内存预算与可选耗时采集。 */
 export interface AssetCacheOptions {
+    /** 接收资源获取和回收的耗时样本。 */
     readonly telemetry?: RuntimeTelemetry;
-    /** Maximum byte budget for idle zero-ref assets in LRU (defaults to 32 MiB). */
+    /** 零引用资源的闲置缓存上限，单位字节，默认 32 MiB。 */
     readonly maxLruBytes?: number;
-    /** Default estimated byte size when neither driver nor `AssetKey` specifies bytes (defaults to 64 KiB). */
+    /** 后端和资源键都未提供大小时的估值，默认 64 KiB。 */
     readonly defaultAssetBytes?: number;
 }
 
+/** 缓存中一个资源的物理对象、在途加载和使用方计数。 */
 interface CacheRecord {
+    /** 该缓存条目对应的资源键。 */
     readonly key: AssetKey;
+    /** 实际加载完成的资源对象。 */
     asset: unknown;
+    /** 是否已完成物理加载。 */
     loaded: boolean;
+    /** 当前条目的估算字节数。 */
     byteSize: number;
+    /** 活跃租约数量。 */
     activeLeases: number;
+    /** 正在等待当前加载结果的调用方数量。 */
     inFlightWaiters: number;
+    /** 正在共享的底层加载任务。 */
     loadingPromise: Promise<unknown> | null;
 }
 
+/** 按资源键合并在途加载，用作用域租约管理资源寿命，闲置资源按最近使用顺序回收。 */
 export class AssetCache implements AssetCacheContract {
     private readonly entries = new Map<string, CacheRecord>();
-    /** Insertion-ordered Map used as O(1) LRU queue (`delete` + `set` moves to most-recently-used tail). */
+    /** 按访问顺序维护闲置条目。重新插入即可移到队尾，回收时从队首开始。 */
     private readonly idleLru = new Map<string, CacheRecord>();
     private readonly evictedKeys = new Map<string, AssetKey>();
     private readonly lowMemoryListeners: Array<() => void> = [];
@@ -69,6 +76,7 @@ export class AssetCache implements AssetCacheContract {
     private reloadsAfterEviction = 0;
     private disposed = false;
 
+    /** 传入引擎加载驱动与可选的闲置缓存预算，通常由启动层创建并共享。 */
     constructor(
         private readonly driver: AssetBackendDriver,
         private readonly options: AssetCacheOptions = {},
@@ -78,6 +86,7 @@ export class AssetCache implements AssetCacheContract {
         forgeInvariant(this.maxLruBytes >= 0, 'FORGE_ASSET_CONFIG_INVALID', 'maxLruBytes must be >= 0');
     }
 
+    /** 订阅低内存通知以停止预热或清理自己的缓存，返回取消订阅函数。 */
     onLowMemorySubscribe(listener: () => void): () => void {
         this.lowMemoryListeners.push(listener);
         return () => {
@@ -97,6 +106,7 @@ export class AssetCache implements AssetCacheContract {
         return record;
     }
 
+    /** 同步查看已驻留或仍在闲置缓存中的资源。未命中返回 undefined，也不会发起加载。要跨帧持有资产，请用 acquireSync 或 acquire 取得租约。 */
     getSync<K extends AssetKind>(key: AssetKey<K>): AssetTypeMap[K] | undefined {
         const record = this.recordFor(key);
         if (!record || !record.loaded) {
@@ -112,9 +122,7 @@ export class AssetCache implements AssetCacheContract {
         return record.asset as AssetTypeMap[K];
     }
 
-    /**
-     * Synchronous lease acquisition when `getSync(key)` is already warm — 0 microtasks!
-     */
+    /** 同步获取已缓存资源的租约并绑定 owner。未命中返回 undefined。 */
     acquireSync<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): AssetLease<AssetTypeMap[K]> | undefined {
         forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache is disposed');
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', `Cannot acquire "${key.id}" on disposed Scope`);
@@ -131,6 +139,7 @@ export class AssetCache implements AssetCacheContract {
         return lease;
     }
 
+    /** 异步取得绑定到 owner 的租约。相同键共享在途加载。加载期间 owner 被释放时，以 FORGE_SCOPE_DISPOSED 结束等待。 */
     acquire<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): Promise<AssetLease<AssetTypeMap[K]>> {
         const timing = this.options.telemetry?.begin('asset.acquire', key.id);
         if (!timing) return this.acquireLease(key, owner);
@@ -257,6 +266,7 @@ export class AssetCache implements AssetCacheContract {
         );
     }
 
+    /** 并行获取首屏所需的一组资源，租约随 owner 一起释放。 */
     async preload(keys: readonly AssetKey[], owner: ScopeContract): Promise<void> {
         await Promise.all(keys.map((k) => this.acquire(k, owner)));
     }
@@ -314,6 +324,7 @@ export class AssetCache implements AssetCacheContract {
         this.trimLru(this.maxLruBytes);
     }
 
+    /** 按最近最少使用顺序回收零引用资源，直到达到目标字节数。省略目标时使用缓存预算，返回回收数量。 */
     trimLru(targetBytes = this.maxLruBytes): number {
         const limit = Math.max(0, targetBytes);
         let evicted = 0;
@@ -339,6 +350,7 @@ export class AssetCache implements AssetCacheContract {
         return evicted;
     }
 
+    /** 响应低内存通知，回收当前可释放的闲置资源。 */
     onLowMemory(): void {
         const listeners = this.lowMemoryListeners.slice();
         for (let i = 0; i < listeners.length; i++) {
@@ -371,12 +383,14 @@ export class AssetCache implements AssetCacheContract {
         }
     }
 
+    /** 等待正在进行的底层加载结束，适合关闭或测试时使用。 */
     async whenIdle(): Promise<void> {
         while (this.inFlightBarriers.size > 0) {
             await Promise.allSettled(Array.from(this.inFlightBarriers));
         }
     }
 
+    /** 读取缓存持有数、在途加载和内存估值等诊断数据。 */
     inspect(): AssetCacheStats {
         let residentCount = 0;
         let activeLeaseCount = 0;
@@ -403,6 +417,7 @@ export class AssetCache implements AssetCacheContract {
         });
     }
 
+    /** 关闭缓存并释放可回收的底层资源。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

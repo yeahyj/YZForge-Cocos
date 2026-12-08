@@ -4,6 +4,7 @@ import { onceCocosFrame } from './cocos-frame';
 import { createNativeAudioBackend, type AudioBackendDriver } from './audio';
 import { NativeOrderedEventBridge, type AndroidBackRouter } from './pal-native';
 
+/** 创建随 owner 释放的原生事件桥。传 eventName 可接收对应 JSB 事件，并在安全帧派发。 */
 export function createCocosNativeEventBridge(
     clock: ClockDriver,
     owner: ScopeContract,
@@ -26,9 +27,7 @@ export function createCocosNativeEventBridge(
     return bridge;
 }
 
-/**
- * Binds Cocos `KeyCode.MOBILE_BACK` (Android physical back key) to `AndroidBackRouter`.
- */
+/** 将 Android 物理返回键接入返回路由，返回解绑函数且随 owner 自动解除。 */
 export function bindCocosAndroidBackKey<TNode>(router: AndroidBackRouter<TNode>, owner: ScopeContract): () => void {
     const onKeyDown = (event: EventKeyboard) => {
         if (event.keyCode === KeyCode.MOBILE_BACK) {
@@ -41,9 +40,7 @@ export function bindCocosAndroidBackKey<TNode>(router: AndroidBackRouter<TNode>,
     }, onKeyDown);
 }
 
-/**
- * Creates a Cocos `AudioSource` voice-pool backend for APK / iOS Native & Web builds.
- */
+/** 在指定父节点下创建基于 AudioSource 的音频后端，maxSfxVoices 控制音效并发上限。 */
 export function createCocosAudioBackend(parentNode: Node, maxSfxVoices = 16): AudioBackendDriver {
     const audioRoot = new Node('ForgeAudioRoot');
     parentNode.addChild(audioRoot);

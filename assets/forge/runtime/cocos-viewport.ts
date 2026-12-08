@@ -3,15 +3,20 @@ import type { ScopeContract } from '../contracts';
 import { onceCocosFrame } from './cocos-frame';
 import { viewportInvalidator } from './viewport-layout';
 
+/** 宿主提供的窗口调整与设备方向事件，可用于触发布局刷新。 */
 interface PlatformViewport {
+    /** 订阅窗口尺寸变化。 */
     onWindowResize?(fn: () => void): void;
+    /** 解除窗口变化监听。 */
     offWindowResize?(fn: () => void): void;
+    /** 订阅设备方向变化。 */
     onDeviceOrientationChange?(fn: () => void): void;
+    /** 解除方向变化监听。 */
     offDeviceOrientationChange?(fn: () => void): void;
 }
 const frozenRoots = new WeakMap<Node, Set<() => void>>();
 
-/** A resized viewport is applied once after the owning panel has restored its authored pose. */
+/** 在过渡作用域结束前暂缓根节点下的视口重排，避免动画和布局同时修改面板。 */
 export function holdTransitionLayout(root: Node, scope: ScopeContract): void {
     const waiters = new Set<() => void>();
     frozenRoots.set(root, waiters);
@@ -22,6 +27,7 @@ export function holdTransitionLayout(root: Node, scope: ScopeContract): void {
     });
 }
 
+/** 在窗口尺寸、方向或容器变化时合并布局刷新，返回可主动请求刷新的函数。所有监听随 scope 注销。 */
 export function watchCocosViewport(
     scope: ScopeContract,
     layout: () => void,

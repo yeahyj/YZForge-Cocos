@@ -4,6 +4,7 @@ import type { ActiveViewRecord } from './ui-manager-types';
 import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
 
+/** 按指定层或默认的弹窗、页面顺序取消顶层窗口并等待关闭。 */
 export async function closeTop<TNode extends RuntimeNode>(
     stack: WindowStackState<TNode>,
     targetLayer?: 'popup' | 'page',
@@ -57,6 +58,7 @@ export async function closeTop<TNode extends RuntimeNode>(
     return false;
 }
 
+/** 按视图键查找并取消匹配的窗口，返回是否处理了关闭。 */
 export async function closeView<TNode extends RuntimeNode, P, R>(
     stack: WindowStackState<TNode>,
     key: ViewKey<P, R>,
@@ -78,13 +80,7 @@ export async function closeView<TNode extends RuntimeNode, P, R>(
     return false;
 }
 
-/**
- * Strict Two-Phase Close:
- * - Phase 1 (synchronous in calling frame): locks result, blocks view input, keeps modal scrim blocking
- *   lower layers, and synchronously disposes `businessScope` while keeping `node` & `visualScope` alive!
- * - Phase 2 (after exit transition or force-abort): hides node, disposes `visualScope`, parks into
- *   `keepOne` pool or destroys node + `shellScope`, updates stack, and pumps popup queue!
- */
+/** 先结束交互作用域，再等待退场或超时，最后回收实例并向打开方返回结果。 */
 export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
     stack: WindowStackState<TNode>,
     record: ActiveViewRecord<P, R, TNode>,
@@ -236,6 +232,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
     return closingPromise;
 }
 
+/** 停止接受新窗口，取消队列和进行中的打开请求，关闭已挂载窗口并清理缓存。 */
 export function dispose<TNode extends RuntimeNode>(stack: WindowStackState<TNode>): void {
     if (stack.disposed) return;
     stack.disposed = true;

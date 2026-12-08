@@ -14,21 +14,23 @@ import { Scope } from '../core/scope';
 import type { AssetCache } from './asset-cache';
 import type { RuntimeNode, VirtualListHost } from './node-host';
 
+/** 一个可反复绑定不同数据的常驻物理槽位。 */
 interface ResidentSlot<TNode extends RuntimeNode, TCellState> {
-    readonly slotIndex: number;
-    readonly node: TNode;
-    readonly cellState: TCellState;
-    generation: number;
-    scope: Scope | null;
-    boundIndex: number;
-    boundKey: VirtualItemKey | null;
-    active: boolean;
+    readonly slotIndex: number; // 固定物理槽位编号。
+    readonly node: TNode; // 宿主创建的实际单元节点。
+    readonly cellState: TCellState; // 由 initSlot 初始化并跨记录复用的组件引用或状态。
+    generation: number; // 每次重绑递增的代数，用于识别旧回调。
+    scope: Scope | null; // 当前这一条数据绑定的作用域。
+    boundIndex: number; // 当前显示的记录索引。
+    boundKey: VirtualItemKey | null; // 当前显示记录的稳定键。
+    active: boolean; // 槽位当前是否正在展示记录。
 }
 
 const BASELINE_ORIGIN_BY_CONTENT = new WeakMap<RuntimeNode, { readonly x: number; readonly y: number }>();
 
-/** Reuses visible item nodes and gives each binding its own scope. */
+/** 将大量数据映射到可视区附近的一组常驻节点。挂载后通过句柄设置数据和滚动位置。 */
 export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implements VirtualListContract<TNode> {
+    /** 传入用于操控节点的宿主、裁剪视口与其内容节点。模板及布局规则在 mount 时提供。 */
     constructor(
         private readonly host: VirtualListHost<TNode>,
         private readonly viewportNode: TNode,
@@ -40,6 +42,7 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             }),
     ) {}
 
+    /** 挂载列表并返回操作句柄。用句柄设置数据、定位记录和回收列表。 */
     mount<T, TCellState = void>(options: VirtualListOptions<T, TNode, TCellState>): VirtualListHandle<T> {
         forgeInvariant(!options.owner.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot mount VirtualList on disposed Scope');
         assertSyncFunction(options.bindSlot, 'VirtualList.bindSlot');
@@ -70,7 +73,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         const originX = baseline.x;
         const originY = baseline.y;
         this.host.setPosition(this.contentNode, originX, originY);
-
         let items: T[] = [];
         let keys: VirtualItemKey[] = [];
         let keyIndexCheck = new Set<VirtualItemKey>();
@@ -80,11 +82,9 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         let visibleEndIndex = -1;
         let bindCount = 0;
         let syncingPosition = false;
-
         const slots: ResidentSlot<TNode, TCellState>[] = [];
         const freeSlots: ResidentSlot<TNode, TCellState>[] = [];
         const activeByKey = new Map<VirtualItemKey, ResidentSlot<TNode, TCellState>>();
-
         let prototypeFactory: (() => TNode) | null = null;
         let readyPromise: Promise<void> = Promise.resolve();
         let warming = true;
@@ -273,7 +273,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             const lastVisRow = geometry.lastVisibleRow(scrollOffset + viewportMain, firstVisRow);
             const startRow = Math.max(0, firstVisRow - layout.overscanRows);
             const endRow = Math.min(rowCount - 1, lastVisRow + layout.overscanRows);
-
             const startIdx = startRow * layout.columns;
             const endIdx = Math.min(items.length - 1, (endRow + 1) * layout.columns - 1);
             if (

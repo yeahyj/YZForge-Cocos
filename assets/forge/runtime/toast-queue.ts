@@ -2,41 +2,63 @@ import type { Disposable } from '../contracts';
 import type { NodeHostAdapter, PooledOverlayHost, RuntimeNode } from './node-host';
 import { NodePool } from './sprite-slot';
 
-/* ============================================================================
- * 1. ToastQueue — Pooled Upward-Floating Toast Overlay
- * ========================================================================== */
+// 使用节点池显示可排队的浮动文字提示。
 
+/** 控制一条轻提示的显示时间与相同文字的合并行为。 */
 export interface ToastShowOptions {
+    /** 本条提示显示时长，单位毫秒。 */
     readonly durationMs?: number;
+    /** 是否把短时间内相同的提示合并显示。 */
     readonly deduplicate?: boolean;
 }
 
+/** 指定提示层容器、并发数量、排队和浮动样式。 */
 export interface ToastQueueOptions<TNode extends RuntimeNode> {
+    /** 轻提示挂载的父节点。 */
     readonly container: TNode;
+    /** 负责显示文本、布局与复用节点的宿主。 */
     readonly host: PooledOverlayHost<TNode> & Pick<NodeHostAdapter<TNode>, 'setLabelText'>;
+    /** 按项目样式创建单个提示节点。 */
     readonly createToastNode?: () => TNode;
+    /** 同屏可见的提示上限，默认 3。 */
     readonly maxVisible?: number;
+    /** 最多允许排队的提示数，默认 16。 */
     readonly maxQueued?: number;
+    /** 未单独设置时的显示时长，毫秒。 */
     readonly defaultDurationMs?: number;
+    /** 提示浮动的距离。 */
     readonly floatDistance?: number;
+    /** 相邻提示沿纵轴的堆叠间距。 */
     readonly stackSpacingY?: number;
+    /** 将相同文字合并的时间窗，毫秒。 */
     readonly dedupeWindowMs?: number;
 }
 
+/** 一条正在显示的轻提示，包括物理节点、重复计数与剩余表现依据。 */
 interface ActiveToastItem<TNode extends RuntimeNode> {
+    /** 实际显示文本的节点。 */
     readonly node: TNode;
+    /** 当前消息正文。 */
     text: string;
+    /** 合并到当前显示项的次数。 */
     repeatCount: number;
+    /** 本条已显示的毫秒数。 */
     elapsedMs: number;
+    /** 本条总展示时长，毫秒。 */
     durationMs: number;
+    /** 当前在同屏提示里的堆叠顺序。 */
     slotOrder: number;
 }
 
+/** 尚未取得显示槽位的一条提示。 */
 interface QueuedToastEntry {
+    /** 待显示的文本内容。 */
     text: string;
+    /** 出队后使用的显示时长，毫秒。 */
     durationMs: number;
 }
 
+/** 显示可合并、可排队的短文本提示，需要在帧更新中调用 step。 */
 export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disposable {
     private readonly pool: NodePool<TNode>;
     private readonly active: Array<ActiveToastItem<TNode>> = [];
@@ -49,6 +71,7 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
     private readonly dedupeWindowMs: number;
     private disposed = false;
 
+    /** 指定容器、宿主和可选的提示节点样式。 */
     constructor(private readonly opts: ToastQueueOptions<TNode>) {
         this.maxVisible = Math.max(1, opts.maxVisible ?? 3);
         this.maxQueued = Math.max(1, opts.maxQueued ?? 16);
@@ -75,6 +98,7 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
         );
     }
 
+    /** 显示或排队一条文本，可覆盖显示时长与去重设置。 */
     show(message: string, options: ToastShowOptions = {}): void {
         if (this.disposed) return;
         const text = message.trim();
@@ -135,6 +159,7 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
         this.applyItemVisuals(item);
     }
 
+    /** 按经过的毫秒数更新位置、移除到期提示并展示后续消息。 */
     step(dtMs: number): void {
         if (this.disposed || dtMs < 0) return;
 
@@ -173,6 +198,7 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
         this.opts.host.setOpacity(item.node, Math.round(alpha * 255));
     }
 
+    /** 移除正在显示和等待中的全部消息。 */
     clear(): void {
         while (this.active.length > 0) {
             this.pool.release(this.active.pop()!.node);
@@ -180,10 +206,12 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
         this.queue.length = 0;
     }
 
+    /** 释放空闲提示节点并返回清理数。 */
     trimIdlePool(): number {
         return this.pool.clear();
     }
 
+    /** 查看可见数、排队数及闲置节点数。 */
     inspect(): { readonly activeCount: number; readonly queuedCount: number; readonly idlePooledCount: number } {
         return Object.freeze({
             activeCount: this.active.length,
@@ -192,6 +220,7 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
         });
     }
 
+    /** 清理提示、队列和节点池。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

@@ -4,10 +4,12 @@ import type { ChannelSdkSession } from './channel-sdk-session';
 import * as sdkInvocation from './sdk-invocation';
 import * as sdkScheduling from './sdk-scheduling';
 
+/** 查询会话全屏入口是否被广告或收银操作占用。 */
 export function fullscreenBusy(sdk: ChannelSdkSession): boolean {
     return sdk.videoBusy;
 }
 
+/** 按装配顺序初始化平台和集成适配器，重复调用共享已有初始化任务。 */
 export function initialize(sdk: ChannelSdkSession): Promise<void> {
     if (sdk.initialization) return sdk.initialization;
     sdk.phase = 'starting';
@@ -37,6 +39,7 @@ export function initialize(sdk: ChannelSdkSession): Promise<void> {
     return sdk.initialization;
 }
 
+/** 根据宿主前后台通知更新渠道会话、横幅显示与订阅方。 */
 export function notifyVisibility(sdk: ChannelSdkSession, visible: boolean): void {
     if (sdk.phase !== 'ready' || sdk.owner.disposed) return;
     sdk.visible = visible;
@@ -50,6 +53,7 @@ export function notifyVisibility(sdk: ChannelSdkSession, visible: boolean): void
     }
 }
 
+/** 读取会话当前平台、阶段、能力和全屏占用等诊断信息。 */
 export function inspect(sdk: ChannelSdkSession) {
     return Object.freeze({
         phase: sdk.phase,
@@ -63,12 +67,14 @@ export function inspect(sdk: ChannelSdkSession) {
     });
 }
 
+/** 同步发起渠道关闭，将异步清理登记到会话作用域以供等待。 */
 export function dispose(sdk: ChannelSdkSession): void {
     if (sdk.phase === 'closed' && sdk.closingPromise) return;
     const closeTask = close(sdk);
     void sdk.owner.guardAsync(closeTask, undefined, 'sdk.close').catch(() => {});
 }
 
+/** 结束渠道会话，等待底层操作及适配器清理，再报告清理异常。 */
 export function close(sdk: ChannelSdkSession): Promise<void> {
     if (sdk.closingPromise) return sdk.closingPromise;
     sdk.phase = 'closed';

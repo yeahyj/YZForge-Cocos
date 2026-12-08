@@ -16,55 +16,77 @@ import { WindowStackState } from './window-stack-state';
 import { open } from './window-opening';
 import { closeTop, closeView, dispose } from './window-closing';
 
-/** Opens and closes scoped views in the scene, page, popup and overlay layers. */
+/** 管理窗口注册、打开、排队与关闭。调用方导入共享 ViewKey，具体视图在对应功能分包注册。 */
 export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIManagerContract<TNode> {
     private readonly windows: WindowStackState<TNode>;
 
+    /** 传入包含根节点、宿主、资源和时钟的选项，通常每个 UI 根共用一个管理器。 */
     constructor(options: UIManagerOptions<TNode>) {
         this.windows = new WindowStackState(options);
     }
 
+    /** 界面栈的只读信号，订阅后可跟随窗口开关更新。 */
     get stack(): ReadonlySignal<UIStackSnapshot> {
         return this.windows.stackSig;
     }
 
+    /** 注册一个窗口描述，返回可撤销注册的句柄。 */
     register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable {
         return this.windows.register(descriptor);
     }
 
+    /** 按视图标识前缀注册懒加载函数。第一次尝试打开对应窗口时加载分包。释放返回句柄可撤销注册。 */
     registerBundleLoader(viewIdPrefix: string, loader: () => Promise<void>): Disposable {
         return this.windows.registerBundleLoader(viewIdPrefix, loader);
     }
 
+    /**
+     * 打开指定视图并等待它关闭。完成时读取 value，取消时收到 cancelled，加载或挂载失败时可检查 error。
+     *
+     * @example
+     * ```ts
+     * const result = await ui.open(BattleStagePageKey, { stageId: 1, runId }, { owner });
+     * if (result.status === 'completed' && result.value.settlement === 'credited') {
+     *     toasts.show(`获得 ${result.value.earnedGold} 金币`);
+     * }
+     * ```
+     */
     open<P, R>(key: ViewKey<P, R>, ...args: OpenArgs<P>): Promise<OpenResult<R>> {
         return open(this.windows, key, ...args);
     }
 
+    /** 只关心选择结果时使用。正常完成返回结果，取消或失败返回 undefined。 */
     async modal<P, R>(key: ViewKey<P, R>, ...args: OpenArgs<P>): Promise<R | undefined> {
         const result = await this.open(key, ...args);
         return result.status === 'completed' ? result.value : undefined;
     }
 
+    /** 将弹窗加入队列，按优先级从高到低依次打开，同级先进先出。 */
     enqueuePopup<P, R>(key: ViewKey<P, R, 'popup'>, params: P, options?: PopupQueueOptions): Promise<OpenResult<R>> {
         return this.windows.popupQueue.enqueue(key, params, options);
     }
 
+    /** 尝试关闭栈顶的弹窗或页面。可以指定层级，返回是否成功处理。 */
     closeTop(targetLayer?: 'popup' | 'page'): Promise<boolean> {
         return closeTop(this.windows, targetLayer);
     }
 
+    /** 按视图键取消当前匹配的窗口，返回是否找到并处理。 */
     closeView<P, R>(key: ViewKey<P, R>): Promise<boolean> {
         return closeView(this.windows, key);
     }
 
+    /** 清空闲置的 keepOne 视图并返回清理数量。 */
     purgeIdlePool(): number {
         return this.windows.purgeIdlePool();
     }
 
+    /** 读取当前栈快照，供调试、返回键策略或状态展示。 */
     inspect(): UIStackSnapshot {
         return this.windows.inspect();
     }
 
+    /** 结束管理器，清理活跃窗口、队列与缓存池。 */
     dispose(): void {
         return dispose(this.windows);
     }

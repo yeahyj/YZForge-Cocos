@@ -1,5 +1,6 @@
 import type { NodeHostAdapter, RuntimeNode } from './node-host';
 import { forgeInvariant } from '../core/errors';
+/** 优先使用明确指定的模板节点，其次按名称找直接子节点。未指定时取第一个未激活的子节点，再回退到首个子节点。 */
 export function resolveEmbeddedTemplate<TNode extends RuntimeNode>(
     host: Pick<NodeHostAdapter<TNode>, 'getChildren' | 'getName' | 'getActive'>,
     contentNode: TNode,

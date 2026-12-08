@@ -2,7 +2,7 @@ import { _decorator, CCInteger, Component, Node, RichText, Sorting2D, SortingLay
 
 const { ccclass, disallowMultiple, executeInEditMode, property, requireComponent } = _decorator;
 
-/** RichText draws with pooled child renderers. Give each text or image run the order of its paragraph. */
+/** 让一段富文本的文字和图片子节点沿用同一绘制顺序，适合与其他窗口内容交叠的场景。 */
 @ccclass('forge.RichTextOrder')
 @requireComponent(RichText)
 @disallowMultiple
@@ -10,22 +10,25 @@ const { ccclass, disallowMultiple, executeInEditMode, property, requireComponent
 export class RichTextOrder extends Component {
     @property private _sortingOrder = 0;
 
-    /** 该段富文本在默认 2D 排序层中的绘制顺序。 */
+    /** 整段富文本在默认二维排序层中的绘制顺序。 */
     @property({ type: CCInteger })
     get sortingOrder(): number {
         return this._sortingOrder;
     }
+    /** 整段富文本在默认二维排序层中的绘制顺序。 */
     set sortingOrder(value: number) {
         this._sortingOrder = value;
         if (this.enabledInHierarchy) this.applyToChildren();
     }
 
+    /** 启用时给已有和后续创建的富文本子节点应用排序。 */
     protected onEnable(): void {
         this.node.on(Node.EventType.CHILD_ADDED, this.applyToRun, this);
         this.node.on(Node.EventType.CHILD_REMOVED, this.releaseRun, this);
         this.applyToChildren();
     }
 
+    /** 停用时解除监听并重置子节点排序。 */
     protected onDisable(): void {
         this.node.off(Node.EventType.CHILD_ADDED, this.applyToRun, this);
         this.node.off(Node.EventType.CHILD_REMOVED, this.releaseRun, this);

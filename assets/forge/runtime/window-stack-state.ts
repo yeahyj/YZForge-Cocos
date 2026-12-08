@@ -33,45 +33,63 @@ function toEntrySnapshot<TNode extends RuntimeNode>(
     });
 }
 
+/** 窗口管理器内部共享的注册表、各层实例、缓存及响应式栈快照。 */
 export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
+    /** 管理器持有的总作用域。 */
     readonly rootScope = new Scope('ui-manager');
 
+    /** 各个窗口层实际挂载的根节点。 */
     readonly layerRoots: Readonly<Record<UILayer, TNode>>;
 
+    /** 按视图标识检索窗口注册。 */
     readonly descriptors = new Map<string, ViewRegistration<TNode>>();
 
+    /** 按前缀登记的代码分包懒加载函数。 */
     readonly bundleLoaders = new Map<string, () => Promise<void>>();
 
+    /** 相同前缀正在进行的共享加载任务。 */
     readonly inFlightBundleLoads = new Map<string, Promise<void>>();
 
+    /** 可按注册版本复用的闲置视图。 */
     readonly idlePool = new Map<string, PooledViewEntry<TNode>>();
 
     private activeScene: ActiveViewRecord<unknown, unknown, TNode> | null = null;
     private candidateScene: ActiveViewRecord<unknown, unknown, TNode> | null = null;
 
+    /** 已挂载的页面栈。 */
     readonly pageStack: Array<ActiveViewRecord<unknown, unknown, TNode>> = [];
 
+    /** 已挂载的弹窗栈。 */
     readonly popupStack: Array<ActiveViewRecord<unknown, unknown, TNode>> = [];
 
+    /** 已挂载的引导、提示和加载覆盖层。 */
     readonly overlayList: Array<ActiveViewRecord<unknown, unknown, TNode>> = [];
 
+    /** 仍在准备阶段、可以被取消的打开请求。 */
     readonly preparing = new Map<
         number,
         { entry: UIStackEntrySnapshot; scope: Scope; registration?: ViewRegistration<TNode> }
     >();
 
+    /** 等待依次展示的弹窗队列。 */
     readonly popupQueue: PopupQueue<TNode> = new PopupQueue(this);
 
+    /** 分配给新打开窗口的递增编号来源。 */
     nextInstanceId = 0;
 
+    /** 视图没有单独指定时使用的默认退出超时毫秒数。 */
     readonly defaultExitTimeoutMs: number;
 
+    /** 向外发布当前界面结构的信号。 */
     readonly stackSig;
 
+    /** 取消管理器的低内存监听。 */
     readonly detachLowMemory: () => void;
 
+    /** 管理器是否已经进入销毁流程。 */
     disposed = false;
 
+    /** 创建各 UI 层节点，登记回收回调并建立初始快照。 */
     constructor(public readonly opts: UIManagerOptions<TNode>) {
         this.defaultExitTimeoutMs = opts.defaultExitTimeoutMs ?? 2000;
 
@@ -90,6 +108,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         });
     }
 
+    /** 登记正在准备的请求，处理同层被新请求替换的情形。 */
     startRequest(key: { id: string; layer: UILayer }, owner?: ScopeContract) {
         const superseded =
             key.layer === 'scene' || key.layer === 'page'
@@ -141,6 +160,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         };
     }
 
+    /** 入场完成后标成活动状态，返回是否仍可进入交互。 */
     markEntered(record: ActiveViewRecord<unknown, unknown, TNode>): boolean {
         record.entered = true;
         if (record.state !== 'entering' || record.businessScope.disposed) return false;
@@ -157,11 +177,13 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         return true;
     }
 
+    /** 进入关闭阶段并刷新栈内输入状态。 */
     markClosing<P, R>(record: ActiveViewRecord<P, R, TNode>): void {
         record.state = 'closing';
         record.inputLocked = true;
         record.timestamps.closingAtMs = this.opts.clock.deviceNowMs();
     }
+    /** 登记一个具体视图描述并返回可撤销句柄。 */
     register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_UI_DISPOSED', 'UIManager is disposed');
         forgeInvariant(
@@ -195,6 +217,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         };
     }
 
+    /** 登记按前缀匹配的分包加载器。 */
     registerBundleLoader(viewIdPrefix: string, loader: () => Promise<void>): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_UI_DISPOSED', 'UIManager is disposed');
         forgeInvariant(viewIdPrefix.length > 0, 'FORGE_UI_BUNDLE_PREFIX_INVALID', 'viewIdPrefix must be non-empty');
@@ -208,6 +231,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         };
     }
 
+    /** 选择与视图标识匹配的最长前缀加载器。 */
     findBundleLoader(viewId: string): { readonly prefix: string; readonly loader: () => Promise<void> } | null {
         let bestPrefix = '';
         let bestLoader: (() => Promise<void>) | null = null;
@@ -220,6 +244,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         return bestLoader ? { prefix: bestPrefix, loader: bestLoader } : null;
     }
 
+    /** 按层插入当前实例，完成场景替换或页面覆盖等操作。 */
     insertIntoLayer(record: ActiveViewRecord<unknown, unknown, TNode>): void {
         this.preparing.delete(record.instanceId);
         const layer = record.descriptor.key.layer;
@@ -268,6 +293,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         }
     }
 
+    /** 从记录所在的层移除实例并恢复可重新显示的页面。 */
     removeFromLayer(record: ActiveViewRecord<unknown, unknown, TNode>): void {
         const layer = record.descriptor.key.layer;
         if (layer === 'scene') {
@@ -301,6 +327,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         this.updateInput();
     }
 
+    /** 回收已缓存的闲置视图并返回数量。 */
     purgeIdlePool(): number {
         const count = this.idlePool.size;
         for (const entry of Array.from(this.idlePool.values())) {
@@ -314,6 +341,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         return count;
     }
 
+    /** 收集场景、页面、弹窗和覆盖层中的当前实例。 */
     allActiveRecords(): Array<ActiveViewRecord<unknown, unknown, TNode>> {
         const list: Array<ActiveViewRecord<unknown, unknown, TNode>> = [];
         if (this.activeScene) list.push(this.activeScene);
@@ -324,6 +352,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         return list;
     }
 
+    /** 根据从上到下的层级、模态与状态更新输入拦截。 */
     updateInput(): void {
         const records = this.allActiveRecords();
         let blocked = false;
@@ -338,6 +367,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         }
     }
 
+    /** 创建当前场景、准备中窗口、各层及队列的只读快照。 */
     buildSnapshot(): UIStackSnapshot {
         const pending = Array.from(this.preparing.values(), (request) => request.entry);
         const preparing = (layer: UIStackEntrySnapshot['layer']) => pending.filter((entry) => entry.layer === layer);
@@ -352,12 +382,14 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         });
     }
 
+    /** 通过信号通知观察者界面栈已经变化。 */
     publishStack(): void {
         if (!this.disposed) {
             this.stackSig.set(this.buildSnapshot());
         }
     }
 
+    /** 返回最新栈快照，采样开启时附带相关耗时。 */
     inspect(): UIStackSnapshot {
         const snapshot = this.buildSnapshot();
         return this.opts.telemetry?.enabled

@@ -1,17 +1,22 @@
 import { forgeInvariant } from '../../core/errors';
 
+/** 玩法寻路使用的有向路点，以坐标间直线距离计算边的成本。 */
 export interface Waypoint {
+    /** 本路点的唯一整数编号。 */
     readonly id: number;
+    /** 路点横坐标。 */
     readonly x: number;
+    /** 路点纵坐标。 */
     readonly y: number;
+    /** 从本点可抵达的相邻路点编号，顺序影响等长路径的选择。 */
     readonly adjacent: readonly number[];
 }
 
-/** Dijkstra on directed Euclidean edges. Equal-cost candidates keep their first predecessor in authored order. */
+/** 从配置路点构建有向图并查找距离最短的路线。 */
 export class WaypointGraph<T extends Waypoint> {
     private readonly nodes = new Map<number, Readonly<T>>();
     private readonly routes = new Map<string, readonly Readonly<T>[] | undefined>();
-    /** Cache the most recently used pairs, including unreachable destinations. Zero disables retention. */
+    /** 传入路点与可选路径缓存上限，默认 64 对起终点，传 0 关闭缓存。 */
     constructor(
         points: readonly T[],
         private readonly maxCachedRoutes = 64,
@@ -40,11 +45,13 @@ export class WaypointGraph<T extends Waypoint> {
                 'Invalid waypoint edge',
             );
     }
+    /** 按编号取得只读路点，缺失时抛 FORGE_WAYPOINT_MISSING。 */
     point(id: number): Readonly<T> {
         const point = this.nodes.get(id);
         forgeInvariant(point, 'FORGE_WAYPOINT_MISSING', 'Missing waypoint ' + id);
         return point;
     }
+    /** 返回含起终点的最短路点序列。不可达时返回 undefined。 */
     route(from: number, to: number): readonly Readonly<T>[] | undefined {
         this.point(from);
         this.point(to);

@@ -16,18 +16,29 @@ import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from 
 import { computed, signal, untracked } from './signals';
 import { computeChecksum, hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
 
+/** 一次持久提交中的业务状态、收据序号与保留的订单记录。 */
 interface DurableReceiptLedger<TState> {
+    /** 该账本最新的变更序号。 */
     readonly lastSeq: number;
+    /** 已经确认的业务状态。 */
     readonly state: TState;
+    /** 仍随账本保留的订单，已归档订单按单号独立读取。 */
     readonly receipts: readonly ReceiptRecord[];
 }
 
+/** 描述一个持久账本的标识、状态结构、升级路径和时钟。 */
 export interface ReceiptStoreOptions<TState> {
+    /** 稳定账本标识。同一订单的核对证据须指向所属账本。 */
     readonly ledgerId: string;
+    /** 当前存档版本，未指定时使用 1。 */
     readonly version?: number;
+    /** 按版本登记账本存档的迁移函数。 */
     readonly migrations?: PersistKey<unknown>['migrations'];
+    /** 创建全新账本时返回业务初始状态。 */
     readonly initialState: () => TState;
+    /** 校验从磁盘恢复的业务状态结构。 */
     readonly validateState: (value: unknown) => value is TState;
+    /** 用于订单记录的毫秒时钟，默认 Date.now。 */
     readonly nowMs?: () => number;
 }
 
@@ -70,6 +81,7 @@ function receiptContents<T>({
     return { identity: JSON.stringify(contents), payload: contents.payload as T };
 }
 
+/** 通过 openLedger 取得的业务账本。按订单号将权益变化与收据一起持久化，可在重启后核对待确认订单。 */
 export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     private readonly key: PersistKey<DurableReceiptLedger<TState>>;
     private readonly ledgerSignal;
@@ -82,8 +94,9 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     private readonly observedOrders = new Map<string, Signal<number>>();
     private readonly stateSig;
     private readonly readNow: () => number;
-
+    /** 由事务存储和账本配置创建，业务通常用 journal.openLedger 取得共享实例。 */
     constructor(
+        /** 此账本所属的事务协调器；关联的写入应放在同一协调器上。 */
         readonly journal: TransactionalPersistStore,
         private readonly options: ReceiptStoreOptions<TState>,
     ) {
@@ -126,7 +139,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         this.ledgerSignal = signal<DurableReceiptLedger<TState>>(loaded.value);
         this.stateSig = computed<TState>(() => this.ledgerSignal().state as NotPromise<TState>);
     }
-
+    /** 当前账本标识，用于匹配核对证据。 */
     get ledgerId(): string {
         return this.options.ledgerId;
     }
@@ -181,19 +194,19 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         }
         throw new ForgeError('FORGE_STORAGE_CORRUPT', `Archived receipt "${orderId}" is corrupted`);
     }
-
+    /** 可订阅的当前账户或库存状态。 */
     get state(): ReadonlySignal<TState> {
         return this.stateSig;
     }
-
+    /** 最近一次账本写入的序号。 */
     get lastSeq(): number {
         return this.ledger.lastSeq;
     }
-
+    /** 取得当前账户状态快照。 */
     getState(): TState {
         return this.ledger.state;
     }
-
+    /** 按订单号查收据，未找到返回 undefined，旧档有歧义时抛错。 */
     getReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined {
         const found = this.ledgerSignal().receipts.find((r) => r.orderId === orderId);
         if (found !== undefined) {
@@ -201,8 +214,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         }
         return this.readArchivedReceipt<TPayload>(orderId);
     }
-
-    /** A reactive lookup with dependencies limited to this order. */
+    /** 在 computed 或 effect 中观察指定订单，仅此订单变化才需重新查询。 */
     observeReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined {
         let revision = this.observedOrders.get(orderId);
         if (!revision) this.observedOrders.set(orderId, (revision = signal(0)));
@@ -213,11 +225,11 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     private notifyOrder(orderId: string): void {
         this.observedOrders.get(orderId)?.update((version) => version + 1);
     }
-
+    /** 列出仍为 pending 的收据，用于启动或回前台时核对。 */
     listPending(): readonly ReceiptRecord[] {
         return Object.freeze(this.ledger.receipts.filter((r) => r.status === 'pending'));
     }
-
+    /** 先持久保存待处理订单，再调用外部支付或发放流程。 */
     prepareOrder<TPayload>(input: PrepareOrderInput<TPayload>): ReceiptRecord<TPayload> {
         return this.journal.transaction(() => this.prepare(input));
     }
@@ -239,7 +251,6 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             );
             return existing;
         }
-
         const nextSeq = this.ledger.lastSeq + 1;
         const record: ReceiptRecord<TPayload> = Object.freeze({
             orderId: input.orderId,
@@ -251,25 +262,22 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             createdAtMs: input.nowMs ?? this.readNow(),
             checksum: computeChecksum(identity),
         });
-
         const nextLedger: DurableReceiptLedger<TState> = {
             lastSeq: nextSeq,
             state: this.ledger.state,
             receipts: [...this.ledger.receipts, record],
         };
-
         // Persist durably BEFORE mutating in-memory ledger so disk failure leaves clean state
         writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, nextSeq);
         this.ledger = nextLedger;
         this.notifyOrder(input.orderId);
         return record;
     }
-
+    /** 同步提交新状态与收据。相同订单返回原收据，冲突载荷会抛错。 */
     commitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload> {
         return this.journal.transaction(() => this.commit(input));
     }
-
-    /** Report an ambiguous lookup before staging changes so the caller can retain its order in the same transaction. */
+    /** 与 commitOrder 同样提交，有旧归档歧义时返回 pending-recovery，便于外围事务保存待核对数据。 */
     tryCommitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>) {
         return this.journal.transaction(() => {
             let receipt: ReceiptRecord<TPayload> | undefined;
@@ -283,7 +291,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             return this.commit(input, undefined, { receipt });
         });
     }
-
+    /** 核对旧归档存在歧义的订单。传入同账本、同订单的独立到账证据，决定补记凭据还是发放权益。 */
     reconcileLegacyOrder<TPayload>(
         input: CommitOrderInput<TState, TPayload>,
         evidence: ReceiptDeliveryEvidence,
@@ -297,8 +305,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         );
         return this.journal.transaction(() => this.commit(input, evidence.delivery));
     }
-
-    /** The payment driver verified a previously cancelled order for this recipient. */
+    /** 已由支付渠道核实到账身份和交易结果时，恢复原先取消的订单并按原单幂等提交。 */
     restoreCancelledOrder<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload> {
         return this.journal.transaction(() => this.commit(input, 'restore-cancelled'));
     }
@@ -397,7 +404,6 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, nextSeq);
         this.ledger = nextLedger;
         this.notifyOrder(input.orderId);
-
         return Object.freeze({
             status: 'committed',
             seq: nextSeq,
@@ -405,7 +411,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             receipt: committedReceipt,
         });
     }
-
+    /** 逐笔同步处理待查单，返回本次核对后新提交的收据。 */
     reconcilePending(
         resolver: (pending: ReceiptRecord, currentState: TState) => NotPromise<ReceiptDecision<TState>>,
         nowMs?: number,

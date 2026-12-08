@@ -1,19 +1,32 @@
 import { forgeInvariant } from '../core/errors';
 import type { VirtualItemKey, VirtualListLayoutConfig } from '../contracts';
+/** 已填充默认值并完成验证的列表布局，供后续几何计算直接读取。 */
 interface NormalizedLayout<T> {
+    /** 主轴滚动方向，默认竖向。 */
     readonly direction: 'vertical' | 'horizontal';
+    /** 竖向时每行的项数，横向时每列的项数。 */
     readonly columns: number;
+    /** 单元的物理宽度。 */
     readonly itemWidth: number;
+    /** 单元物理高度，支持常量或按数据与索引计算高度。 */
     readonly itemHeight: number | ((item: T, index: number) => number);
+    /** 横向相邻单元间距。 */
     readonly spacingX: number;
+    /** 纵向相邻单元间距。 */
     readonly spacingY: number;
+    /** 内容顶部内边距。 */
     readonly paddingTop: number;
+    /** 内容底部内边距。 */
     readonly paddingBottom: number;
+    /** 内容左侧内边距。 */
     readonly paddingLeft: number;
+    /** 内容右侧内边距。 */
     readonly paddingRight: number;
+    /** 可视区域前后额外保留的行数，默认 1。 */
     readonly overscanRows: number;
 }
 
+/** 验证单元宽高、列数和预留行，填充间距及内边距的默认值。 */
 export function normalizeLayout<T>(cfg: VirtualListLayoutConfig<T>): NormalizedLayout<T> {
     const columns = cfg.columns ?? 1;
     const overscanRows = cfg.overscanRows ?? 1;
@@ -44,17 +57,23 @@ export function normalizeLayout<T>(cfg: VirtualListLayoutConfig<T>): NormalizedL
     };
 }
 
+/** 根据列表尺寸配置维护行偏移，支持从滚动位置定位可视行及局部更新行高。 */
 export class VirtualListGeometry<T> {
+    /** 各行在主轴上的起始偏移。 */
     rowOffsets = new Float64Array(0);
     private rowExtents = new Float64Array(0);
     private itemHeights = new Float64Array(0);
     private crossOffsets = new Float64Array(0);
+    /** 内容沿滚动主轴的总长度。 */
     contentExtent = 0;
+    /** 内容沿垂直于滚动方向的总跨度。 */
     crossExtent = 0;
     private readonly horizontal: boolean;
+    /** 使用已校验的方向、列数及单元尺寸建立布局计算器。 */
     constructor(private readonly layout: NormalizedLayout<T>) {
         this.horizontal = layout.direction === 'horizontal';
     }
+    /** 数据整体替换时重新测量全部记录及行偏移。 */
     rebuild(items: readonly T[]): void {
         const rowCount = Math.ceil(items.length / this.layout.columns);
         this.rowOffsets = new Float64Array(rowCount);
@@ -93,7 +112,7 @@ export class VirtualListGeometry<T> {
         }
         this.contentExtent = rowCount === 0 ? startPad + endPad : cursor + endPad;
     }
-    /** Re-measure one changed item; all remaining geometry uses cached heights. */
+    /** 根据新数据重算指定项高度，返回几何尺寸是否发生变化。 */
     updateHeight(index: number, item: T): boolean {
         const measure = this.layout.itemHeight;
         if (typeof measure !== 'function') return false;
@@ -129,6 +148,7 @@ export class VirtualListGeometry<T> {
         }
         return true;
     }
+    /** 查找起始滚动偏移所对应的第一行。 */
     firstVisibleRow(offset: number): number {
         const rowCount = this.rowOffsets.length;
         if (rowCount === 0) return 0;
@@ -147,6 +167,7 @@ export class VirtualListGeometry<T> {
         return ans;
     }
 
+    /** 从指定起始行查找给定末端偏移覆盖的最后一行。 */
     lastVisibleRow(endOffset: number, startRow: number): number {
         const rowCount = this.rowOffsets.length;
         if (rowCount === 0) return -1;
@@ -164,6 +185,7 @@ export class VirtualListGeometry<T> {
         }
         return ans;
     }
+    /** 求指定数据项的位置及物理尺寸。 */
     itemRect(itemIndex: number) {
         const row = Math.floor(itemIndex / this.layout.columns);
         const col = itemIndex % this.layout.columns;
@@ -175,6 +197,7 @@ export class VirtualListGeometry<T> {
         const top = this.crossOffsets[itemIndex] ?? this.layout.paddingTop + col * (height + this.layout.spacingY);
         return { x, y: -(this.horizontal ? top : main), width, height };
     }
+    /** 按起点、居中或终点对齐计算定位此项的滚动偏移。 */
     alignedOffset(index: number, viewportMain: number, align: 'start' | 'center' | 'end'): number {
         const row = Math.floor(index / this.layout.columns);
         const rowStart = this.rowOffsets[row];
@@ -192,6 +215,7 @@ export class VirtualListGeometry<T> {
     }
 }
 
+/** 按当前数据顺序提取稳定键并检查重复，用于列表局部复用。 */
 export function indexVirtualItems<T>(
     nextItems: readonly T[],
     source: { keyOf(item: T, index: number): VirtualItemKey },

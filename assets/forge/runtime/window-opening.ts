@@ -263,6 +263,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     return openPromise;
 }
 
+/** 将调用方传来的视图键、参数和作用域提交到窗口打开流程。 */
 export function open<TNode extends RuntimeNode, P, R>(
     stack: WindowStackState<TNode>,
     key: ViewKey<P, R>,
@@ -271,6 +272,7 @@ export function open<TNode extends RuntimeNode, P, R>(
     return openInternal(stack, key, args[0] as P, args[1] as OpenOptions | undefined);
 }
 
+/** 串联代码分包加载、依赖准备、资源租约及挂载，并保证取消或失败时释放本次持有。 */
 export function openInternal<TNode extends RuntimeNode, P, R>(
     stack: WindowStackState<TNode>,
     key: ViewKey<P, R>,

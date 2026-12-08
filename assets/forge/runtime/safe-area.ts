@@ -1,50 +1,75 @@
 import { forgeInvariant } from '../core/errors';
 
-/* ============================================================================
- * Pure Safe-Area & Mini-Game Capsule Avoidance Layout Math
- * Distilled & purified from `safe-widget-layout.ts` (zero engine dependencies).
- * ========================================================================== */
+// 安全区坐标转换、菜单胶囊避让及布局计算。
 
+/** 控制 Widget 哪些边叠加安全区偏移，可用按位或组合多条边。 */
 export enum SafeEdge {
+    /** 适配顶部。 */
     Top = 1,
+    /** 适配底部。 */
     Bottom = 2,
+    /** 适配左侧。 */
     Left = 4,
+    /** 适配右侧。 */
     Right = 8,
+    /** 四条边都参与安全区适配。 */
     All = 15,
 }
 
+/** 控制安全边距是否取对侧的较大值，使内容保持居中。 */
 export enum SafeSymmetry {
+    /** 各边使用自己的实际边距。 */
     None = 0,
+    /** 仅在横屏时将左右边距取为相同值。 */
     LandscapeSides = 1,
+    /** 水平与垂直两个方向均使用对称边距。 */
     BothAxes = 2,
 }
 
+/** 矩形的四条边界。引擎视图坐标向上为正，宿主窗口矩形经 convertHostWindowRect 转换。 */
 export interface SafeRect {
+    /** 左边缘的横坐标。 */
     readonly left: number;
+    /** 右边缘的横坐标。 */
     readonly right: number;
+    /** 下边缘的纵坐标。 */
     readonly bottom: number;
+    /** 上边缘的纵坐标。 */
     readonly top: number;
 }
 
+/** Widget 各边的偏移量，按对应边所用的绝对值或比例解释。 */
 export interface SafeInsets {
+    /** 顶部偏移。 */
     readonly top: number;
+    /** 底部偏移。 */
     readonly bottom: number;
+    /** 左侧偏移。 */
     readonly left: number;
+    /** 右侧偏移。 */
     readonly right: number;
 }
 
+/** 小游戏上报的窗口尺寸和窗口相对屏幕的顶部偏移，单位为宿主逻辑像素。 */
 export interface MiniGameMenuWindow {
+    /** 窗口宽度。 */
     readonly windowWidth: number;
+    /** 窗口高度。 */
     readonly windowHeight: number;
+    /** 窗口上沿在屏幕中的纵坐标，省略时取 0。 */
     readonly screenTop?: number;
 }
 
+/** 顶栏控件避开胶囊与相邻区域后应采用的布局值。 */
 export interface HudRowFitResult {
+    /** 右侧控件需额外向内让出的距离。 */
     readonly rightInset: number;
+    /** 顶栏应应用的缩放系数。 */
     readonly scale: number;
 }
 
 const EDGE_KEYS = ['top', 'bottom', 'left', 'right'] as const;
+/** 顶栏左右控件组及胶囊之间保留的布局间距，数值为 16。 */
 export const SAFE_HUD_ROW_GAP = 16;
 
 function assertValidRect(rect: SafeRect): void {
@@ -60,9 +85,7 @@ function assertValidRect(rect: SafeRect): void {
     );
 }
 
-/**
- * Converts top-left logical pixel rect (WeChat/Douyin host coordinates) into bottom-left view coordinates.
- */
+/** 将小游戏左上原点的窗口矩形转为视图左下原点坐标，并裁到 clip。转换无有效面积时返回 undefined。 */
 export function convertHostWindowRect(
     full: SafeRect,
     clip: SafeRect,
@@ -86,9 +109,7 @@ export function convertHostWindowRect(
     return left < right && bottom < top ? { left, right, top, bottom } : undefined;
 }
 
-/**
- * Handles Douyin's landscape quirk where `safeArea` may occasionally report portrait axes.
- */
+/** 将抖音安全区统一到视图坐标，同时处理横屏设备上报竖屏轴向的情况。 */
 export function normalizeDouyinSafeRect(
     full: SafeRect,
     win: MiniGameMenuWindow,
@@ -121,6 +142,7 @@ export function normalizeDouyinSafeRect(
     });
 }
 
+/** 将小游戏菜单胶囊换算为视图坐标内的占用矩形，并限制在安全区内。 */
 export function resolveMenuCapsuleRect(
     full: SafeRect,
     safe: SafeRect,
@@ -153,6 +175,7 @@ function pickLargestRect(fallback: SafeRect, candidates: readonly SafeRect[]): S
     return best;
 }
 
+/** 在安全区中找出可避开菜单胶囊的最大候选矩形。 */
 export function excludeMenuCapsule(
     full: SafeRect,
     safe: SafeRect,
@@ -164,6 +187,7 @@ export function excludeMenuCapsule(
     return pickLargestRect(safe, splitNonOverlappingCandidates(safe, menu));
 }
 
+/** 根据屏幕中心、可用安全区、胶囊及目标宽高比，为居中面板计算可用矩形。 */
 export function computeCenteredPanelRect(
     full: SafeRect,
     safe: SafeRect,
@@ -194,6 +218,7 @@ export function computeCenteredPanelRect(
     return best ?? pickLargestRect(safe, candidates);
 }
 
+/** 用顶栏宽度、控件占位及胶囊位置计算右侧避让距离和整体缩放。 */
 export function fitHudTopRow(
     menu: SafeRect | undefined,
     contentScale: number,
@@ -224,6 +249,7 @@ export function fitHudTopRow(
     };
 }
 
+/** 按所选对称策略调整安全区，返回适合居中布局的视图矩形。 */
 export function computeSymmetricSafeRect(viewport: SafeRect, safe: SafeRect, mode: SafeSymmetry): SafeRect {
     assertValidRect(viewport);
     assertValidRect(safe);
@@ -256,9 +282,7 @@ export function computeSymmetricSafeRect(viewport: SafeRect, safe: SafeRect, mod
     return res;
 }
 
-/**
- * Computes idempotent Widget edge offsets from `base` without accumulating across repeated resizes!
- */
+/** 从 Widget 原始边距、参考矩形和安全区计算新偏移。mask 指定生效边，absolute 指定各边使用绝对单位还是比例。 */
 export function computeSafeWidgetOffsets(
     reference: SafeRect,
     safe: SafeRect,

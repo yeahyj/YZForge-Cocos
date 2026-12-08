@@ -87,21 +87,21 @@ async function loadInstaller<C, R>(bundle: string, entry: string): Promise<Featu
     throw new ForgeError('FORGE_BUNDLE_INSTALLER_INVALID', 'Loaded bundle entry does not implement install()');
 }
 
-/**
- * Application Composition Root mounted in `Bootstrap.scene`.
- * Zero static imports of `lobby` or `battle` implementations — feature code bundles load on demand via `UIManager`.
- */
+/** Bootstrap 场景的启动组件。它取得存档写入权后创建钱包、窗口和资源缓存，按需安装大厅或战斗分包。 */
 @ccclass('boot.GameRoot')
 export class GameRoot extends ForgeComponent {
     @property(Node) private uiRoot: Node | null = null;
 
+    /** 在 Creator 中设为 0 启动大厅，设为正整数直接进入对应关卡。 */
     @property({ tooltip: 'Positive stage ID starts directly in battle' }) initialBattleStage = 0;
     private appScope?: Scope;
     private windows?: UIManager<Node>;
+    /** 取得已启动的窗口管理器，启动完成前或场景销毁后为 undefined。 */
     get uiManager() {
         return this.windows;
     }
 
+    /** 场景启动时建立应用作用域，等存档就绪再打开首个页面。 */
     protected start(): void {
         const rootScope = new Scope('app');
         this.appScope = rootScope;
@@ -274,6 +274,7 @@ export class GameRoot extends ForgeComponent {
             });
     }
 
+    /** 场景退出时释放应用作用域及其持有的服务。 */
     protected override onDispose(): void {
         this.appScope?.dispose();
         this.appScope = undefined;

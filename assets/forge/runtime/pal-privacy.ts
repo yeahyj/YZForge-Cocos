@@ -12,20 +12,29 @@ import type {
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
 import { signal } from '../core/signals';
 
+/** 小游戏宿主提供的隐私授权入口。 */
 export interface MiniGamePrivacyHost {
+    /** 请求宿主展示或确认授权，通过 success 或 fail 通知结果。 */
     requirePrivacyAuthorize?(opts: { success: () => void; fail: (err?: unknown) => void }): void;
 }
 
+/** 指定渠道、政策版本、同意记录存储和平台授权入口。 */
 export interface PrivacyGateOptions {
+    /** 当前运行的渠道。 */
     readonly platform: PlatformChannel;
+    /** 当前隐私政策版本，升级后按新版本判断授权。 */
     readonly policyVersion: number;
-    /** Defaults to `true` on `'android-apk'` and `'ios-app'`, `false` (auto-passthrough) on `'wechat'`, `'douyin'`, `'web-preview'`. */
+    /** 是否需要显式同意，默认 Android 与 iOS 原生需要。 */
     readonly requiresExplicitConsent?: boolean;
+    /** 保存已同意政策版本的普通存储。 */
     readonly persist?: PersistStoreContract;
+    /** 可提供小游戏宿主的授权接口。 */
     readonly miniGameHost?: MiniGamePrivacyHost;
 }
 
+/** 本地保存的隐私授权记录。 */
 interface StoredPrivacyRecord {
+    /** 用户最近同意的政策版本。 */
     readonly consentedPolicyVersion: number;
 }
 
@@ -43,16 +52,11 @@ function createPrivacyPersistKey(): PersistKey<StoredPrivacyRecord | null> {
     };
 }
 
-/**
- * Compliance PrivacyGate:
- * - WeChat / Douyin Mini-Game: automatic passthrough (`status = 'passthrough'`) so mini-game startup
- *   never pops a redundant APK privacy modal; optionally delegates to `wx.requirePrivacyAuthorize`.
- * - Domestic Android APK / iOS App: strictly blocks ALL third-party SDK initialization and sensitive
- *   device identifier reads (`OAID`, `IMEI`, `AndroidID`, `MAC`, `IDFA`, clipboard) until the user
- *   explicitly accepts the current `policyVersion`!
- */
+/** 管理某渠道和政策版本的隐私授权。通过受保护的读取入口控制设备信息访问。 */
 export class PrivacyGate implements PrivacyGateContract {
+    /** 当前运行渠道。 */
     readonly platform: PlatformChannel;
+    /** 当前生效的隐私政策版本。 */
     readonly policyVersion: number;
     private readonly statusSig;
     private readonly persistKey = createPrivacyPersistKey();
@@ -69,6 +73,7 @@ export class PrivacyGate implements PrivacyGateContract {
     private _blockedAttempts = 0;
     private disposed = false;
 
+    /** 传入渠道与政策版本，可配置存储及是否需要显式同意。 */
     constructor(private readonly opts: PrivacyGateOptions) {
         forgeInvariant(
             Number.isSafeInteger(opts.policyVersion) && opts.policyVersion > 0,
@@ -93,24 +98,23 @@ export class PrivacyGate implements PrivacyGateContract {
         this.statusSig = signal<PrivacyConsentStatus>(initialStatus);
     }
 
+    /** 可订阅的隐私状态，界面可据此展示授权入口。 */
     get status(): ReadonlySignal<PrivacyConsentStatus> {
         return this.statusSig;
     }
 
+    /** 当前是否允许执行受保护操作。 */
     get consented(): boolean {
         const s = this.statusSig.peek();
         return s === 'passthrough' || s === 'granted';
     }
 
+    /** 累计拦截的受保护操作次数。 */
     get blockedAttemptCount(): number {
         return this._blockedAttempts;
     }
 
-    /**
-     * Registers a 3rd-party SDK initializer.
-     * - On domestic APK before consent: **strictly deferred** (zero execution before `grantConsent()`).
-     * - Once consented (or immediately on mini-game passthrough): executes in registration order.
-     */
+    /** 登记需要等同意后才执行的初始化函数，返回句柄可撤销登记。 */
     registerThirdPartySdk(sdkId: string, init: () => void | Promise<void>): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_PRIVACY_DISPOSED', 'PrivacyGate is disposed');
         forgeInvariant(sdkId.trim().length > 0, 'FORGE_PRIVACY_SDK_ID', 'SDK id is required');
@@ -130,16 +134,14 @@ export class PrivacyGate implements PrivacyGateContract {
         });
     }
 
-    /**
-     * Guards any synchronous sensitive device-info read (`IMEI`, `OAID`, `AndroidID`, `IDFA`, `DeviceModel`).
-     * Throws `FORGE_PRIVACY_BLOCKED` and increments `blockedAttemptCount` if user has NOT consented yet!
-     */
+    /** 检查同意状态后同步执行 reader，fieldName 标记所读取的信息。 */
     readProtectedDeviceInfo<T>(fieldName: string, reader: SyncFn<T>): T {
         assertSyncFunction(reader, 'PrivacyGate.readProtectedDeviceInfo');
         this.assertConsented(fieldName);
         return assertSyncValue(reader(), 'PrivacyGate.readProtectedDeviceInfo');
     }
 
+    /** 检查权限。未获同意时抛出 FORGE_PRIVACY_BLOCKED，operation 用于定位被拦截的操作。 */
     assertConsented(operation: string): void {
         forgeInvariant(!this.disposed, 'FORGE_PRIVACY_DISPOSED', 'PrivacyGate disposed');
         if (!this.consented) {
@@ -151,6 +153,7 @@ export class PrivacyGate implements PrivacyGateContract {
         }
     }
 
+    /** 记录用户同意当前版本的隐私政策。 */
     grantConsent(): void {
         forgeInvariant(!this.disposed, 'FORGE_PRIVACY_DISPOSED', 'PrivacyGate is disposed');
         if (this.statusSig.peek() === 'passthrough') return;
@@ -174,6 +177,7 @@ export class PrivacyGate implements PrivacyGateContract {
         }
     }
 
+    /** 记录用户拒绝当前版本的隐私政策。 */
     declineConsent(): void {
         forgeInvariant(!this.disposed, 'FORGE_PRIVACY_DISPOSED', 'PrivacyGate is disposed');
         if (this.statusSig.peek() === 'passthrough') return;
@@ -187,6 +191,7 @@ export class PrivacyGate implements PrivacyGateContract {
         this.waiters.clear();
     }
 
+    /** 等待允许受保护操作。可传 owner 以便界面退出时结束等待。 */
     whenConsented(owner?: ScopeContract): Promise<void> {
         if (owner?.disposed) {
             return Promise.reject(
@@ -234,6 +239,7 @@ export class PrivacyGate implements PrivacyGateContract {
         });
     }
 
+    /** 结束授权等待并清理注册的初始化任务。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

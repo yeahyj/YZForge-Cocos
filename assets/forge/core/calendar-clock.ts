@@ -10,19 +10,25 @@ import { dayIndex, dayKey as computeDayKey, nextBoundary, normalizeCalendarRules
 import { forgeInvariant } from './errors';
 import { signal } from './signals';
 
-/* ============================================================================
- * Track 2: Server-Anchored Calendar Clock & Reactive Cross-Day Signal
- * ========================================================================== */
+// 按服务端时间判断游戏日和跨日刷新。
 
+/** 一次校准时同时记录的 UTC、设备和单调时间，用于跨帧或切回前台后估算当前时间。 */
 interface CalendarAnchor {
+    /** 校准时估算的 UTC 毫秒。 */
     readonly utcMs: number;
+    /** 校准时读取的单调毫秒。 */
     readonly monoMs: number;
+    /** 校准时所在的时钟世代。 */
     readonly epoch: number;
+    /** 当时的设备时间毫秒值，跨世代时用于衔接。 */
     readonly deviceMs: number;
+    /** 这次锚点是否直接来自服务器。 */
     readonly fromServer: boolean;
 }
 
+/** 用单调时钟和可选的服务端时间样本估算当前 UTC 时间，并发布跨游戏日通知。 */
 export class CalendarClock implements CalendarClockContract {
+    /** 生效的时区、周起点和每日重置规则。 */
     readonly rules: Required<CalendarRules>;
     private anchor: CalendarAnchor | null = null;
     private lastEstimateMs: number;
@@ -37,6 +43,7 @@ export class CalendarClock implements CalendarClockContract {
     private stopState: () => void;
     private disposed = false;
 
+    /** 传入宿主时钟及游戏的日历规则。可在收到服务器时间后调用 syncAnchor。 */
     constructor(
         private readonly clock: ClockDriver,
         rules: CalendarRules = {},
@@ -67,14 +74,17 @@ export class CalendarClock implements CalendarClockContract {
         this.scheduleNextBoundaryWake(initialNow);
     }
 
+    /** 按重置规则计算的游戏日期键，读取 dayKey() 可驱动每日资格。 */
     get dayKey(): ReadonlySignal<string> {
         return this.dayKeySig;
     }
 
+    /** 当前时钟世代是否持有有效的服务端锚点。 */
     get anchored(): boolean {
         return this.anchor?.fromServer === true && this.anchor.epoch === this.clock.epoch;
     }
 
+    /** 估算当前 UTC 毫秒。首次校时前读取设备时钟。校时后按单调时间推进，跨时钟世代时按设备经过时间衔接。 */
     nowMs(): number {
         if (this.anchor === null) {
             return validEpoch(Math.floor(this.clock.deviceNowMs()));
@@ -91,6 +101,7 @@ export class CalendarClock implements CalendarClockContract {
         return this.lastEstimateMs;
     }
 
+    /** 以服务端样本校准时间，并立即检查是否跨越游戏日。 */
     syncAnchor(sample: ServerClockSample): void {
         forgeInvariant(
             Number.isFinite(sample.rttMs) && sample.rttMs >= 0 && sample.rttMs <= 30000,
@@ -109,6 +120,7 @@ export class CalendarClock implements CalendarClockContract {
         this.refreshBoundary();
     }
 
+    /** 立即重新计算并返回日期键，宿主回到前台时也会触发。 */
     refreshBoundary(): string {
         if (this.disposed) return this.dayKeySig.peek();
         const now = this.nowMs();
@@ -131,6 +143,7 @@ export class CalendarClock implements CalendarClockContract {
         return this.dayKeySig.peek();
     }
 
+    /** 订阅进入新游戏日的事件，传入作用域管理订阅，返回值可提前解绑。 */
     onDayChange(listener: (newDayKey: string, observedAtMs: number) => void, scope: ScopeContract): () => void {
         forgeInvariant(!scope.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot subscribe onDayChange with disposed Scope');
         const entry = { scope, listener };
@@ -156,6 +169,7 @@ export class CalendarClock implements CalendarClockContract {
         }, waitMs);
     }
 
+    /** 停止时钟状态监听并清理跨日订阅。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

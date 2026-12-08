@@ -1,14 +1,20 @@
 import { forgeInvariant as invariant } from '@forge/core';
 
+/** 离散时钟中等待执行的事件，按绝对微秒、优先级和登记顺序排序。 */
 interface Scheduled<T> {
+    /** 用于取消本事件的编号。 */
     readonly id: number;
+    /** 活动时为到期微秒，分组暂停时保存剩余微秒。 */
     atUs: number;
+    /** 可以单独暂停的事件分组。 */
     readonly group?: string;
+    /** 同一时刻优先执行较小数值的事件。 */
     readonly priority: number;
+    /** 到期时交给消费函数的数据。 */
     readonly value: T;
 }
 
-/** 每局独立的逻辑时钟。整数微秒调度、稳定同刻排序，不读取真实时间或引擎时间。 */
+/** 每局独立的事件时钟。调度使用整数微秒。从引擎传入帧间隔可用接受秒数的 advance。 */
 export class DiscreteEventClock<T> {
     private timeUs = 0;
     private fractionUs = 0;
@@ -19,10 +25,12 @@ export class DiscreteEventClock<T> {
     private readonly offsets = new Map<string, number>();
     private count = 0;
 
+    /** 返回指定分组已流逝的逻辑微秒数，扣除分组暂停时间。 */
     nowFor(group: string): number {
         return (this.paused.get(group)?.since ?? this.timeUs) - (this.offsets.get(group) ?? 0);
     }
 
+    /** 暂停或恢复一组事件，恢复后按暂停前剩余时间继续。 */
     setPaused(group: string, paused: boolean): void {
         const current = this.paused.get(group);
         if (paused && !current) {
@@ -54,14 +62,17 @@ export class DiscreteEventClock<T> {
         this.queue.splice(low, 0, event);
     }
 
+    /** 当前全局逻辑时间，单位微秒。 */
     get nowUs(): number {
         return this.timeUs;
     }
 
+    /** 已登记且尚未消费的事件数。 */
     get pending(): number {
         return this.count;
     }
 
+    /** 按全局绝对微秒时刻登记事件，返回可取消的编号。同一时刻优先级数值小者先执行，再按登记顺序。 */
     scheduleAt(atUs: number, value: T, priority = 0, group?: string): number {
         invariant(
             Number.isSafeInteger(atUs) && atUs >= this.timeUs && Number.isSafeInteger(priority),
@@ -78,6 +89,7 @@ export class DiscreteEventClock<T> {
         return item.id;
     }
 
+    /** 按编号取消事件，返回是否找到。 */
     cancel(id: number): boolean {
         const remove = (queue: Scheduled<T>[]) => {
             const index = queue.findIndex((event) => event.id === id);
@@ -91,11 +103,12 @@ export class DiscreteEventClock<T> {
         return false;
     }
 
+    /** 清空活动队列并将 pending 归零。当前实现会保留暂停分组的事件，恢复该组后旧事件仍会触发，计数也可能变成负数。 */
     clear(): void {
         this.queue.length = this.count = 0;
     }
 
-    /** consume 返回 false 表示在事件时刻停止，例如暂停/结束；不把剩余帧时间带到恢复后。 */
+    /** 推进指定秒数并依次交给 consume。回调返回 false 时停在事件时刻，丢弃本帧剩余时间。 */
     advance(seconds: number, consume: (value: T) => boolean): void {
         invariant(
             Number.isFinite(seconds) && seconds >= 0 && !this.advancing,
@@ -109,7 +122,7 @@ export class DiscreteEventClock<T> {
         this.step(whole, consume);
     }
 
-    /** Advance one explicit integer step. Simulations may replay fixed ticks without floating-point accumulation. */
+    /** 按明确的非负整数微秒推进。适合固定步回放，回调返回 false 时提前停止。 */
     step(deltaUs: number, consume: (value: T) => boolean): void {
         invariant(
             Number.isSafeInteger(deltaUs) && deltaUs >= 0 && !this.advancing,

@@ -33,21 +33,31 @@ import {
 
 const { ccclass, property, requireComponent } = _decorator;
 
+/** 已打开的 Creator 高亮引导会话，通常在一个引导流程中复用。 */
 export interface CocosGuideFocusSession {
+    /** 聚焦目标并等待目标点击。传入步骤选项及该步骤的作用域。 */
     waitForClick(
         target: GuideTargetLease<Node>,
         options: GuideFocusStepOptions,
         stepOwner: ScopeContract,
     ): Promise<void>;
+    /** 关闭高亮遮罩并清理输入监听。 */
     close(): void;
 }
 
+/** Creator 引导遮罩内部正在执行的单步状态。 */
 interface ActiveStepState {
+    /** 本步等待操作的目标租约。 */
     target: GuideTargetLease<Node>;
+    /** 本步使用的高亮和文字选项。 */
     options: GuideFocusStepOptions;
+    /** 过渡起点的遮罩帧。 */
     from?: FocusFrame;
+    /** 本步已播放的动画秒数。 */
     elapsedSec: number;
+    /** 是否完成聚焦、可以点击目标。 */
     focused: boolean;
+    /** 结束本步，传错误表示以失败结束等待。 */
     finish: (error?: unknown) => void;
 }
 
@@ -55,33 +65,43 @@ function sameRect(a: FocusRect, b: FocusRect): boolean {
     return a.left === b.left && a.bottom === b.bottom && a.right === b.right && a.top === b.top;
 }
 
+/** 一次 Creator 引导遮罩会话内的步骤及已绘制数据。 */
 interface SessionState {
+    /** 当前等待玩家操作的步骤。 */
     step?: ActiveStepState;
+    /** 当前要显示的遮罩帧。 */
     frame?: FocusFrame;
+    /** 最近绘制过的视口与帧，用于避免重复绘制。 */
     drawn?: { bounds: FocusRect; frame: FocusFrame };
+    /** 关闭会话，必要时把原因传给等待者。 */
     close: (error?: unknown) => void;
 }
 
-/**
- * Cocos Creator 3.8.8 Inverted Stencil Cutout Overlay for `GuideRunner`.
- * Strict 1 `@ccclass` per file for Creator 3.8 compatibility.
- */
+/** Creator 引导遮罩组件。把可视容器、反向遮罩、输入屏障与提示控件配置在同一预制体内。 */
 @ccclass('forge.GuideCutoutOverlay')
 @requireComponent(UITransform)
 @requireComponent(Widget)
 export class GuideCutoutOverlay extends Component {
+    /** 引导表现的根节点。 */
     @property(Node) visual: Node | null = null;
+    /** 用于挖出高亮区域的图形遮罩。 */
     @property(Mask) holeMask: Mask | null = null;
+    /** 绘制周围暗色区域的 Graphics。 */
     @property(Graphics) shade: Graphics | null = null;
+    /** 接收并按高亮孔判断是否拦截的输入节点。 */
     @property(Node) inputShield: Node | null = null;
+    /** 绘制高亮轮廓的 Graphics。 */
     @property(Graphics) outline: Graphics | null = null;
+    /** 显示当前步骤提示的文字组件。 */
     @property(Label) messageLabel: Label | null = null;
+    /** 可选跳过入口对应的按钮。 */
     @property(Button) skipButton: Button | null = null;
 
     private alignedWidth = -1;
     private alignedHeight = -1;
     private session?: SessionState;
 
+    /** 打开一个归属 owner 的高亮会话，可传玩家点击跳过时的回调。 */
     begin(owner: ScopeContract, onSkip?: () => void): CocosGuideFocusSession {
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', 'GuideCutoutOverlay owner Scope is disposed');
         forgeInvariant(!this.session, 'FORGE_GUIDE_FOCUS_BUSY', 'GuideCutoutOverlay already has an active session');
@@ -165,10 +185,12 @@ export class GuideCutoutOverlay extends Component {
         };
     }
 
+    /** 组件被停用时结束当前步骤等待。 */
     onDisable(): void {
         this.session?.close(new ForgeError('FORGE_GUIDE_FOCUS_DISABLED', 'GuideCutoutOverlay disabled'));
     }
 
+    /** 组件销毁时关闭会话并解除监听。 */
     onDestroy(): void {
         this.session?.close(new ForgeError('FORGE_GUIDE_FOCUS_DESTROYED', 'GuideCutoutOverlay destroyed'));
     }

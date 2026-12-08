@@ -2,64 +2,92 @@ import type { NotPromise, PersistKey, PrivacyGateContract } from '../contracts';
 import { ForgeError, forgeInvariant } from '../core/errors';
 import type { ReceiptStore } from '../core/storage-receipts';
 
+/** 平台仍等待处理的一笔交易，用订单号、商品号及渠道票据进行恢复。 */
 export interface PlatformIapTransaction {
+    /** 这笔交易对应的原订单号。 */
     readonly orderId: string;
+    /** 渠道识别的商品编号。 */
     readonly productId: string;
+    /** 交给服务端验单并用于渠道确认的票据。 */
     readonly channelToken: string;
 }
 
+/** 在本地保存以待渠道确认的票据，包含服务端核实标记。 */
 interface WalletTicket extends PlatformIapTransaction {
+    /** 票据与受益人是否经过当前流程核实。 */
     readonly verified: boolean;
 }
 
+/** 单次调起收银台的结果。paid 携带票据进入验单，cancelled 表示退出，pending-external 表示仍要查询渠道。 */
 export type CashierInvokeResult =
     | { readonly status: 'paid'; readonly channelToken: string }
     | { readonly status: 'cancelled' }
     | { readonly status: 'pending-external' };
 
+/** 服务端验单结果。有效和取消结论都须带已核实的 recipientId。信息不足时返回 retry-later 以保留原单。 */
 export type ServerVerifyDecision =
     | { readonly status: 'valid' | 'invalid-or-cancelled'; readonly recipientId: string }
     | { readonly status: 'retry-later'; readonly reason?: string };
 
+/** 已获准占用收银台时可调用的付款函数，传入订单号和商品号。 */
 type RequestPayment = (orderId: string, productId: string) => Promise<CashierInvokeResult>;
 
+/** 为支付恢复提供收银台、未完成交易查询以及渠道确认接口。 */
 export interface IapPlatformDriver {
-    /** Admit the operation before it durably prepares an order and invokes the channel. */
+    /** 先取得收银台使用权再执行 use，由 use 登记订单并通过传入的 pay 调起支付。 */
     presentCashier(use: (pay: RequestPayment) => Promise<CashierInvokeResult>): Promise<CashierInvokeResult>;
+    /** 查询渠道仍未确认完成的交易，供启动或重试时逐单核对。 */
     queryUnfinishedTransactions(): Promise<readonly PlatformIapTransaction[]>;
+    /** 通知渠道该订单已经处理，传入原订单号和对应票据。 */
     finishTransaction(orderId: string, channelToken: string): Promise<void>;
 }
 
+/** 为支付流程指定收款账本、渠道操作和服务端验单方式。 */
 export interface IapRecoveryMachineOptions<TState, TPayload> {
+    /** 接收权益、保存收据的账本。 */
     readonly store: ReceiptStore<TState>;
-    /** Stable server-side identity of the wallet receiving the entitlement. */
+    /** 服务端认定的收款钱包身份，必须与该账本绑定的身份相同。 */
     readonly recipientId: string;
+    /** 稳定的支付渠道标识，恢复时按渠道匹配。 */
     readonly channel: string;
+    /** 提供打开收银台、查单及确认的适配器。 */
     readonly driver: IapPlatformDriver;
+    /** 收到恢复失败的订单标识和原因，便于后续定位。 */
     readonly onRecoveryError?: (orderId: string, error: unknown) => void;
+    /** 向服务端核实订单和受益人。临时故障可返回 retry-later。 */
     readonly verifyWithServer: (
         orderId: string,
         productId: string,
         channelToken?: string,
     ) => Promise<ServerVerifyDecision>;
+    /** 根据原状态、订单载荷及商品号同步计算新状态，由框架与收据一起提交。 */
     readonly applyGrant: (currentState: TState, payload: TPayload, productId: string) => NotPromise<TState>;
+    /** 恢复到只有渠道记录的订单时，按商品号与订单号重建业务载荷。 */
     readonly buildFallbackPayload: (productId: string, orderId: string) => TPayload;
+    /** 在执行受保护的支付、验单及确认前检查授权。 */
     readonly privacy?: PrivacyGateContract;
+    /** 记录订单时间的毫秒时钟。 */
     readonly nowMs?: () => number;
 }
 
+/** 一笔购买当前可确认的结果与账本快照。 */
 export interface IapPurchaseResult<TState> {
+    /** committed 表示首次入账，duplicate 表示已入账，busy 可用原号重试，pending-recovery 等待核对，cancelled 表示取消。 */
     readonly status: 'committed' | 'duplicate' | 'cancelled' | 'busy' | 'pending-recovery';
+    /** 此次结果对应的原订单号。 */
     readonly orderId: string;
+    /** 返回时该账本的当前业务状态。 */
     readonly state: TState;
 }
 
+/** 负责购买和补单。把服务端验单、受益人核对、权益提交及渠道确认串联为可恢复流程。 */
 export class IapRecoveryMachine<TState, TPayload = unknown> {
     private readonly inFlightByOrder = new Map<string, Promise<IapPurchaseResult<TState>>>();
     private readonly tickets: PersistKey<readonly WalletTicket[]>;
     private readonly legacyTickets: PersistKey<readonly PlatformIapTransaction[]>;
     private recoveringPromise: Promise<number> | null = null;
 
+    /** 以某个账本、收款人及渠道建立恢复流程。 */
     constructor(private readonly opts: IapRecoveryMachineOptions<TState, TPayload>) {
         const { store, channel, recipientId } = opts;
         forgeInvariant(
@@ -141,6 +169,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         return receipt;
     }
 
+    /** 使用稳定订单号发起或重试购买。只在 committed 时展示本次新增权益，待核对时保留原单。 */
     async purchase(orderId: string, productId: string, payload: TPayload): Promise<IapPurchaseResult<TState>> {
         this.opts.privacy?.assertConsented('iap.purchase');
         const active = this.inFlightByOrder.get(orderId);
@@ -292,7 +321,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         return this.finish(orderId, status, channelToken);
     }
 
-    /** Reconcile platform transactions, unacknowledged tickets and locally pending receipts. */
+    /** 核对平台未完成交易、本地待确认票据及订单，返回此次得到提交或取消结果的数量。 */
     async recoverPendingOrders(): Promise<number> {
         this.opts.privacy?.assertConsented('iap.recoverPendingOrders');
         if (!this.recoveringPromise)

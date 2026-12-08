@@ -11,22 +11,27 @@ import {
 } from '@forge/kits/simulation';
 import type { Crop } from '@code/shared/contracts/cfg/schema';
 
+/** 供界面读取的一块果园地块快照。 */
 export interface OrchardPlotView {
+    /** 对应作物表的主键。 */
     readonly cropId: string;
+    /** 显示在界面上的作物名。 */
     readonly cropName: string;
+    /** 本场在该地块已收获的果实总数。 */
     readonly harvested: number;
 }
 
+/** 果园在同一模拟时刻的只读画面数据。 */
 export interface OrchardSnapshot {
+    /** 当前种植轮次，从 1 开始。 */
     readonly round: number;
+    /** 作物成熟且采摘者已经到达时为 true。 */
     readonly ripe: boolean;
+    /** 各地块的作物及累计收获量。 */
     readonly plots: readonly OrchardPlotView[];
 }
 
-/**
- * Pure Engine-Free Gameplay Simulation (`@forge/kits/simulation`).
- * Zero `'cc'` and zero `@forge/runtime` dependencies — deterministic & snapshot-projected.
- */
+/** 在纯 TypeScript 中模拟果树成熟与采摘者移动。每场创建一个实例，向 advance 传入游戏经过的毫秒数，用 harvest 尝试采摘。 */
 export class OrchardSimSession {
     private readonly clock = new DiscreteEventClock<'arrived' | 'ripe'>();
     private readonly lanes = new WaypointGraph([
@@ -45,9 +50,12 @@ export class OrchardSimSession {
     private harvestedCount = 0;
 
     private readonly projection: RevisionProjection<OrchardSnapshot>;
+    /** 读取本场累计收获的果实数，可在 effect 中订阅。 */
     readonly harvestedFruit: ReadonlySignal<number>;
+    /** 读取当前是否可采摘，可直接驱动采摘按钮。 */
     readonly ripe: ReadonlySignal<boolean>;
 
+    /** 传入一行作物配置，开始种植第一轮。 */
     constructor(private readonly crop: Crop) {
         this.crops = [crop];
         this.projection = new RevisionProjection<OrchardSnapshot>((prev) => ({
@@ -68,10 +76,12 @@ export class OrchardSimSession {
         this.plantNextRound();
     }
 
+    /** 取得当前轮次和地块快照。同一修订可重复读取。 */
     get snapshot(): OrchardSnapshot {
         return this.projection.read(this.revisionSig());
     }
 
+    /** 结算时每颗果实兑换的金币，取自作物配置。 */
     get goldPerFruit(): number {
         return this.crop.goldPerFruit;
     }
@@ -91,6 +101,7 @@ export class OrchardSimSession {
         this.clock.scheduleAt(this.clock.nowUs + Math.round(this.crop.growMs * 1_000), 'ripe', 0, 'orchard');
     }
 
+    /** 推进 deltaMs 毫秒并处理途中到达、作物成熟等事件。 */
     advance(deltaMs: number): void {
         this.clock.advance(deltaMs / 1000, (evt) => {
             if (evt === 'arrived' && this.activeJob) {
@@ -108,6 +119,7 @@ export class OrchardSimSession {
         });
     }
 
+    /** 可采摘时累计产量、开启下一轮并返回 true。未成熟时返回 false。 */
     harvest(): boolean {
         if (!this.readyToHarvest) return false;
         this.harvestedCount += this.crop.yieldCount;

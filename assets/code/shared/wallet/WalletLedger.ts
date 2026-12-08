@@ -2,8 +2,11 @@ import type { PersistKey, ReadonlySignal, ReceiptDeliveryEvidence } from '@forge
 import { ForgeError, TransactionalPersistStore, computed, forgeInvariant } from '@forge/core';
 import type { BattleReward, BattleSettlement } from '@code/shared/contracts/battle-contract';
 
+/** 钱包在收据账本中一次提交的两种货币余额。 */
 export interface WalletLedgerState {
+    /** 玩家当前持有的金币。 */
     readonly gold: number;
+    /** 玩家当前持有的钻石。 */
     readonly diamonds: number;
 }
 
@@ -45,13 +48,21 @@ function battleOrder(runId: number, earnedGold: number) {
     };
 }
 
+/** 大厅与战斗共用的钱包。新战斗先预留局号，结束时调用 settleBattle。只有返回 credited 才提示新增金币。 */
 export class WalletLedger {
+    /** 钱包的收据账本，用于按订单查询和核对发放历史。 */
     readonly receipts;
 
+    /** 订阅当前金币余额。 */
     readonly gold: ReadonlySignal<number>;
+    /** 订阅当前钻石余额。 */
     readonly diamonds: ReadonlySignal<number>;
 
-    constructor(readonly journal: TransactionalPersistStore) {
+    /** 在给定存档命名空间打开或复用 account.wallet 账本。 */
+    constructor(
+        /** 钱包使用的共享事务存储，可用它将收据与关联的资格记录一起提交。 */
+        readonly journal: TransactionalPersistStore,
+    ) {
         this.receipts = this.journal.openLedger<WalletLedgerState>({
             ledgerId: 'account.wallet',
             version: 1,
@@ -69,6 +80,7 @@ export class WalletLedger {
         throw new ForgeError(code, key.id);
     }
 
+    /** 持久化递增编号，供新局和新订单使用。编号存档损坏时抛错。 */
     reserveActionId(): number {
         return this.journal.transaction(() => {
             const next = this.readRequired(ActionSequenceKey) + 1;
@@ -77,12 +89,14 @@ export class WalletLedger {
         });
     }
 
+    /** 按局号发放非零奖励，重复发放返回 false。旧归档存在歧义时抛错。 */
     settleBattleReward(runId: number, earnedGold: number): boolean {
         if (earnedGold === 0) return false;
         const outcome = this.journal.commitReceipt(this.receipts, battleOrder(runId, earnedGold));
         return outcome.status === 'committed';
     }
 
+    /** 按原局号提交奖励，有歧义时保存原始数量并返回 pending-recovery。 */
     settleBattle(reward: BattleReward): BattleSettlement {
         if (reward.earnedGold === 0) return 'no-reward';
         return this.journal.transaction(() => {
@@ -102,10 +116,12 @@ export class WalletLedger {
         });
     }
 
+    /** 列出已留档待核对的原局奖励，可在重启后调用。 */
     listPendingBattles(): readonly BattleReward[] {
         return this.readRequired(pendingBattles);
     }
 
+    /** 传入标明账本、订单和独立到账结果的凭据，原子更新收据、余额和待核对列表。 */
     reconcileBattleReward(evidence: ReceiptDeliveryEvidence): BattleSettlement {
         return this.journal.transaction(() => {
             const pending = this.listPendingBattles();

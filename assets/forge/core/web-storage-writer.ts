@@ -1,7 +1,7 @@
 import type { ScopeContract, StorageBackend } from '../contracts';
 import { ForgeError, forgeInvariant } from './errors';
 
-/** Raw browser localStorage must enter through the session writer, including on WAL recovery. */
+/** 检查浏览器共享存储是否已通过持锁会话包装，防止直接打开会执行写入或日志重放的存档。 */
 export function assertSessionStorageBackend(disk: StorageBackend): void {
     if (
         typeof window !== 'undefined' &&
@@ -16,7 +16,14 @@ export function assertSessionStorageBackend(disk: StorageBackend): void {
     }
 }
 
-/** Hold the browser lock through the owning scope's last flush. Each tab uses the same root save prefix. */
+/**
+ * 打开共享存档前，先用统一根前缀获取浏览器独占写入权。将返回的后端交给存档，锁随 owner 释放。已有写入者或平台缺少锁能力时会拒绝。
+ * @param disk 要共享的浏览器存储，如 localStorage。
+ * @param prefix 同一份存档在所有标签页使用的根前缀。
+ * @param owner 持锁的会话作用域。先取得锁，再登记存档的退出刷盘。
+ * @param locks Web Locks 管理器，默认取自浏览器。
+ * @returns 持有写入权的存储后端。
+ */
 export function acquireWebStorageWriter(
     disk: StorageBackend,
     prefix: string,

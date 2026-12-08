@@ -1,13 +1,20 @@
 import { ForgeError, forgeInvariant } from '../core/errors';
 import type { ScopeContract } from '../contracts';
 
+/** 可以独占修改的变换字段：位置、缩放、透明度。 */
 export type TransformField = 'position' | 'scale' | 'opacity';
+/** 由目标实例和字段组成的一项动画写入声明。 */
 export interface TransformTarget {
+    /** 正在动画或布局的对象实例。 */
     readonly target: object;
+    /** 本次修改的位置、缩放或透明度字段。 */
     readonly field: TransformField;
 }
+/** 在动画持有变换字段期间控制写入的句柄。 */
 export interface TransformLease {
+    /** 同步执行租约拥有者的修改，并返回回调结果。 */
     write<T>(change: () => T): T;
+    /** 释放占用，让后续动画可以接管这些字段。 */
     release(): void;
 }
 const free: TransformLease = { write: (change) => change(), release: () => {} };
@@ -17,11 +24,13 @@ const names: Record<TransformField, readonly string[]> = {
     opacity: ['opacity'],
 };
 
-/** Instruments individual managed instances while a lease is held. The prototype is never patched. */
+/** 在调试时检查布局和动画是否同时写入同一对象字段。 */
 export class TransformOwnership {
     private readonly owners = new WeakMap<object, Map<TransformField, symbol>>();
     private writing?: symbol;
+    /** 传 false 可关闭运行时写入检查。 */
     constructor(private readonly enabled = true) {}
+    /** 为给定目标字段申请独占写入权，label 用于定位冲突，owner 结束时自动归还。 */
     claim(targets: readonly TransformTarget[], label: string, owner: ScopeContract): TransformLease {
         if (!this.enabled) return free;
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', 'Transform owner has been disposed');

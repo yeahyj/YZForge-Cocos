@@ -1,6 +1,6 @@
 import { forgeInvariant } from '../../core/errors';
 
-/** Shortest 4-neighbour route on a row-major grid. Equal paths prefer east, south, west, north. */
+/** 在按行编号的矩形网格上找四方向最短路。返回含起终点的索引数组，不通时返回 undefined。等长候选依次向东、南、西、北搜索。 */
 export function gridRoute(
     width: number,
     height: number,

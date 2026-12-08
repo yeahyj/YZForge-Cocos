@@ -4,17 +4,9 @@ import { batch, signal } from './signals';
 export { CalendarClock } from './calendar-clock';
 export { type FixedStepClockOptions, FixedStepClock } from './simulation-clock';
 
-/**
- * Forge Next Four-Track Clock Foundation:
- * 1. SystemClockDriver + foregroundDeadline / createStopwatch (Monotonic Foreground Track)
- * 2. CalendarClock (Server-Anchored UTC + Reactive Cross-Day Signal Track)
- * 3. FixedStepClock (Gameplay Timescale / Hitstop / Deterministic Fixed-Step Track)
- * 4. SecondTicker (Shared Whole-Second Managed UI Countdown Broadcaster Track)
- */
+/** 为业务时钟提供单调计时、设备时间和前后台通知。 */
 
-/* ============================================================================
- * Track 1: Monotonic Foreground Clock Driver & Deadlines
- * ========================================================================== */
+// 使用前台单调时间安排超时与计时。
 
 export class SystemClockDriver implements ClockDriver {
     private hidden = false;
@@ -23,7 +15,9 @@ export class SystemClockDriver implements ClockDriver {
     private readonly readMonotonic: () => number;
     private readonly readDeviceNow: () => number;
 
+    /** 可注入单调毫秒和设备 UTC 毫秒读取器。continuesInBackground 表示单调时间源跨后台仍连续。 */
     constructor(
+        /** 单调时间源在应用退到后台后是否仍连续计时，影响前台恢复时的世代判定。 */
         readonly continuesInBackground = false,
         readMonotonic?: () => number,
         readDeviceNow: () => number = Date.now,
@@ -51,28 +45,34 @@ export class SystemClockDriver implements ClockDriver {
         );
     }
 
+    /** 时钟世代编号，跨世代的单调读数不能直接相减。 */
     get epoch(): number {
         return this.generation;
     }
 
+    /** 应用当前是否处于后台。 */
     get background(): boolean {
         return this.hidden;
     }
 
+    /** 设备当前 UTC 时间戳，单位毫秒，用户校时可能改变它。 */
     deviceNowMs(): number {
         return this.readDeviceNow();
     }
 
+    /** 当前时钟世代内的单调毫秒读数，适合测量经过时间。 */
     monotonicMs(): number {
         return this.readMonotonic();
     }
 
+    /** 按给定毫秒延时安排一次唤醒，返回取消函数。长等待可能分段唤醒，回调应按时钟重算剩余时间。 */
     wake(callback: () => void, afterMs: number): () => void {
         const clamped = Math.min(60000, Math.max(0, afterMs));
         const timer = setTimeout(callback, clamped);
         return () => clearTimeout(timer);
     }
 
+    /** 在宿主切到前台或后台时调用，通知等待中的计时器重新计算。 */
     setBackground(hidden: boolean): void {
         if (hidden === this.hidden) return;
         this.hidden = hidden;
@@ -85,6 +85,7 @@ export class SystemClockDriver implements ClockDriver {
         }
     }
 
+    /** 订阅前后台或时钟世代变化，返回解绑函数。 */
     onStateChange(callback: () => void): () => void {
         this.listeners.push(callback);
         return () => {
@@ -95,8 +96,12 @@ export class SystemClockDriver implements ClockDriver {
 }
 
 /**
- * Schedules a callback after `durationMs` of active foreground monotonic time.
- * Automatically pauses while `clock.background === true` and resets baseline across `epoch` jumps.
+ * 在前台累计经过 durationMs 毫秒后调用 callback。返回取消函数，可绑定 scope。后台时间不计入。
+ * @param clock 提供单调时间和前后台状态的宿主时钟。
+ * @param durationMs 在前台等待的总毫秒数，允许为零。
+ * @param callback 到期时执行一次的回调。
+ * @param scope 可选。释放时自动取消剩余的等待。
+ * @returns 可以提前取消本次等待的函数。
  */
 export function foregroundDeadline(
     clock: ClockDriver,
@@ -154,9 +159,7 @@ export function foregroundDeadline(
     return cancel;
 }
 
-/**
- * Creates a foreground-only monotonic stopwatch bound to `scope`.
- */
+/** 返回一个读取累计前台耗时的函数，单位毫秒。scope 释放后读数固定为最后值。 */
 export function createStopwatch(clock: ClockDriver, scope: ScopeContract): () => number {
     let elapsed = 0;
     let lastMono = clock.monotonicMs();
@@ -185,10 +188,9 @@ export function createStopwatch(clock: ClockDriver, scope: ScopeContract): () =>
     return read;
 }
 
-/* ============================================================================
- * Track 4: Shared Whole-Second Managed UI Timer Broadcaster
- * ========================================================================== */
+// 多个界面共用整秒计时。
 
+/** 为多个倒计时共享一个整秒唤醒源。使用 subscribe 订阅，回到前台时按实际时钟对齐。 */
 export class SecondTicker implements SecondTickerContract {
     private readonly secondSig;
     private readonly subscribers: Array<{
@@ -199,6 +201,7 @@ export class SecondTicker implements SecondTickerContract {
     private readonly stopState: () => void;
     private disposed = false;
 
+    /** 传入宿主时钟，可用 readNowMs 选择服务器校准后的时间。 */
     constructor(
         private readonly clock: ClockDriver,
         private readonly readNowMs: () => number = () => clock.deviceNowMs(),
@@ -214,14 +217,17 @@ export class SecondTicker implements SecondTickerContract {
         });
     }
 
+    /** 当前 UTC 毫秒数除以 1000 后向下取整的信号。 */
     get second(): ReadonlySignal<number> {
         return this.secondSig;
     }
 
+    /** 当前订阅该定时器的回调数量。 */
     get subscriberCount(): number {
         return this.subscribers.length;
     }
 
+    /** 按整秒回调当前毫秒时间和整秒数。订阅随 scope 解绑，后台或没有订阅者时停止唤醒。 */
     subscribe(callback: (nowMs: number, wholeSecond: number) => void, scope: ScopeContract): () => void {
         forgeInvariant(!this.disposed, 'FORGE_TICKER_DISPOSED', 'SecondTicker is disposed');
         forgeInvariant(!scope.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot subscribe SecondTicker on disposed Scope');
@@ -287,6 +293,7 @@ export class SecondTicker implements SecondTickerContract {
         this.armNextWholeSecond(this.readNowMs());
     }
 
+    /** 停止唤醒并移除所有订阅。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

@@ -49,18 +49,29 @@ const SymmetryEnum = Enum({
 
 const SIDES = ['top', 'bottom', 'left', 'right'] as const;
 
+/** 小游戏窗口信息，额外携带实际屏幕尺寸与安全区。 */
 interface HostWindowInfo extends MiniGameMenuWindow {
+    /** 可取得的屏幕宽度。 */
     screenWidth?: number;
+    /** 可取得的屏幕高度。 */
     screenHeight?: number;
+    /** 宿主坐标系内的安全边界和可选尺寸。 */
     safeArea?: SafeRect & { width?: number; height?: number };
 }
 
+/** 获取小游戏菜单位置和旋转通知所需的宿主接口。 */
 interface MiniGameMenuHost {
+    /** 读取当前窗口的逻辑尺寸。 */
     getWindowInfo?(): MiniGameMenuWindow;
+    /** 同步读取屏幕、安全区和窗口信息。 */
     getSystemInfoSync?(): HostWindowInfo;
+    /** 读取宿主菜单按钮区的布局矩形。 */
     getMenuButtonLayout?(): SafeRect;
+    /** 获取菜单胶囊的外接矩形。 */
     getMenuButtonBoundingClientRect?(): SafeRect;
+    /** 监听设备方向变化以便重新测量。 */
     onDeviceOrientationChange?(handler: () => void): void;
+    /** 解除方向变化监听。 */
     offDeviceOrientationChange?(handler: () => void): void;
 }
 
@@ -117,22 +128,27 @@ function readEngineSafeRect(full: SafeRect): SafeRect {
     return full;
 }
 
-/**
- * Forge Next Notch & Mini-Game Right-Top Capsule Safe-Area Widget (`forge.SafeWidget`).
- * Strict 1 `@ccclass` per file for Creator 3.8 compatibility.
- */
+/** Creator 安全区适配组件，配置要避让的边、菜单胶囊及对称规则，随视口变化重新排版。 */
 @ccclass('forge.SafeWidget')
 @requireComponent([Widget, UITransform])
 @executionOrder(120)
 @disallowMultiple
 export class SafeWidget extends Component {
+    /** 通过 SafeEdge 位组合选择参与适配的边。 */
     @property({ type: EdgeBitMask }) edges: number = SafeEdge.All;
+    /** 是否为宿主菜单胶囊留出空间。 */
     @property avoidPlatformMenu = false;
+    /** 控制横屏或双轴居中时如何处理两侧安全边距。 */
     @property({ type: SymmetryEnum }) symmetry: SafeSymmetry = SafeSymmetry.None;
+    /** 开启后使用预览边距模拟安全区。 */
     @property simulate = false;
+    /** 模拟的顶部安全边距。 */
     @property({ min: 0 }) previewTop = 0;
+    /** 模拟的底部安全边距。 */
     @property({ min: 0 }) previewBottom = 0;
+    /** 模拟的左侧安全边距。 */
     @property({ min: 0 }) previewLeft = 0;
+    /** 模拟的右侧安全边距。 */
     @property({ min: 0 }) previewRight = 0;
 
     private base?: SafeInsets;
@@ -152,6 +168,7 @@ export class SafeWidget extends Component {
         this.invalidate?.();
     };
 
+    /** 开始监听布局与视口变化，应用安全区。 */
     onEnable(): void {
         const widget = this.getComponent(Widget)!;
         this.base = { top: widget.top, bottom: widget.bottom, left: widget.left, right: widget.right };
@@ -171,6 +188,7 @@ export class SafeWidget extends Component {
         this.invalidate();
     }
 
+    /** 解除视口、节点与调度监听。 */
     onDisable(): void {
         this.viewportScope?.dispose();
         this.viewportScope = undefined;
@@ -189,6 +207,7 @@ export class SafeWidget extends Component {
         this.base = undefined;
     }
 
+    /** 更新作为安全区计算起点的设计边距。 */
     setBaseOffsets(values: Partial<SafeInsets>): void {
         forgeInvariant(
             Boolean(this.base) && this.enabledInHierarchy,
@@ -205,6 +224,7 @@ export class SafeWidget extends Component {
         this.refresh();
     }
 
+    /** 按当前视口、宿主安全区与基础边距重新计算布局。 */
     refresh(): void {
         this.screenSafe = undefined;
         this.align();

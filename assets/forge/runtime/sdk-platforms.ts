@@ -9,6 +9,7 @@ import {
 import type { MiniGameSdkHost } from './minigame-host';
 import { createMiniGameSdkAdapter } from './minigame-adapter';
 
+/** 创建预览或单测用的模拟渠道。可通过 simulation 控制下一次登录或广告的结果。 */
 export function createMockSdkAdapter(): SdkAdapter {
     const simulation: SdkSimulation = { nextAd: 'skipped', failNextLogin: false };
     let clipboard = '';
@@ -42,6 +43,7 @@ export function createMockSdkAdapter(): SdkAdapter {
     };
 }
 
+/** 根据配置和实际宿主创建渠道适配器，支持预览模拟和额外登记的平台。 */
 export function createPlatformSdkAdapter(
     config: GameConfig,
     runtime: SdkRuntime,

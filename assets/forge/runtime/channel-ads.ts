@@ -3,48 +3,77 @@ import type { HttpAbortSignal } from './http';
 import { type BannerHandle, type InterstitialResult, SdkError } from './sdk-contracts';
 import type { MiniGameSdkHost } from './minigame-host';
 
-/* ============================================================================
- * Mini-Game Ads (Interstitial & Adaptive Bottom-Space Banner)
- * ========================================================================== */
+// 小游戏插屏与自适应底部空间的横幅。
 
+/** 小游戏宿主用于横幅定位的窗口数据，坐标与尺寸均使用宿主逻辑像素。 */
 export interface AdWindow {
+    /** 窗口宽度。 */
     windowWidth: number;
+    /** 窗口高度。 */
     windowHeight: number;
+    /** 可摆放广告的设备安全矩形。 */
     safeArea?: { left: number; top: number; right: number; bottom: number };
 }
 
+/** 小游戏实际创建的横幅广告，适配器用它跟踪尺寸及错误。 */
 export interface MiniGameBanner {
+    /** 横幅在宿主窗口中的位置和尺寸。 */
     style: { left: number; top: number; width: number; height?: number };
+    /** 请求显示广告并等待宿主响应。 */
     show(): Promise<void>;
+    /** 隐藏横幅以便后续复用。 */
     hide(): void | Promise<void>;
+    /** 释放平台广告实例。 */
     destroy(): void | Promise<void>;
+    /** 订阅实际广告尺寸变化。 */
     onResize(callback: (size: { width: number; height: number }) => void): void;
+    /** 解除原尺寸回调。 */
     offResize(callback: (size: { width: number; height: number }) => void): void;
+    /** 监听该横幅上报的错误。 */
     onError(callback: (error: unknown) => void): void;
+    /** 解除原错误回调。 */
     offError(callback: (error: unknown) => void): void;
 }
 
+/** 小游戏视频类广告接口，用于加载、展示及判断玩家是否完整观看。 */
 export interface MiniGameVideo {
+    /** 提前加载广告素材。 */
     load(): Promise<void>;
+    /** 请求展示，并等待宿主响应。 */
     show(): Promise<void>;
+    /** 监听关闭及可选的完整观看标志和次数。 */
     onClose(callback: (value?: { isEnded?: boolean; count?: number }) => void): void;
+    /** 解除指定的关闭回调。 */
     offClose(callback: (value?: { isEnded?: boolean; count?: number }) => void): void;
+    /** 监听渠道广告错误。 */
     onError(callback: (error: unknown) => void): void;
+    /** 解除指定的错误回调。 */
     offError(callback: (error: unknown) => void): void;
+    /** 释放宿主广告实例。 */
     destroy?(): void | Promise<void>;
 }
 
+/** 小游戏宿主提供的录屏管理器，录制结果通过事件回调返回。 */
 export interface MiniGameRecorder {
+    /** 开始录屏，可传入宿主允许的时长选项。 */
     start(options?: { duration?: number }): void;
+    /** 请求停止录制。 */
     stop(): void;
+    /** 登记宿主确认开始录屏时的回调。 */
     onStart(callback: () => void): void;
+    /** 移除对应的开始回调。 */
     offStart?(callback: () => void): void;
+    /** 登记停止回调以接收录像路径和时长。 */
     onStop(callback: (value?: { videoPath?: string; duration?: number }) => void): void;
+    /** 移除对应的停止回调。 */
     offStop?(callback: (value?: { videoPath?: string; duration?: number }) => void): void;
+    /** 登记录屏失败回调。 */
     onError(callback: (error: unknown) => void): void;
+    /** 移除对应的错误回调。 */
     offError?(callback: (error: unknown) => void): void;
 }
 
+/** 使用宿主工厂执行一次插屏展示，处理取消、关闭及错误，并回收该实例。 */
 export function createInterstitial(
     create: () => MiniGameVideo,
     signal: HttpAbortSignal,
@@ -121,6 +150,7 @@ export function createInterstitial(
     });
 }
 
+/** 根据底部可用区域、横幅尺寸和窗口安全区计算左上坐标。空间不足或要求隐藏时返回 undefined。 */
 export function bannerPosition(
     window: AdWindow,
     width: number,
@@ -145,6 +175,7 @@ export function bannerPosition(
     return { left, top };
 }
 
+/** 创建跟随窗口变化的宿主横幅句柄，通过 setBottomSpace 提供底部空间，结束时调用 dispose。 */
 export function createBanner(id: string, host: MiniGameSdkHost, now = Date.now): BannerHandle {
     interface BannerInstance {
         ad: MiniGameBanner;

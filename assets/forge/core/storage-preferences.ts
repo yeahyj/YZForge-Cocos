@@ -11,19 +11,27 @@ import { forgeInvariant } from './errors';
 import { NamespaceJournal } from './storage-journal';
 import { hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
 
+/** 普通存档的帧末调度与刷盘失败通知。 */
 export interface PersistStoreOptions {
-    /** Engine frame boundary, with a host-frame or next-task fallback for standalone callers. */
+    /** 登记一次帧末回调，合并同帧的多次写入。 */
     readonly scheduleEndOfFrame?: (flushCallback: () => void) => (() => void) | void;
+    /** 每个刷盘失败的键都会传入一次，包含 keyId 和原始错误，便于定位及重试。 */
     readonly onFlushError?: (failure: PersistFlushFailure) => void;
 }
 
+/** 普通存储中尚待刷出的改动及用于识别过期缓存的标记。 */
 interface DirtyEntry {
+    /** 对应的业务键定义。 */
     key: PersistKey<unknown>;
+    /** 等待写出的最新业务值。 */
     value: unknown;
+    /** 此次计划写入的序号。 */
     seq: number;
+    /** 登记改动时取得的缓存版本标记。 */
     token: object;
 }
 
+/** 普通偏好或进度的存储。set 可合并到帧末，切换场景或退出时可用 flush 检查写入结果。 */
 export class PersistStore implements PersistStoreContract {
     private readonly cache = new Map<string, { value: unknown; seq: number; token: object }>();
     private readonly journal: NamespaceJournal;
@@ -36,6 +44,7 @@ export class PersistStore implements PersistStoreContract {
     private disposed = false;
     private readonly scheduleEndOfFrame: (cb: () => void) => (() => void) | void;
 
+    /** 先传命名空间前缀，再传同步后端。可在第三个参数提供帧末调度及刷盘失败回调。 */
     constructor(
         private readonly prefix: string,
         private readonly backend: StorageBackend,
@@ -51,12 +60,14 @@ export class PersistStore implements PersistStoreContract {
             });
     }
 
+    /** 本命名空间及子空间等待刷盘的键数。 */
     get pendingCount(): number {
         let count = this.dirty.size;
         for (const child of this.children.values()) count += child.pendingCount;
         return count;
     }
 
+    /** 打开隔离的子命名空间，例如按玩家或功能分组。 */
     in(namespace: string): PersistStore {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
         forgeInvariant(
@@ -82,6 +93,7 @@ export class PersistStore implements PersistStoreContract {
         this.cache.set(id, { value, seq, token: this.journal.cacheToken(id) });
     }
 
+    /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
     read<T>(key: PersistKey<T>): PersistReadResult<T> {
         const pending = this.dirty.get(key.id);
         if (pending) {
@@ -98,6 +110,7 @@ export class PersistStore implements PersistStoreContract {
         return result;
     }
 
+    /** 便捷取值，普通键损坏时回退默认值，版本过新时抛错。 */
     get<T>(key: PersistKey<T>): T {
         const cached = this.dirty.get(key.id) ?? this.cached(key.id);
         if (cached !== undefined) {
@@ -118,6 +131,7 @@ export class PersistStore implements PersistStoreContract {
         return res.value;
     }
 
+    /** 立即更新内存，安排帧末刷盘。同一键可多次修改。 */
     set<T>(key: PersistKey<T>, value: T): void {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
         forgeInvariant(key.validate(value), 'FORGE_STORAGE_INVALID', `Invalid value for PersistKey "${key.id}"`);
@@ -158,6 +172,7 @@ export class PersistStore implements PersistStoreContract {
         this.cancelScheduled = typeof cancel === 'function' ? cancel : null;
     }
 
+    /** 同步刷盘并返回逐键报告，传 false 只处理当前命名空间。 */
     flush(includeDescendants = true): PersistFlushReport {
         const flushedKeys: string[] = [];
         const failures: PersistFlushFailure[] = [];
@@ -204,6 +219,7 @@ export class PersistStore implements PersistStoreContract {
         }
     }
 
+    /** 移除该键的主槽、备份与本地待写值。 */
     remove<T>(key: PersistKey<T>): void {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
         this.journal.replay(this.backend);
@@ -215,6 +231,7 @@ export class PersistStore implements PersistStoreContract {
         this.journal.invalidate(key.id);
     }
 
+    /** 先刷出当前命名空间及子空间的待写入数据，成功后释放。失败会抛出首个错误，可解决原因后重试。 */
     dispose(): void {
         if (this.disposed) return;
         const [failure] = this.flush().failures;
@@ -230,25 +247,26 @@ export class PersistStore implements PersistStoreContract {
     }
 }
 
-/**
- * Synchronous dual-slot `PersistStoreContract` adapter: flushes every mutation immediately
- * to `StorageBackend` (with `@backup/` recovery) and throws `FORGE_STORAGE_WRITE_FAILED`
- * without leaving dirty cache entries when underlying disk writes fail.
- */
+/** set 会立即刷出修改，适合需要同步落盘的普通键。读取及主备恢复行为与 PersistStore 一致。 */
 export class ImmediatePersistStore implements PersistStoreContract {
     private store: PersistStore;
 
+    /** 按顺序传入命名空间前缀和同步后端。 */
     constructor(
+        /** 此实例使用的存档命名空间前缀。 */
         readonly prefix: string,
+        /** 立即写入所使用的同步存储后端。 */
         readonly backend: StorageBackend,
     ) {
         this.store = new PersistStore(prefix, backend, { scheduleEndOfFrame: () => {} });
     }
 
+    /** 此实例目前等待写出的键数。正常的 set 调用返回时已完成刷盘。 */
     get pendingCount(): number {
         return this.store.pendingCount;
     }
 
+    /** 创建使用子前缀的独立即时存储句柄，使用方负责管理该句柄。 */
     in(namespace: string): PersistStoreContract {
         forgeInvariant(
             typeof namespace === 'string' && namespace.length > 0 && namespace.length <= 128,
@@ -258,14 +276,17 @@ export class ImmediatePersistStore implements PersistStoreContract {
         return new ImmediatePersistStore(`${this.prefix}@ns/${encodeURIComponent(namespace)}/`, this.backend);
     }
 
+    /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
     read<T>(key: PersistKey<T>) {
         return this.store.read(key);
     }
 
+    /** 便捷取值，普通键损坏时回退默认值，版本过新时抛错。 */
     get<T>(key: PersistKey<T>): T {
         return this.store.get(key);
     }
 
+    /** 同步写入并立即刷盘。磁盘写入失败会抛出首个错误，下一次读取以持久存档为准。 */
     set<T>(key: PersistKey<T>, value: T): void {
         this.store.set(key, value);
         const report = this.store.flush();
@@ -275,14 +296,17 @@ export class ImmediatePersistStore implements PersistStoreContract {
         }
     }
 
+    /** 刷出此句柄底层剩余的改动并返回逐键报告，通常 set 已在返回前完成写入。 */
     flush(includeDescendants = true): PersistFlushReport {
         return this.store.flush(includeDescendants);
     }
 
+    /** 移除该键的主槽、备份与本地待写值。 */
     remove<T>(key: PersistKey<T>): void {
         this.store.remove(key);
     }
 
+    /** 释放同步存储实例。 */
     dispose(): void {
         this.store.dispose();
     }

@@ -26,6 +26,7 @@ export { createMiniGameAudioBackend } from './minigame-audio';
 export { type NativeVoiceChannel, type NativeAudioBackendOptions, createNativeAudioBackend } from './native-audio';
 export type { AudioEngineOptions } from './audio-engine-options';
 
+/** 管理背景音乐、短音效和语音。调用 sfx 或 bgm 会立即返回票据，音频资源由引擎管理。 */
 export class AudioEngine implements AudioEngineContract {
     private readonly rootScope = new Scope('audio-engine');
     private readonly volumes: Record<'master' | AudioChannelKind, number> = {
@@ -36,22 +37,20 @@ export class AudioEngine implements AudioEngineContract {
     };
     private muted = false;
     private disposed = false;
-
     private readonly defaultMergeWindowMs: number;
     private readonly defaultMaxConcurrency: number;
     private readonly defaultMaxColdDelayMs: number;
-
     private readonly activeSfxByKey = new Map<string, Set<ActiveSfxInstance>>();
     private readonly lastTriggerByKey = new Map<string, { atMs: number; latestInstance: ActiveSfxInstance | null }>();
     private readonly suspensionHolds = new Map<number, string>();
     private nextHoldId = 0;
-
     private activeBgm: ActiveBgmState | null = null;
     private bgmSeq = 0;
     private mergedCount = 0;
     private concurrencyDroppedCount = 0;
     private readonly detachClock: () => void;
 
+    /** 注入实际播放后端、共享资源缓存和时钟，按需指定默认音效策略。 */
     constructor(private readonly opts: AudioEngineOptions) {
         this.defaultMergeWindowMs = opts.defaultMergeWindowMs ?? 35;
         this.defaultMaxConcurrency = opts.defaultMaxConcurrencyPerKey ?? 3;
@@ -71,6 +70,7 @@ export class AudioEngine implements AudioEngineContract {
         return Math.max(0, Math.min(1, this.volumes.master * this.volumes[channel] * baseVolume));
     }
 
+    /** 立即触发短音效并返回播放票据。是否需要加载可从票据状态读取。 */
     sfx(key: AssetKey<'AudioClip'>, options: AudioSfxOptions = {}): AudioPlaybackTicket {
         const owner = options.owner;
         if (this.disposed || (owner && owner.disposed)) {
@@ -266,6 +266,7 @@ export class AudioEngine implements AudioEngineContract {
         });
     }
 
+    /** 切换背景音乐，返回本次播放票据。快速切歌时只有当前请求能接管播放。 */
     bgm(key: AssetKey<'AudioClip'>, options: AudioBgmOptions = {}): AudioPlaybackTicket {
         const owner = options.owner;
         if (this.disposed || (owner && owner.disposed)) {
@@ -358,21 +359,24 @@ export class AudioEngine implements AudioEngineContract {
         prev.loadScope?.dispose();
     }
 
+    /** 停止当前背景音乐。 */
     stopBgm(): void {
         this.bgmSeq++;
         this.teardownActiveBgm();
     }
 
+    /** 设置主音量或指定通道音量，取值 0 到 1。 */
     setVolume(channel: 'master' | AudioChannelKind, volume: number): void {
         const valid = this.validateUnitVolume(volume);
         this.volumes[channel] = valid;
         this.refreshActiveVolumes();
     }
-
+    /** 读取主音量或指定通道音量。 */
     getVolume(channel: 'master' | AudioChannelKind): number {
         return this.volumes[channel];
     }
 
+    /** 切换全局静音。 */
     setMuted(muted: boolean): void {
         if (this.muted === muted) return;
         this.muted = muted;
@@ -390,6 +394,7 @@ export class AudioEngine implements AudioEngineContract {
         }
     }
 
+    /** 临时暂停音频并返回释放函数。可绑定 owner。所有暂停请求结束且返回前台后才恢复背景音乐。 */
     acquireSuspensionHold(reason: string, owner?: ScopeContract): () => void {
         forgeInvariant(
             typeof reason === 'string' && reason.length > 0,
@@ -439,10 +444,12 @@ export class AudioEngine implements AudioEngineContract {
         }
     }
 
+    /** 清理音频后端闲置上下文并返回回收数，适合响应内存告警。 */
     trimIdlePool(): number {
         return this.opts.backend.trimIdlePool();
     }
 
+    /** 查看当前曲目、音效并发、合并及暂停状态。 */
     inspect(): AudioEngineStats {
         let activeSfxCount = 0;
         for (const group of this.activeSfxByKey.values()) {
@@ -472,6 +479,7 @@ export class AudioEngine implements AudioEngineContract {
         return value;
     }
 
+    /** 停止播放、解绑时钟并释放后端资源。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

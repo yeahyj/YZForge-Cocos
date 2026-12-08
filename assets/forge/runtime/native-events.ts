@@ -1,27 +1,27 @@
 import type { BackRouteAction, ClockDriver, Disposable, ScopeContract, UIManagerContract } from '../contracts';
 import { forgeInvariant } from '../core/errors';
 
-/* ============================================================================
- * 1. Android Physical Back Router (`KeyCode.MOBILE_BACK` -> 4-Layer UI Stack)
- *    Priority:
- *    1) Active `loading` (or blocking `guide`) Overlay -> intercept & block
- *    2) Top `popup` -> close top popup (or ignore if already closing/preparing)
- *    3) Secondary `page` (`pages.length > 1`) -> pop secondary page
- *    4) Root scene / root page -> channel exit confirmation
- * ========================================================================== */
+// 系统返回键先检查拦截输入的覆盖层，再处理弹窗和非根页面，最后进入渠道退出确认。
 
+/** 将 Android 返回键接到 UI 栈和渠道退出流程。 */
 export interface AndroidBackRouterOptions<TNode = unknown> {
+    /** 用于判断层级并关闭顶层窗口的管理器。 */
     readonly ui: UIManagerContract<TNode>;
+    /** 已到可退出位置时调用的渠道退出确认逻辑。 */
     readonly onChannelExitConfirm: () => void | Promise<boolean | void>;
+    /** 引导覆盖层显示时是否拦截系统返回。 */
     readonly blockDuringGuide?: boolean;
 }
 
+/** 根据界面层级处理物理返回键，报告本次关闭了什么或为何拦截。 */
 export class AndroidBackRouter<TNode = unknown> implements Disposable {
     private handling = false;
     private disposed = false;
 
+    /** 指定界面管理器与最终退出确认回调。 */
     constructor(private readonly opts: AndroidBackRouterOptions<TNode>) {}
 
+    /** 处理一次返回键，检查覆盖层、弹窗和页面，再决定是否触发退出确认。 */
     async dispatchBackKey(): Promise<BackRouteAction> {
         if (this.disposed) return 'ignored-closing';
         if (this.handling) return 'ignored-closing';
@@ -70,47 +70,59 @@ export class AndroidBackRouter<TNode = unknown> implements Disposable {
         }
     }
 
+    /** 停用返回键路由。 */
     dispose(): void {
         this.disposed = true;
     }
 }
 
-/* ============================================================================
- * 2. Android JNI / iOS Native Ordered Event Bridge
- *    - Buffers raw native events in strict arrival sequence
- *    - ONLY waits for foreground recovery if `clock.background === true` at arrival!
- *      When already in foreground (`!clock.background`), delivers on the very next
- *      safe business frame (`scheduleNextSafeFrame`) so callbacks NEVER stall waiting
- *      for a non-existent future `EVENT_SHOW`!
- * ========================================================================== */
+// 原生事件按接收顺序排队，前台时在下一个安全帧派发，后台收到的事件等恢复前台再派发。
 
+/** 原生侧发给脚本的事件包。 */
 export interface NativeBridgeEnvelope<TPayload = unknown> {
+    /** 供监听方订阅的事件名称。 */
     readonly type: string;
+    /** 交给业务的事件数据。 */
     readonly payload: TPayload;
+    /** 可选稳定标识，用于过滤重复投递。 */
     readonly eventId?: string;
+    /** 可选的原生事件序号。 */
     readonly nativeSeq?: number;
 }
 
+/** 已进入脚本安全帧的原生事件及其投递信息。 */
 export interface DeliveredNativeEvent<TPayload = unknown> extends NativeBridgeEnvelope<TPayload> {
+    /** 事件桥在接收时分配的顺序号。 */
     readonly bridgeSeq: number;
+    /** 接收时应用是否处于后台。 */
     readonly receivedWhileBackground: boolean;
+    /** 实际派发给脚本的时刻，单位毫秒。 */
     readonly deliveredAtMs: number;
 }
 
+/** 配置事件派发时机、去重历史和错误处理。 */
 export interface NativeOrderedEventBridgeOptions {
+    /** 用于检测前后台并记录投递时间的时钟。 */
     readonly clock: ClockDriver;
-    /** Schedules delivery on the next safe engine update frame (uses a new task outside the engine). */
+    /** 安排下一安全帧派发并返回取消函数。 */
     readonly scheduleNextSafeFrame?: (cb: () => void) => () => void;
+    /** 最多保留的去重记录数。 */
     readonly maxDedupHistory?: number;
+    /** 监听函数出错时接收异常及对应事件。 */
     readonly onError?: (error: unknown, event: DeliveredNativeEvent) => void;
 }
 
+/** 已接收但尚未派发给脚本监听器的原生事件。 */
 interface QueuedNativeRecord {
+    /** 通过解析的原始事件包。 */
     readonly envelope: NativeBridgeEnvelope;
+    /** 本地接收顺序编号。 */
     readonly bridgeSeq: number;
+    /** 收到此事件时应用是否在后台。 */
     readonly receivedWhileBackground: boolean;
 }
 
+/** 暂存来自原生层的事件，回到前台后在安全帧有序派发。 */
 export class NativeOrderedEventBridge implements Disposable {
     private readonly queue: QueuedNativeRecord[] = [];
     private readonly listeners = new Map<string, Set<(event: DeliveredNativeEvent) => void>>();
@@ -127,6 +139,7 @@ export class NativeOrderedEventBridge implements Disposable {
     private flushing = false;
     private disposed = false;
 
+    /** 传入时钟，可替换安全帧调度和错误处理。 */
     constructor(private readonly opts: NativeOrderedEventBridgeOptions) {
         this.maxDedupHistory = Math.max(32, opts.maxDedupHistory ?? 256);
         this.scheduleFrame =
@@ -144,10 +157,12 @@ export class NativeOrderedEventBridge implements Disposable {
         });
     }
 
+    /** 尚未交给监听方的事件数。 */
     get pendingCount(): number {
         return this.queue.length;
     }
 
+    /** 按事件类型注册监听，返回解绑函数，可绑定作用域。 */
     on<TPayload = unknown>(
         type: string,
         handler: (event: DeliveredNativeEvent<TPayload>) => void,
@@ -187,10 +202,7 @@ export class NativeOrderedEventBridge implements Disposable {
         return off;
     }
 
-    /**
-     * Entry point called from Android `CocosJavascriptJavaBridge.evalString` / iOS ObjC bridge.
-     * Accepts either a serialized JSON string or a structured `NativeBridgeEnvelope`.
-     */
+    /** 接收 JSON 文本或事件对象，返回是否成功加入待派发队列。 */
     postFromNative(rawInput: string | NativeBridgeEnvelope): boolean {
         if (this.disposed) return false;
         let parsed: NativeBridgeEnvelope;
@@ -300,6 +312,7 @@ export class NativeOrderedEventBridge implements Disposable {
         }
     }
 
+    /** 停止派发并清理队列、订阅和调度。 */
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;

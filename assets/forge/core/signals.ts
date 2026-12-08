@@ -39,12 +39,11 @@ import {
 } from './signal-dependencies';
 export { untracked } from './signal-dependencies';
 
-/** Each tracking pass reuses linked dependencies and prunes stale conditional branches. */
+// 每轮计算复用已有依赖，并移除本轮未读取的条件分支。
 const STATE_CLEAN = 0;
 const STATE_MAYBE_DIRTY = 1;
 const STATE_DIRTY = 2;
 const MAX_FLUSH_ITERATIONS = 1000;
-
 let batchDepth = 0;
 let writeVersion = 0;
 let flushing = false;
@@ -99,30 +98,27 @@ function flushEffects(): void {
     }
 }
 
+/** 可写信号的内部存储。区分追踪读取、普通读取及事务中的暂存写入。 */
 class SignalNode<T> implements ProducerNode {
     version = 0;
     firstSub: DepLink | null = null;
     lastSub: DepLink | null = null;
     private value: T;
     private readonly equals: (a: T, b: T) => boolean;
-
     constructor(initial: T, options?: SignalOptions<T>) {
         assertSyncValue(initial, 'signal(initial)');
         this.value = initial;
         this.equals = options?.equals ?? Object.is;
     }
-
     refresh(): void {
         /* Root signal is always up to date. */
     }
-
     read(): T {
         if (activeConsumer !== null) {
             linkProducerToConsumer(this, activeConsumer);
         }
         return this.peek();
     }
-
     peek(): T {
         return readSignalDraft(this, this.value);
     }
@@ -145,6 +141,7 @@ class SignalNode<T> implements ProducerNode {
     }
 }
 
+/** 派生信号的内部节点。下游有人观察时订阅变化，空闲时按上游版本延迟校验。 */
 class ComputedNode<T> implements ProducerNode, ConsumerNode {
     readonly kind = 'computed' as const;
     version = 0;
@@ -155,7 +152,6 @@ class ComputedNode<T> implements ProducerNode, ConsumerNode {
     lastDep: DepLink | null = null;
     nextDepToReuse: DepLink | null = null;
     trackingPass = 0;
-
     private value!: T;
     private hasValue = false;
     private computing = false;
@@ -170,7 +166,6 @@ class ComputedNode<T> implements ProducerNode, ConsumerNode {
         assertSyncFunction(compute, 'computed');
         this.equals = options?.equals ?? Object.is;
     }
-
     get trackingSubscribers(): boolean {
         return this.firstSub !== null;
     }
@@ -262,6 +257,7 @@ class ComputedNode<T> implements ProducerNode, ConsumerNode {
     }
 }
 
+/** 副作用在依赖图与调度队列中的节点，负责执行、清理和解除订阅。 */
 class EffectNode implements ConsumerNode, EffectHandle {
     readonly kind = 'effect' as const;
     state = STATE_DIRTY;
@@ -270,7 +266,6 @@ class EffectNode implements ConsumerNode, EffectHandle {
     nextDepToReuse: DepLink | null = null;
     trackingPass = 0;
     queued = false;
-
     private _active = true;
     private running = false;
     private cleanups: EffectCleanup[] = [];
@@ -287,11 +282,9 @@ class EffectNode implements ConsumerNode, EffectHandle {
             });
         }
     }
-
     get active(): boolean {
         return this._active;
     }
-
     get trackingSubscribers(): boolean {
         return this._active;
     }
@@ -415,6 +408,7 @@ function attachReadonlyMethods<T>(reader: () => T, peeker: () => T, getVersion: 
     return fn;
 }
 
+/** 创建可写状态。用 state() 追踪读取、state.peek() 只取当前值、state.set(value) 修改，Store 对外可只暴露只读信号。 */
 export function signal<T>(initial: NotPromise<T>, options?: SignalOptions<T>): Signal<T> {
     const node = new SignalNode<T>(initial, options);
     const base = attachReadonlyMethods(
@@ -443,6 +437,7 @@ export function signal<T>(initial: NotPromise<T>, options?: SignalOptions<T>): S
     return base;
 }
 
+/** 创建按需计算的只读信号。例如 `const canBuy = computed(() => gold() >= 50)`，更新金币后读取 `canBuy()` 即可得到新的购买资格。 */
 export function computed<T>(compute: SyncFn<T>, options?: SignalOptions<T>): Computed<T> {
     const node = new ComputedNode<T>(compute, options);
     const base = attachReadonlyMethods(
@@ -458,6 +453,7 @@ export function computed<T>(compute: SyncFn<T>, options?: SignalOptions<T>): Com
     return base;
 }
 
+/** 同步运行一次回调，之后在所读取的信号变化时重新运行。作用域或句柄释放时停止。事务内创建的副作用在提交后才启动。 */
 export function effect<R extends void | EffectCleanup = void>(
     fn: EffectFn<R> & ((onCleanup: EffectCleanupRegistrar) => R & DisallowAsyncEffectReturn<R>),
     scope?: ScopeContract,
@@ -479,6 +475,7 @@ export function effect<R extends void | EffectCleanup = void>(
     return node;
 }
 
+/** 将多次同步信号写入合并，在最外层回调结束后统一通知订阅方。返回回调的结果。 */
 export function batch<R>(fn: SyncFn<R>): R {
     assertSyncFunction(fn, 'batch');
     batchDepth++;

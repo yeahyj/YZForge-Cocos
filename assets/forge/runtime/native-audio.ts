@@ -1,33 +1,46 @@
 import type { AudioBackendDriver, AudioBackendStartInput, BackendVoiceHandle } from './audio-backend';
 
-/* ============================================================================
- * 2. APK / iOS Native Voice Pool Backend
- *    - Pre-allocated / pooled native voice channels (`maxVoices`)
- *    - Priority-aware SFX voice stealing (never steals dedicated BGM slot!)
- * ========================================================================== */
+// 原生音效复用固定数量的声部，并按优先级决定抢占。背景音乐持有独立声部。
 
+/** 原生音频后端中的一个独立声部，可包装 Creator AudioSource。 */
 export interface NativeVoiceChannel {
+    /** 播放素材，传循环标志、最终音量和自然结束回调。 */
     play(clipAsset: unknown, loop: boolean, volume: number, onEnded: () => void): void;
+    /** 更新这个声部音量。 */
     setVolume(volume: number): void;
+    /** 暂停并保留播放位置。 */
     pause(): void;
+    /** 恢复暂停的声部。 */
     resume(): void;
+    /** 停止当前素材。 */
     stop(): void;
+    /** 销毁底层声部对象。 */
     destroy?(): void;
 }
 
+/** 为原生背景音乐和音效池提供声部工厂与容量。 */
 export interface NativeAudioBackendOptions {
+    /** 按背景音乐或音效角色和索引创建独立播放通道。 */
     readonly createChannel: (role: 'bgm' | 'sfx', index: number) => NativeVoiceChannel;
+    /** 同时可用的音效声部上限，默认 16。 */
     readonly maxSfxVoices?: number;
+    /** 初始化时预建的音效声部数，默认 4，受上限约束。 */
     readonly warmupVoices?: number;
 }
 
+/** 一个原生音效声部的并发竞争状态。 */
 interface ActiveNativeSfxSlot {
+    /** 分配的实际声部。 */
     readonly channel: NativeVoiceChannel;
+    /** 当前播放请求的优先级。 */
     priority: number;
+    /** 本次使用开始的顺序号，供并发满时选择声部。 */
     startedSeq: number;
+    /** 抢占此声部前结束原播放的回调。 */
     evict: () => void;
 }
 
+/** 创建含独立背景音乐通道与可复用音效池的原生音频后端。 */
 export function createNativeAudioBackend(options: NativeAudioBackendOptions): AudioBackendDriver {
     const maxSfxVoices = Math.max(1, options.maxSfxVoices ?? 16);
     const warmup = Math.min(maxSfxVoices, Math.max(0, options.warmupVoices ?? 4));
