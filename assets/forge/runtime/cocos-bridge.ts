@@ -26,7 +26,7 @@ import {
 } from 'cc';
 import type { ManagedViewInstance, ScopeContract, ViewSessionHandle } from '../contracts';
 import { SystemClockDriver } from '../core/clock';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
 import { onCocosFrame, onceCocosFrame } from './cocos-frame';
 import { ForgeComponent } from './forge-component';
 import type { NodeHostAdapter } from './node-host';
@@ -97,7 +97,10 @@ export function assignWindowSortingOnce(rootNode: Node, baseOrder: number): void
  * scoped per-frame ticks, and lazy typed view bindings.
  */
 @ccclass('forge.ForgeView')
-export class ForgeView<P = void, R = void> extends ForgeComponent implements ManagedViewInstance<P, R, Node> {
+export class ForgeView<P = void, R = void, Data = unknown>
+    extends ForgeComponent
+    implements ManagedViewInstance<P, R, Node, Data>
+{
     @property({ type: Node, tooltip: 'Authored node used for transition scale and opacity.' })
     protected forgePanel: Node | null = null;
     @property({ type: Node, tooltip: 'Container for viewport and safe-area layout.' })
@@ -136,7 +139,7 @@ export class ForgeView<P = void, R = void> extends ForgeComponent implements Man
         return component;
     }
 
-    onMount(session: ViewSessionHandle<P, R>): void {
+    onMount(session: ViewSessionHandle<P, R>, data: Data): void {
         this.session = session;
         session.scope.onDispose(() => {
             this.boundNodes.clear();
@@ -150,10 +153,11 @@ export class ForgeView<P = void, R = void> extends ForgeComponent implements Man
             };
             onCocosFrame('update', tick, session.scope);
         }
-        this.onBind(session);
+        assertSyncFunction(this.onBind, 'ForgeView.onBind');
+        assertSyncValue(this.onBind(session, data), 'ForgeView.onBind');
     }
 
-    protected onBind(_session: ViewSessionHandle<P, R>): void {
+    protected onBind(_session: ViewSessionHandle<P, R>, _data: Data): void {
         /* Overridden by concrete Page / Popup / Overlay classes */
     }
 
@@ -342,15 +346,14 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
                 }
             };
         },
-        onDrag: (node, handler) => {
-            // When an ancestor `cc.ScrollView` already drives `content` transforms on touch/wheel,
-            // avoid double-applying drag deltas — `onPositionChanged` receives ScrollView movement synchronously.
-            const hasNativeScrollView = Boolean(
-                node.getComponent(ScrollView)?.enabled || node.parent?.getComponent(ScrollView)?.enabled,
-            );
-            if (hasNativeScrollView) {
-                return () => {};
+        ownsScroll: (node, content) => {
+            for (let cursor: Node | null = node; cursor; cursor = cursor.parent) {
+                const scroll = cursor.getComponent(ScrollView);
+                if (scroll?.enabledInHierarchy && scroll.content === content) return true;
             }
+            return false;
+        },
+        onDrag: (node, handler) => {
             const onTouchMove = (event: EventTouch) => {
                 const delta = event.getUIDelta();
                 handler(delta.x, delta.y);

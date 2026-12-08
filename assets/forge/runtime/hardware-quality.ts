@@ -199,7 +199,11 @@ export class QualityManager implements Disposable {
         if (this.sampleCount === 0) {
             return Object.freeze({ p50Ms: 0, p95Ms: 0, p99Ms: 0 });
         }
-        const sorted = Array.from(this.samples.subarray(0, this.sampleCount)).sort((a, b) => a - b);
+        const start = (this.sampleWrite + this.windowSize - this.sampleCount) % this.windowSize;
+        const sorted = Array.from(
+            { length: this.sampleCount },
+            (_, index) => this.samples[(start + index) % this.windowSize],
+        ).sort((a, b) => a - b);
         const at = (q: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
         return Object.freeze({
             p50Ms: at(0.5),

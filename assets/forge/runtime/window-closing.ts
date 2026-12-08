@@ -42,7 +42,7 @@ export async function closeTop<TNode extends RuntimeNode>(
         if (targetLayer === 'popup') return false;
     }
 
-    if (cancelPreparing('page')) return true;
+    if ((stack.pageStack.length > 0 || targetLayer === 'page') && cancelPreparing('page')) return true;
     if (stack.pageStack.length > 1 || targetLayer === 'page') {
         const topPage = stack.pageStack[stack.pageStack.length - 1];
         if (topPage) {
@@ -146,12 +146,14 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
             !stack.disposed &&
             !forceImmediate &&
             record.settledResult?.status !== 'failed' &&
+            stack.descriptors.get(id) === record.registration &&
             record.cachePolicy === 'keepOne' &&
             !host.isDestroyed(record.node)
         ) {
             attempt(() => {
                 host.removeFromParent(record.node);
                 record.view.onResetForPool?.();
+                if (stack.disposed || stack.descriptors.get(id) !== record.registration) return;
                 const previous = stack.idlePool.get(id);
                 if (previous) {
                     stack.idlePool.delete(id);
@@ -161,7 +163,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
                         previous.shellScope.dispose();
                     }
                 }
-                if (stack.disposed) return;
+                if (stack.disposed || stack.descriptors.get(id) !== record.registration) return;
                 stack.idlePool.set(id, {
                     viewId: id,
                     node: record.node,

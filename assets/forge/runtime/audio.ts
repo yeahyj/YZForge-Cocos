@@ -316,6 +316,7 @@ export class AudioEngine implements AudioEngineContract {
             })
             .catch(() => {
                 if (!loadScope.disposed) loadScope.dispose();
+                if (this.activeBgm === state) this.teardownActiveBgm();
             });
 
         return Object.freeze({ status: 'loading', keyId: key.id, stop: stopThisBgm });

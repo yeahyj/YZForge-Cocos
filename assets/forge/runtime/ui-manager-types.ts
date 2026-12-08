@@ -18,8 +18,13 @@ export interface PooledViewEntry<TNode extends RuntimeNode> {
     generation: number;
 }
 
+export interface ViewRegistration<TNode> {
+    readonly descriptor: ViewDescriptor<unknown, unknown, UILayer, TNode>;
+}
+
 export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
     readonly instanceId: number;
+    readonly registration: ViewRegistration<TNode>;
     readonly generation: number;
     readonly descriptor: ViewDescriptor<P, R, UILayer, TNode>;
     readonly node: TNode;

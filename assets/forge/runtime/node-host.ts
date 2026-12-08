@@ -37,6 +37,7 @@ export interface NodeHostAdapter<TNode extends RuntimeNode = RuntimeNode> {
     setLabelText(node: TNode, text: string): void;
     setSpriteAsset(node: TNode, spriteAsset: unknown): void;
     onClick(node: TNode, handler: () => void): () => void;
+    ownsScroll?(viewport: TNode, content: TNode): boolean;
     onDrag?(node: TNode, handler: (deltaX: number, deltaY: number) => void): () => void;
 
     /** Synchronous listener fired immediately when `node`'s local position changes (e.g. ScrollView Content). */
@@ -72,6 +73,7 @@ export type VirtualListHost<TNode extends RuntimeNode> = Pick<
     | 'setSize'
     | 'getPosition'
     | 'setPosition'
+    | 'ownsScroll'
     | 'onPositionChanged'
     | 'onDrag'
 >;

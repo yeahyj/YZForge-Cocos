@@ -257,15 +257,58 @@ it('keeps timed-out ads exclusive until the native presentation ends', async () 
     ads.dispose();
 });
 
+it('holds audio and the fullscreen slot after closing a page and aborts a shown ad when the SDK is disposed', async () => {
+    const owner = new Scope('offer');
+    let holds = 0,
+        aborts = 0,
+        dismiss!: () => void;
+    const physical = new Promise<void>((resolve) => {
+        dismiss = resolve;
+    });
+    const ads = new RewardedAdController({
+        clock: new SystemClockDriver(false),
+        audio: {
+            acquireSuspensionHold() {
+                holds++;
+                return () => {
+                    holds--;
+                };
+            },
+        },
+        driver: {
+            isAvailable: () => true,
+            waitForDismissal: () => physical,
+            loadAndShow(_id, callbacks) {
+                callbacks.onShown();
+                return () => {
+                    aborts++;
+                };
+            },
+        },
+    });
+    const shown = ads.show('shop', owner);
+    owner.dispose();
+    assert.equal((await shown).reason, 'owner-disposed');
+    assert.deepEqual([holds, aborts], [1, 0]);
+    assert.equal((await ads.show('another')).status, 'busy');
+    dismiss();
+    await physical;
+    assert.deepEqual([holds, aborts], [0, 0]);
+    const second = ads.show('another');
+    ads.dispose();
+    assert.equal((await second).reason, 'disposed');
+    assert.deepEqual([holds, aborts], [0, 1]);
+});
+
 it('connects an independent cashier through GameSdk and reuses the same verification and wallet logic', async () => {
     const owner = new Scope('platform');
-    const sdk = new GameSdk(
-        standaloneGameConfig,
-        { platform: 'web', preview: false },
+    const sdk = new GameSdk({
+        config: standaloneGameConfig,
+        runtime: { platform: 'web', preview: false },
         owner,
-        { id: 'test-adapter' },
-        { clock: new SystemClockDriver(false) },
-    );
+        adapter: { id: 'test-adapter' },
+        clock: new SystemClockDriver(false),
+    });
     await sdk.initialize();
     const journal = createJournal('custom:');
     const store = journal.openLedger({

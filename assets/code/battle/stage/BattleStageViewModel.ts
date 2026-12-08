@@ -52,8 +52,7 @@ export class BattleStageViewModel {
             harvestedFruit,
             earnedGold: harvestedFruit * this.sim.goldPerFruit,
         };
-        this.settleBattle(result);
-        this.settled = result;
-        return result;
+        this.settled = { ...result, settlement: this.settleBattle(result) };
+        return this.settled;
     }
 }

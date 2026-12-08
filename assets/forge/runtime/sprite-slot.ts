@@ -11,6 +11,8 @@ import type { NodeHostAdapter, NodePoolHost, RuntimeNode } from './node-host';
 export class SpriteSlotBinder<TNode extends RuntimeNode = RuntimeNode> implements Disposable {
     private generation = 0;
     private requestScope: ScopeContract | null = null;
+    private boundKey?: AssetKey;
+    private boundOwner?: ScopeContract;
     private disposed = false;
 
     constructor(
@@ -24,44 +26,85 @@ export class SpriteSlotBinder<TNode extends RuntimeNode = RuntimeNode> implement
         return this.generation;
     }
 
-    /**
-     * Binds `key` onto `targetNode`:
-     * - Warm hit (`acquireSync`): applies sprite in 0 microtasks with zero placeholder flicker!
-     * - Cold async load: immediately shows `placeholderAsset`, cancels any prior slot request,
-     *   and verifies BOTH `!scope.disposed` AND `generation === currentGen` before applying!
-     */
+    /** A warm lease replaces its predecessor immediately. Late loads belong to the current request and node. */
     bind(key: AssetKey | null, owner: ScopeContract): void {
         forgeInvariant(!this.disposed, 'FORGE_SPRITE_SLOT_DISPOSED', 'SpriteSlotBinder is disposed');
-        this.clear();
-        if (!key) return;
-        const req = owner.child(`sprite:${key.id}:g${this.generation}`);
+        if (!key || this.host.isDestroyed(this.targetNode)) {
+            this.clear();
+            return;
+        }
+        if (
+            this.boundKey?.id === key.id &&
+            this.boundKey.bundle === key.bundle &&
+            this.boundKey.path === key.path &&
+            this.boundKey.type === key.type &&
+            this.boundOwner === owner &&
+            this.requestScope &&
+            !this.requestScope.disposed
+        )
+            return;
+        const req = owner.child(`sprite:${key.id}:g${++this.generation}`);
+        let warm: AssetLease | undefined;
+        try {
+            warm = this.cache.acquireSync(key, req);
+        } catch (error) {
+            req.dispose();
+            throw error;
+        }
+        const previous = this.requestScope;
         this.requestScope = req;
+        this.boundKey = key;
+        this.boundOwner = owner;
+        const detach = () => {
+            if (this.requestScope !== req) return;
+            this.requestScope = null;
+            this.boundOwner = undefined;
+            this.boundKey = undefined;
+            if (!this.host.isDestroyed(this.targetNode))
+                this.host.setSpriteAsset(this.targetNode, this.placeholderAsset);
+        };
+        const cancelPending = req.onDispose(detach);
         const attach = (lease: AssetLease) => {
             if (req.disposed || this.requestScope !== req) return;
+            if (this.host.isDestroyed(this.targetNode)) {
+                req.dispose();
+                return;
+            }
+            // Register after the lease, before touching the host. Even a failing setter detaches before release.
+            cancelPending();
+            req.onDispose(detach);
             this.host.setSpriteAsset(this.targetNode, lease.asset);
-            // Registered after the lease, so LIFO cleanup detaches the frame before decRef.
-            req.onDispose(() => {
-                if (this.requestScope === req) {
-                    this.requestScope = null;
-                    if (!this.host.isDestroyed(this.targetNode))
-                        this.host.setSpriteAsset(this.targetNode, this.placeholderAsset);
-                }
-            });
         };
-        const warm = this.cache.acquireSync(key, req);
-        if (warm) attach(warm);
-        else
-            void this.cache.acquire(key, req).then(attach, () => {
-                /* Keep placeholder until the next bind. */
-            });
+        try {
+            if (warm) attach(warm);
+            else {
+                this.host.setSpriteAsset(this.targetNode, this.placeholderAsset);
+                void this.cache
+                    .acquire(key, req)
+                    .then(attach)
+                    .catch((error: unknown) => {
+                        if (req.disposed) return;
+                        console.error('[Forge] Sprite binding failed', key.id, error);
+                        try {
+                            req.dispose();
+                        } catch (cleanupError) {
+                            console.error('[Forge] Sprite cleanup failed', key.id, cleanupError);
+                        }
+                    });
+            }
+        } catch (error) {
+            req.dispose();
+            throw error;
+        } finally {
+            previous?.dispose();
+        }
     }
 
     clear(): void {
         this.generation++;
-        if (!this.host.isDestroyed(this.targetNode)) this.host.setSpriteAsset(this.targetNode, this.placeholderAsset);
-        const req = this.requestScope;
-        this.requestScope = null;
-        req?.dispose();
+        if (this.requestScope) this.requestScope.dispose();
+        else if (!this.host.isDestroyed(this.targetNode))
+            this.host.setSpriteAsset(this.targetNode, this.placeholderAsset);
     }
 
     dispose(): void {

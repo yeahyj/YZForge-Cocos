@@ -8,13 +8,17 @@ export interface BattleStageParams {
     readonly runId: number;
 }
 
-export interface BattleStageResult {
+export interface BattleReward {
     readonly runId: number;
     readonly earnedGold: number;
     readonly harvestedFruit: number;
 }
 
-export type SettleBattle = (result: BattleStageResult) => void;
+export type BattleSettlement = 'credited' | 'already-credited' | 'pending-recovery' | 'no-reward';
+export interface BattleStageResult extends BattleReward {
+    readonly settlement: BattleSettlement;
+}
+export type SettleBattle = (reward: BattleReward) => BattleSettlement;
 
 export const BattleStagePageKey = defineViewKey<BattleStageParams, BattleStageResult, 'page'>(
     'battle.stage-page',

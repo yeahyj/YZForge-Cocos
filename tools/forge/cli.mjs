@@ -14,7 +14,7 @@ import { createCliReport, createDiagnostic, toPosixPath } from './diagnostics.mj
 import { formatWithPrettier } from './format.mjs';
 import { auditGameBindings } from './game-bindings.mjs';
 import { compileLuban, setupLubanToolchain } from './luban.mjs';
-import { createSourceWorkspace } from './module-resolution.mjs';
+import { createSourceWorkspace, mirrorMissingAliases } from './module-resolution.mjs';
 import { auditSourceLimits } from './source-limits.mjs';
 import { compileViewBindings } from './view-bindings.mjs';
 
@@ -28,7 +28,9 @@ const auditFlags = {
     ...Object.fromEntries(budgetKeys.map((key) => [key, stringOption])),
 };
 const commandOptions = {
-    check: auditFlags,
+    check: { ...auditFlags, fix: switchOption },
+    explain: {},
+    'ui-scaffold': {},
     config: checkOptions,
     luban: checkOptions,
     'luban-setup': {},
@@ -105,7 +107,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
         ]);
     }
     const invalidFlag = Object.keys(flags).find((key) => !Object.hasOwn(commandOptions[command], key));
-    if (invalidFlag || extra.length) {
+    if (invalidFlag || (['explain', 'ui-scaffold'].includes(command) ? extra.length !== 1 : extra.length)) {
         const unexpected = invalidFlag ? '--' + invalidFlag : extra[0];
         return createCliReport(command, [
             createDiagnostic('FORGE_CLI_ARGS', `Unexpected argument "${unexpected}" for ${command}.`),
@@ -192,6 +194,19 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
         });
     }
 
+    if (command === 'ui-scaffold') {
+        const { scaffoldView } = await import('./ui-scaffold.mjs');
+        return scaffoldView(root, project, extra[0]);
+    }
+
+    if (command === 'explain') {
+        const result = await auditGameBindings(root, project.gameBindings, undefined, project.layout);
+        const view = result.declarations.get(extra[0]);
+        const issues = [...result.diagnostics];
+        if (!view) issues.push(createDiagnostic('FORGE_VIEW_UNKNOWN', 'Unknown view ' + extra[0]));
+        return createCliReport(command, issues, { view });
+    }
+
     if (command === 'bind') {
         const result = await compileViewBindings(root, project.gameBindings, { write: !flags.check });
         return createCliReport(command, result.diagnostics, result.summary);
@@ -233,6 +248,10 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
 
     if (command === 'check') {
+        if (flags.fix) {
+            await mirrorMissingAliases(root);
+            await compileViewBindings(root, project.gameBindings, { write: true });
+        }
         const workspace = createSourceWorkspace();
         const diagnostics = [];
         const result = await auditForgeProject(root, { ...auditOptions, workspace });
@@ -243,7 +262,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             : undefined;
         const [luban, ui, limits, extra] = await Promise.all([
             compileLuban(root, project.luban, { write: false }),
-            auditGameBindings(root, project.gameBindings, workspace),
+            auditGameBindings(root, project.gameBindings, workspace, project.layout),
             auditSourceLimits(root, workspace),
             plugin?.check?.(root),
         ]);

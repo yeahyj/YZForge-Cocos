@@ -161,33 +161,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         });
     }
 
-    defineLeaf(key: RedDotKey, initialCount = 0, owner?: ScopeContract): Disposable {
-        const validCount = normalizeCount(initialCount);
-        const slot = this.assertAvailableForRegistration(key, owner);
-
-        batch(() => {
-            slot.kind = 'leaf';
-            slot.leafSignal.set(validCount);
-            slot.activeFlag.set(true);
-        });
-
-        let released = false;
-        const release = () => {
-            if (released) return;
-            released = true;
-            this.resetSlot(slot);
-        };
-        if (owner) {
-            slot.detachRegistration = owner.onDispose(release);
-        }
-        return Object.freeze({ dispose: release });
-    }
-
-    bindSignal(key: RedDotKey, source: ReadonlySignal<number | boolean>, owner?: ScopeContract): Disposable {
-        const slot = this.assertAvailableForRegistration(key, owner);
-        slot.kind = 'signal';
-        slot.source = source;
-        slot.activeFlag.set(true);
+    private registerSlot(slot: RedDotSlot, owner: ScopeContract | undefined, configure: () => void): Disposable {
         let released = false;
         const release = () => {
             if (released) return;
@@ -195,7 +169,33 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             this.resetSlot(slot);
         };
         slot.detachRegistration = (owner ?? this.rootScope).onDispose(release);
+        try {
+            batch(() => {
+                configure();
+                slot.activeFlag.set(true);
+            });
+        } catch (error) {
+            release();
+            throw error;
+        }
         return Object.freeze({ dispose: release });
+    }
+
+    defineLeaf(key: RedDotKey, initialCount = 0, owner?: ScopeContract): Disposable {
+        const count = normalizeCount(initialCount);
+        const slot = this.assertAvailableForRegistration(key, owner);
+        return this.registerSlot(slot, owner, () => {
+            slot.kind = 'leaf';
+            slot.leafSignal.set(count);
+        });
+    }
+
+    bindSignal(key: RedDotKey, source: ReadonlySignal<number | boolean>, owner?: ScopeContract): Disposable {
+        const slot = this.assertAvailableForRegistration(key, owner);
+        return this.registerSlot(slot, owner, () => {
+            slot.kind = 'signal';
+            slot.source = source;
+        });
     }
 
     defineGroup(
@@ -226,23 +226,11 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             this.ensureSlot(cid);
         }
 
-        batch(() => {
+        return this.registerSlot(slot, owner, () => {
             slot.kind = 'group';
             slot.childIds = childIds;
             slot.aggregator = mode;
-            slot.activeFlag.set(true);
         });
-
-        let released = false;
-        const release = () => {
-            if (released) return;
-            released = true;
-            this.resetSlot(slot);
-        };
-        if (owner) {
-            slot.detachRegistration = owner.onDispose(release);
-        }
-        return Object.freeze({ dispose: release });
     }
 
     setCount(key: RedDotKey, count: number): void {
@@ -280,29 +268,31 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         const sig = this.signalOf(key);
         const display = options.display ?? (options.labelNode ? 'count' : 'dot');
         const maxDisplay = Math.max(1, options.maxDisplayCount ?? 99);
-        const bindScope = owner.child(`reddot-ui:${key.id}`);
+        const bindScope = this.rootScope.child(`reddot-ui:${key.id}`);
+        bindScope.onDispose(owner.onDispose(() => bindScope.dispose()));
 
-        const fx = effect(() => {
-            const count = sig();
-            if (host.isDestroyed(badgeNode)) return;
-            if (count <= 0) {
-                host.setActive(badgeNode, false);
-                return;
-            }
-            host.setActive(badgeNode, true);
-            if (display === 'count') {
-                const text = count > maxDisplay ? `${maxDisplay}+` : String(count);
-                const targetLabel = options.labelNode ?? badgeNode;
-                if (!host.isDestroyed(targetLabel)) {
-                    host.setLabelText(targetLabel, text);
+        try {
+            effect(() => {
+                const count = sig();
+                if (host.isDestroyed(badgeNode)) return;
+                if (count <= 0) {
+                    host.setActive(badgeNode, false);
+                    return;
                 }
-            }
-        }, bindScope);
-
-        return () => {
-            fx.dispose();
-            if (!bindScope.disposed) bindScope.dispose();
-        };
+                host.setActive(badgeNode, true);
+                if (display === 'count') {
+                    const text = count > maxDisplay ? `${maxDisplay}+` : String(count);
+                    const targetLabel = options.labelNode ?? badgeNode;
+                    if (!host.isDestroyed(targetLabel)) {
+                        host.setLabelText(targetLabel, text);
+                    }
+                }
+            }, bindScope);
+        } catch (error) {
+            bindScope.dispose();
+            throw error;
+        }
+        return () => bindScope.dispose();
     }
 
     inspect(): { readonly slotCount: number; readonly activeCount: number; readonly disposed: boolean } {

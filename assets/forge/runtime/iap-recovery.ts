@@ -146,7 +146,13 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         const active = this.inFlightByOrder.get(orderId);
         if (active) {
             const result = await active;
-            this.checkProduct(orderId, productId);
+            try {
+                this.checkProduct(orderId, productId);
+            } catch (error) {
+                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')
+                    return this.result(orderId, 'pending-recovery');
+                throw error;
+            }
             return result.status === 'committed' ? this.result(orderId, 'duplicate') : result;
         }
         return this.runOrder(orderId, () => this.executePurchase(orderId, productId, payload));
@@ -155,6 +161,11 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
     private runOrder(orderId: string, work: () => Promise<IapPurchaseResult<TState>>) {
         const task = Promise.resolve()
             .then(work)
+            .catch((error: unknown) => {
+                if (!(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')) throw error;
+                this.opts.onRecoveryError?.(orderId, error);
+                return this.result(orderId, 'pending-recovery');
+            })
             .finally(() => this.inFlightByOrder.delete(orderId));
         this.inFlightByOrder.set(orderId, task);
         return task;
@@ -194,8 +205,13 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         const { store, channel } = this.opts;
         const byId = new Map<string, PlatformIapTransaction>();
         for (const tx of store.journal.get(this.legacyTickets)) {
-            const receipt = store.getReceipt(tx.orderId);
-            if (receipt?.channel === channel && receipt.productId === tx.productId) byId.set(tx.orderId, tx);
+            try {
+                const receipt = store.getReceipt(tx.orderId);
+                if (receipt?.channel === channel && receipt.productId === tx.productId) byId.set(tx.orderId, tx);
+            } catch (error) {
+                if (!(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')) throw error;
+                this.opts.onRecoveryError?.(tx.orderId, error);
+            }
         }
         for (const tx of platform) byId.set(tx.orderId, tx);
         for (const tx of store.journal.get(this.tickets)) {
@@ -230,7 +246,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         const { store, channel, recipientId, privacy } = this.opts;
         privacy?.assertConsented('iap.verify');
         const receipt = this.checkProduct(orderId, productId);
-        const terminal = receipt && receipt.status !== 'pending';
+        const terminal = receipt?.status === 'committed';
         const ownedTicket =
             channelToken &&
             store.journal
@@ -242,8 +258,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
                         tx.productId === productId &&
                         tx.channelToken === channelToken,
                 );
-        if (terminal && (!channelToken || ownedTicket))
-            return this.finish(orderId, receipt.status === 'committed' ? 'duplicate' : 'cancelled', channelToken);
+        if (terminal && (!channelToken || ownedTicket)) return this.finish(orderId, 'duplicate', channelToken);
 
         let decision: ServerVerifyDecision;
         try {
@@ -258,11 +273,11 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         const status = store.journal.transaction(() => {
             const current = this.checkProduct(orderId, productId);
             if (channelToken) this.saveTicket({ orderId, productId, channelToken }, true);
-            if (current && current.status !== 'pending')
-                return current.status === 'committed' ? 'duplicate' : 'cancelled';
+            if (current?.status === 'committed') return 'duplicate';
             const payload = current ? current.payload : this.opts.buildFallbackPayload(productId, orderId);
             const input = { orderId, productId, channel, payload, nowMs: this.opts.nowMs?.() };
             if (decision.status === 'invalid-or-cancelled') {
+                if (current?.status === 'cancelled') return 'cancelled';
                 if (!current) store.prepareOrder(input);
                 store.reconcilePending(
                     (r) => (r.orderId === orderId ? { action: 'cancel' } : { action: 'keep' }),
@@ -270,10 +285,9 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
                 );
                 return 'cancelled';
             }
-            return store.commitOrder({
-                ...input,
-                applyState: (state) => this.opts.applyGrant(state, payload, productId),
-            }).status;
+            const grant = { ...input, applyState: (state: TState) => this.opts.applyGrant(state, payload, productId) };
+            return (current?.status === 'cancelled' ? store.restoreCancelledOrder(grant) : store.commitOrder(grant))
+                .status;
         });
         return this.finish(orderId, status, channelToken);
     }

@@ -1,4 +1,3 @@
-import { swapActiveConsumer } from './signal-dependencies';
 import type {
     Computed,
     DisallowAsyncEffectReturn,
@@ -14,7 +13,13 @@ import type {
     SyncFn,
     SyncUpdater,
 } from '../contracts';
-import { hasDraftWrites, readSignalDraft, stageSignalWrite, withCommittedSignals } from './signal-draft';
+import {
+    deferDraftEffect,
+    hasDraftWrites,
+    readSignalDraft,
+    stageSignalWrite,
+    withCommittedSignals,
+} from './signal-draft';
 import { ForgeError, assertSyncFunction, assertSyncValue } from './errors';
 import {
     activeConsumer,
@@ -28,30 +33,21 @@ import {
     type ProducerNode,
     propagateDirty,
     subscribeToProducer,
+    swapActiveConsumer,
     unlinkSubFromProducer,
     untracked,
 } from './signal-dependencies';
 export { untracked } from './signal-dependencies';
 
-/**
- * Fine-grained synchronous signals with lazy computed values and batched effects.
- * Each tracking pass reuses linked dependencies and prunes stale conditional branches.
- */
-
+/** Each tracking pass reuses linked dependencies and prunes stale conditional branches. */
 const STATE_CLEAN = 0;
-
 const STATE_MAYBE_DIRTY = 1;
-
 const STATE_DIRTY = 2;
-
 const MAX_FLUSH_ITERATIONS = 1000;
 
 let batchDepth = 0;
-
 let writeVersion = 0;
-
 let flushing = false;
-
 const queuedEffects: EffectNode[] = [];
 
 function enqueueEffect(effectNode: EffectNode): void {
@@ -470,13 +466,16 @@ export function effect<R extends void | EffectCleanup = void>(
         throw new ForgeError('FORGE_SCOPE_DISPOSED', `Cannot create effect on disposed Scope "${scope.label}"`);
     }
     const node = new EffectNode(fn as (onCleanup: EffectCleanupRegistrar) => unknown, scope);
-    try {
-        node.execute();
-        flushEffects();
-    } catch (error) {
-        node.dispose();
-        throw error;
-    }
+    const start = () => {
+        try {
+            node.execute();
+            flushEffects();
+        } catch (error) {
+            node.dispose();
+            throw error;
+        }
+    };
+    if (!deferDraftEffect(start, () => node.dispose())) start();
     return node;
 }
 
@@ -486,11 +485,16 @@ export function batch<R>(fn: SyncFn<R>): R {
     let result!: R;
     try {
         result = assertSyncValue(fn(), 'batch') as R;
-    } finally {
-        batchDepth--;
-        if (batchDepth === 0) {
-            flushEffects();
+    } catch (error) {
+        if (--batchDepth === 0) {
+            try {
+                flushEffects();
+            } catch {
+                /* Preserve the caller's exception. */
+            }
         }
+        throw error;
     }
+    if (--batchDepth === 0) flushEffects();
     return result;
 }

@@ -47,7 +47,7 @@ export interface RewardedAdDriver {
 export interface RewardedAdControllerOptions {
     readonly driver: RewardedAdDriver;
     readonly clock: ClockDriver;
-    readonly audio?: AudioEngineContract;
+    readonly audio?: Pick<AudioEngineContract, 'acquireSuspensionHold'>;
     readonly privacy?: PrivacyGateContract;
     readonly loadTimeoutMs?: number;
     readonly showTimeoutMs?: number;
@@ -147,14 +147,17 @@ export class RewardedAdController implements Disposable {
                     finish();
                     return;
                 }
-                releaseAudio?.();
-                releaseAudio = undefined;
                 void this.opts.driver.waitForDismissal(placement, adScope).then(finish, () => {});
             };
             this.cancelActive = () => {
                 settle({ status: 'failed', placement, reason: 'disposed' });
-                finish();
-                abortLoading();
+                try {
+                    const result = abort?.();
+                    if (result) void Promise.resolve(result).catch(() => {});
+                    abort = undefined;
+                } finally {
+                    finish();
+                }
             };
             if (owner)
                 detachOwner = owner.onDispose(() => {
@@ -207,8 +210,10 @@ export class RewardedAdController implements Disposable {
                         finish();
                     },
                 });
-                if (this.disposed) abortLoading();
-                else if (!ended && settled && abortLoading()) finish();
+                if (this.disposed) {
+                    const result = abort?.();
+                    if (result) void Promise.resolve(result).catch(() => {});
+                } else if (!ended && settled && abortLoading()) finish();
             } catch (err) {
                 settle({ status: 'failed', placement, reason: String(err) });
                 finish();
@@ -234,7 +239,7 @@ export function channelRewardedAds(
     clock: ClockDriver,
     audio?: AudioEngineContract,
 ): RewardedAdController {
-    let dismiss: (() => Promise<void>) | undefined;
+    let presentation: Promise<void> | undefined;
     return new RewardedAdController({
         clock,
         audio,
@@ -245,7 +250,11 @@ export function channelRewardedAds(
                     sdk.phase === 'ready' &&
                     !sdk.videoBusy &&
                     Boolean(sdk.adapter.rewardedVideo) &&
-                    Boolean(sdk.config.sdk.ads[placement] || sdk.adapter.simulation)
+                    Boolean(
+                        (Object.prototype.hasOwnProperty.call(sdk.config.sdk.ads, placement) &&
+                            sdk.config.sdk.ads[placement]) ||
+                        sdk.adapter.simulation,
+                    )
                 );
             },
             loadAndShow(placement, callbacks) {
@@ -254,7 +263,9 @@ export function channelRewardedAds(
                 refreshBanners(sdk);
                 const request = Promise.resolve().then(() =>
                     sdk.adapter.rewardedVideo!(
-                        sdk.config.sdk.ads[placement] ?? '',
+                        Object.prototype.hasOwnProperty.call(sdk.config.sdk.ads, placement)
+                            ? sdk.config.sdk.ads[placement]
+                            : '',
                         operation.signal,
                         callbacks.onShown,
                     ),
@@ -270,16 +281,16 @@ export function channelRewardedAds(
                     .finally(() => {
                         operation.dispose();
                         sdk.videoBusy = false;
-                        dismiss = undefined;
+                        presentation = undefined;
                         refreshBanners(sdk);
                     });
-                dismiss = () => {
+                presentation = physical;
+                return () => {
                     operation.abort(new Error('Rewarded video dismissed'));
                     return physical;
                 };
-                return dismiss;
             },
-            waitForDismissal: () => dismiss?.() ?? Promise.resolve(),
+            waitForDismissal: () => presentation ?? Promise.resolve(),
         },
     });
 }

@@ -35,13 +35,13 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, pref
    - Route bundle-specific JSON outputs (such as battle-only tables) via `luban.dataRoutes` in `forge.config.json` so cold boot never downloads non-boot bundle configs.
 2. **Generate & Load**:
    - Run `npm run generate` to emit `assets/code/shared/contracts/cfg/schema.ts` and `assets/res/**/config/*.json`.
-   - Declare a view's own tables in its `preloadAssets` and use `parseLubanTable(TbXxx, assets.getSync(key), key.id)` in `createView`. For other lifetimes, use `acquireLubanTable` with the owning scope or `acquireLubanTables` for cross-table references.
+   - Declare each slice in its view file with `definePage` or `definePopup`. List its tables as `[AssetKey, TbXxx]` pairs. Each open calls `prepare(context, params, tables, scope)` and passes the result to synchronous `onBind(session, data)`. The component’s mount data determines the required return type of `prepare`. Call `registerViews` directly as a statement in the owning feature entry class’s `install` method. For other lifetimes, use `acquireLubanTable` with the owning scope or `acquireLubanTables` for cross-table references.
    - For a keyed edit to an existing workbook, add `--write` to the preview command to apply it after Luban validation, then run `npm run generate`.
    - In ViewModels / pure Node tests, consume `TbXxx` directly (`requireLubanRow(tb, id)` / `tb.get(id)` / `tb.getDataList()`) and construct test fixtures via `parseLubanTable(TbXxx, rawJson)`.
 
 ## 4. View Roles & Typed Prefab Bindings
 
-1. Start a decorated view class extending `ForgeView`, attach it to its Prefab root in Creator and set `forgeMaskHost` to the root. Assign `forgeContent` and `forgePanel` to inner nodes of the same view.
+1. Declare the decorated view and its co-located page or popup. With Creator open, run `npm run forge -- ui-scaffold <viewId>` to create the root Prefab. For an existing Prefab, attach the component at its root. Set `forgePanel` to an owned child when using the default popup transition. The root supplies the mask host automatically.
 2. Give business-facing nodes typed names such as `btn_buy_pack`, `lbl_buy_pack`, or `node_badge`. For `comp_`, attach exactly one exported project component to the node. Use ordinary names for decorative nodes. Binding field names must be unique within the owning view.
 3. Save the Prefab, run `npm run forge -- bind`, and extend the generated sibling `*Binding` class. The generator follows nested Prefabs, checks actual component types and validates role references per instance. A nested view owns its own children.
-4. Run `npm run check` to verify generated getters, their base-class connection and the effective layout of scene instances and variants. Access authored children through those getters.
+4. Use `npm run forge -- explain <viewId>` to locate the slice, owner, Prefab, table and tests. Run `npm run check` to verify generated getters, their base-class connection and the effective layout of scene instances and variants. Access authored children through those getters.

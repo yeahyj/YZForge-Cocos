@@ -45,6 +45,7 @@ export {
     type PersistStoreOptions,
     type ReceiptStoreOptions,
 } from './storage';
+export { acquireWebStorageWriter } from './web-storage-writer';
 export { parseLubanTable, requireLubanRow, unwrapLubanJson } from './luban';
 
 export { RedDotEngine, type RedDotHost } from './red-dot';

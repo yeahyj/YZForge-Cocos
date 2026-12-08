@@ -424,7 +424,8 @@ export function createWechatTransport(api: MiniGameRequestApi, platformLabel = '
                 });
                 try {
                     task = api.request({
-                        ...request,
+                        url: request.url,
+                        method: request.method,
                         data: request.body,
                         header: request.headers,
                         dataType: platformLabel === 'Douyin' ? 'string' : 'text',
@@ -460,10 +461,10 @@ export function createWechatTransport(api: MiniGameRequestApi, platformLabel = '
     };
 }
 
-export function createPlatformHttpTransport(): HttpTransport {
+export function createPlatformHttpTransport(channel?: 'wechat' | 'douyin'): HttpTransport {
     const host = globalThis as typeof globalThis & { wx?: MiniGameRequestApi; tt?: MiniGameRequestApi };
-    if (host.wx?.request) return createWechatTransport(host.wx, 'WeChat');
-    if (host.tt?.request) return createWechatTransport(host.tt, 'Douyin');
+    if (channel !== 'wechat' && host.tt?.request) return createWechatTransport(host.tt, 'Douyin');
+    if (channel !== 'douyin' && host.wx?.request) return createWechatTransport(host.wx, 'WeChat');
     if (typeof XMLHttpRequest !== 'undefined') return createXhrTransport();
     return {
         send: () => Promise.reject(new HttpError('HTTP_TRANSPORT_UNAVAILABLE', 'HTTP transport must be injected')),

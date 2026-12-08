@@ -83,11 +83,12 @@ function fieldFor(node, path, target, components) {
     return { name, path, component };
 }
 
-function validateViewRoles(node, comp, owned, report) {
+function validateViewRoles(node, comp, owned, script, report) {
     const mask = comp.references.get('forgeMaskHost');
-    if (mask !== node) report('forgeMaskHost must reference the view root');
+    if (mask && mask !== node) report('forgeMaskHost must reference the view root');
     for (const name of ['forgeContent', 'forgePanel']) {
         const role = comp.references.get(name);
+        if (!role && !(name === 'forgePanel' && script.defaultTransition)) continue;
         if (!owned.has(role) || role === node)
             report(name + ' must reference a child of this view, separate from the mask host');
     }
@@ -117,7 +118,7 @@ function fieldsFor(instance, components, describe, report) {
         if (!nested) for (const next of child.children) visit(next, path + '/' + next.name);
     }
     for (const child of node.children) visit(child, child.name);
-    validateViewRoles(node, comp, owned, (message) =>
+    validateViewRoles(node, comp, owned, script, (message) =>
         report('FORGE_PREFAB_ROLE_INVALID', script.name + '.' + message, asset.path),
     );
     return fields;
@@ -167,6 +168,7 @@ export function discoverViews(assets, components, metrics, report) {
         views.set(script.path, {
             target: script.path.slice(0, -3) + 'Binding.ts',
             className: script.name + 'Binding',
+            prefabs: roots.map(({ asset }) => asset.path),
             fields: [...fields.values()].sort((a, b) => a.name.localeCompare(b.name, 'en')),
         });
         metrics.authoredViewRoles += roots.length;

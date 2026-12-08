@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import ts from 'typescript';
 import { createDiagnostic } from './diagnostics.mjs';
@@ -88,6 +88,38 @@ export function extractImports(
 
     visit(sf);
     return edges;
+}
+
+export async function mirrorMissingAliases(root) {
+    const file = resolve(root, 'import-map.json');
+    const paths = ts.readConfigFile(resolve(root, 'tsconfig.json'), ts.sys.readFile).config?.compilerOptions?.paths;
+    const source = await readFile(file, 'utf8').catch(() => null);
+    if (!paths || !source) return;
+    let map;
+    try {
+        map = JSON.parse(source);
+    } catch {
+        return;
+    }
+    if (!map?.imports || typeof map.imports !== 'object') return;
+    let changed = false;
+    for (const [alias, targets] of Object.entries(paths)) {
+        if (!alias.startsWith('@') || !Array.isArray(targets) || targets.length !== 1 || typeof targets[0] !== 'string')
+            continue;
+        const prefix = alias.endsWith('/*'),
+            key = prefix ? alias.slice(0, -1) : alias,
+            target = targets[0];
+        if (Object.hasOwn(map.imports, key) || !(prefix ? target.endsWith('/*') : target.endsWith('.ts'))) continue;
+        const dest = prefix ? target.slice(0, -1) : target;
+        const info = await stat(resolve(root, dest)).catch(() => null);
+        if (!(prefix ? info?.isDirectory() : info?.isFile())) continue;
+        map.imports[key] = dest;
+        changed = true;
+    }
+    if (changed) {
+        const { formatWithPrettier } = await import('./format.mjs');
+        await writeFile(file, await formatWithPrettier(JSON.stringify(map), file));
+    }
 }
 
 export async function readProjectAliases(root, diagnostics) {

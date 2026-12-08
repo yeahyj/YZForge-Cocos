@@ -1,8 +1,11 @@
+import { LobbyAssets, LobbyShopPopupKey } from '@code/shared/contracts/lobby-contract';
+import type { LobbyViewContext } from '../LobbyModuleEntry';
+import { definePopup } from '@forge/runtime/cocos-views';
 import { _decorator } from 'cc';
 import type { ViewSessionHandle } from '@forge/contracts';
-import { effect, forgeInvariant } from '@forge/core';
+import { effect } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
-import type { TbShopItems } from '@code/shared/contracts/cfg/schema';
+import { TbShopItems } from '@code/shared/contracts/cfg/schema';
 import type { AccountStore } from '../account/AccountStore';
 import { LobbyShopPopupBinding } from './LobbyShopPopupBinding';
 import { LobbyShopViewModel } from './LobbyShopViewModel';
@@ -16,18 +19,11 @@ export interface LobbyShopDeps {
 }
 
 @ccclass('lobby.LobbyShopPopup')
-export class LobbyShopPopup extends LobbyShopPopupBinding<void, void> {
+export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopDeps> {
     protected override enableDefaultPopupTransition = true;
-    private deps?: LobbyShopDeps;
 
-    attachDeps(deps: LobbyShopDeps): this {
-        this.deps = deps;
-        return this;
-    }
-
-    protected override onBind(session: ViewSessionHandle<void, void>): void {
-        forgeInvariant(this.deps !== undefined, 'SHOP_DEPS_MISSING', 'LobbyShopPopup requires attached dependencies');
-        const { account, shopTable, toasts } = this.deps;
+    protected override onBind(session: ViewSessionHandle<void, void>, deps: LobbyShopDeps): void {
+        const { account, shopTable, toasts } = deps;
         const vm = new LobbyShopViewModel(account, shopTable);
 
         this.lblTitle.string = '补给商店';
@@ -35,7 +31,7 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void> {
         effect(() => {
             this.lblSummary.string = vm.summaryText();
             this.lblClaimFree.string = vm.freeButtonCaption();
-            this.btnClaimFree.interactable = vm.canClaimFree();
+            this.btnClaimFree.interactable = vm.dailyStatus() !== 'claimed';
             this.lblBuyPack.string = vm.packButtonCaption();
             this.btnBuyPack.interactable = vm.canBuyPack();
         }, session.scope);
@@ -44,10 +40,27 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void> {
             toasts.show(vm.claimFree().toast);
         });
         this.bindClick(this.btnBuyPack, () => {
-            toasts.show(vm.buyPack().toast);
+            try {
+                toasts.show(vm.buyPack().toast);
+            } catch (error) {
+                console.error('[Shop] Cannot save exchange', error);
+                toasts.show('本次兑换暂未确认，请检查存档后重试');
+            }
         });
         this.bindClick(this.btnClose, () => {
             void session.finish();
         });
     }
 }
+
+export const ShopPopup = definePopup({
+    key: LobbyShopPopupKey,
+    prefab: LobbyAssets.shopPrefab,
+    component: LobbyShopPopup,
+    tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
+    cache: 'keepOne',
+    tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems] },
+    prepare({ account, toasts }: LobbyViewContext, _params, tables) {
+        return { account, toasts, ...tables };
+    },
+});

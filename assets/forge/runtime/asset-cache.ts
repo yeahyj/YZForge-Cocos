@@ -53,7 +53,7 @@ export class AssetCache implements AssetCacheContract {
     private readonly entries = new Map<string, CacheRecord>();
     /** Insertion-ordered Map used as O(1) LRU queue (`delete` + `set` moves to most-recently-used tail). */
     private readonly idleLru = new Map<string, CacheRecord>();
-    private readonly evictedIds = new Set<string>();
+    private readonly evictedKeys = new Map<string, AssetKey>();
     private readonly lowMemoryListeners: Array<() => void> = [];
     private readonly inFlightBarriers = new Set<Promise<void>>();
 
@@ -86,8 +86,19 @@ export class AssetCache implements AssetCacheContract {
         };
     }
 
-    getSync<K extends AssetKind>(key: AssetKey<K>): AssetTypeMap[K] | undefined {
+    private recordFor(key: AssetKey) {
         const record = this.entries.get(key.id);
+        const known = record?.key ?? this.evictedKeys.get(key.id);
+        forgeInvariant(
+            !known || (known.bundle === key.bundle && known.path === key.path && known.type === key.type),
+            'FORGE_ASSET_KEY_CONFLICT',
+            'Asset id has different bundle, path, or type: ' + key.id,
+        );
+        return record;
+    }
+
+    getSync<K extends AssetKind>(key: AssetKey<K>): AssetTypeMap[K] | undefined {
+        const record = this.recordFor(key);
         if (!record || !record.loaded) {
             this.syncMisses++;
             return undefined;
@@ -107,7 +118,7 @@ export class AssetCache implements AssetCacheContract {
     acquireSync<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): AssetLease<AssetTypeMap[K]> | undefined {
         forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache is disposed');
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', `Cannot acquire "${key.id}" on disposed Scope`);
-        const record = this.entries.get(key.id);
+        const record = this.recordFor(key);
         if (!record || !record.loaded) {
             return undefined;
         }
@@ -123,7 +134,7 @@ export class AssetCache implements AssetCacheContract {
     acquire<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): Promise<AssetLease<AssetTypeMap[K]>> {
         const timing = this.options.telemetry?.begin('asset.acquire', key.id);
         if (!timing) return this.acquireLease(key, owner);
-        const existing = this.entries.get(key.id);
+        const existing = this.recordFor(key);
         timing.cache(existing?.loaded ? 'warm' : existing?.loadingPromise ? 'joined' : 'cold');
         try {
             return this.acquireLease(key, owner).then(
@@ -154,7 +165,7 @@ export class AssetCache implements AssetCacheContract {
             );
         }
 
-        let record = this.entries.get(key.id);
+        let record = this.recordFor(key);
         if (record && record.loaded) {
             return Promise.resolve(this.mintLease<AssetTypeMap[K]>(record, owner));
         }
@@ -175,7 +186,7 @@ export class AssetCache implements AssetCacheContract {
         if (record.loadingPromise !== null) {
             this.deduplicatedLoads++;
         } else {
-            if (this.evictedIds.has(key.id)) {
+            if (this.evictedKeys.has(key.id)) {
                 this.reloadsAfterEviction++;
             }
             const captured = record;
@@ -291,7 +302,7 @@ export class AssetCache implements AssetCacheContract {
     private parkIntoLru(record: CacheRecord): void {
         if (this.maxLruBytes === 0 || record.byteSize > this.maxLruBytes) {
             this.evictions++;
-            this.evictedIds.add(record.key.id);
+            this.evictedKeys.set(record.key.id, record.key);
             this.releasePhysicalRecord(record);
             return;
         }
@@ -321,7 +332,7 @@ export class AssetCache implements AssetCacheContract {
             this.idleLru.delete(id);
             this.currentLruBytes = Math.max(0, this.currentLruBytes - record.byteSize);
             this.evictions++;
-            this.evictedIds.add(id);
+            this.evictedKeys.set(id, record.key);
             this.releasePhysicalRecord(record);
             evicted++;
         }

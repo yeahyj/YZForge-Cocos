@@ -6,7 +6,7 @@ import type {
     ScopeContract,
     UIManagerContract,
 } from '@forge/contracts';
-import type { TransactionalPersistStore } from '@forge/core';
+import type { WalletLedger } from '@code/shared/wallet/WalletLedger';
 import type { SettleBattle } from './battle-contract';
 
 export interface ToastPort {
@@ -20,18 +20,10 @@ interface ViewModuleContext<TNode> {
     readonly toasts: ToastPort;
 }
 
-export interface AccountInstallContext {
-    readonly calendarClock: CalendarClockContract;
-    readonly storage: TransactionalPersistStore;
-}
-
 export interface LobbyInstallContext<TNode> extends ViewModuleContext<TNode> {
+    readonly wallet: WalletLedger;
+    readonly calendarClock: CalendarClockContract;
     readonly redDots: RedDotEngineContract<TNode>;
-}
-
-export interface LobbyModule<TNode> {
-    readonly settleBattle: SettleBattle;
-    registerViews(context: LobbyInstallContext<TNode>): void;
 }
 
 export interface BattleInstallContext<TNode> extends ViewModuleContext<TNode> {

@@ -158,7 +158,11 @@ export function slotPaths(prefix: string, keyId: string): { primary: string; bac
     };
 }
 
-export function readDualSlot<T>(backend: StorageBackend, prefix: string, key: PersistKey<T>): PersistReadResult<T> {
+export function readDualSlot<T>(
+    backend: Pick<StorageBackend, 'getItem'>,
+    prefix: string,
+    key: PersistKey<T>,
+): PersistReadResult<T> {
     const paths = slotPaths(prefix, key.id);
     const rawPrimary = backend.getItem(paths.primary);
     if (rawPrimary !== null) {

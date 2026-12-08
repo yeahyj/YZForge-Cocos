@@ -134,9 +134,9 @@ export interface ViewSessionHandle<P, R> {
     cancel: () => Promise<void>;
 }
 
-export interface ManagedViewInstance<P = unknown, R = unknown, TNode = unknown> {
+export interface ManagedViewInstance<P = unknown, R = unknown, TNode = unknown, Data = unknown> {
     readonly node: TNode;
-    onMount(session: ViewSessionHandle<P, R>): void;
+    onMount(session: ViewSessionHandle<P, R>, data: Data): void;
     onSuspend?(): void;
     onResume?(): void;
     playEnterTransition?(transitionScope: ScopeContract): Promise<void> | void;
@@ -144,9 +144,15 @@ export interface ManagedViewInstance<P = unknown, R = unknown, TNode = unknown> 
     onResetForPool?(): void;
 }
 
-export interface ViewDescriptor<P = unknown, R = unknown, L extends UILayer = UILayer, TNode = unknown> {
+export interface ViewDescriptor<
+    P = unknown,
+    R = unknown,
+    L extends UILayer = UILayer,
+    TNode = unknown,
+    Data = unknown,
+> {
     readonly key: ViewKey<P, R, L>;
-    readonly prepare?: (owner: ScopeContract) => void | Promise<void>;
+    readonly prepare?: (owner: ScopeContract, params: P) => Data | Promise<Data>;
     readonly prefab?: AssetKey<'Prefab'>;
     readonly preloadAssets?: readonly AssetKey[];
     readonly cachePolicy?: ViewCachePolicy;
@@ -156,7 +162,7 @@ export interface ViewDescriptor<P = unknown, R = unknown, L extends UILayer = UI
     readonly createView: (
         prefabAsset: unknown | undefined,
         visualScope: ScopeContract,
-    ) => ManagedViewInstance<P, R, TNode>;
+    ) => ManagedViewInstance<P, R, TNode, Data>;
 }
 
 export interface UIManagerContract<TNode = unknown> extends Disposable {
@@ -166,7 +172,7 @@ export interface UIManagerContract<TNode = unknown> extends Disposable {
     registerBundleLoader(viewIdPrefix: string, loader: () => Promise<void>): Disposable;
 
     /** Registers a view implementation (typically invoked when a coarse feature code bundle loads). */
-    register<P, R, L extends UILayer>(descriptor: ViewDescriptor<P, R, L, TNode>): Disposable;
+    register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable;
 
     /**
      * Opens a view in its declared layer (`scene`, `page`, `popup`, `overlay`) and resolves

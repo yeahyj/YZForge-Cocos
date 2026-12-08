@@ -10,7 +10,7 @@ import type {
 import { Scope } from '../core/scope';
 import { signal } from '../core/signals';
 
-import type { ActiveViewRecord, PooledViewEntry } from './ui-manager-types';
+import type { ViewRegistration, ActiveViewRecord, PooledViewEntry } from './ui-manager-types';
 
 import type { RuntimeNode } from './node-host';
 import { OVERLAY_ORDER, type UIManagerOptions } from './ui-manager-options';
@@ -38,7 +38,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
 
     readonly layerRoots: Readonly<Record<UILayer, TNode>>;
 
-    readonly descriptors = new Map<string, ViewDescriptor<unknown, unknown, UILayer, TNode>>();
+    readonly descriptors = new Map<string, ViewRegistration<TNode>>();
 
     readonly bundleLoaders = new Map<string, () => Promise<void>>();
 
@@ -55,7 +55,10 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
 
     readonly overlayList: Array<ActiveViewRecord<unknown, unknown, TNode>> = [];
 
-    readonly preparing = new Map<number, { entry: UIStackEntrySnapshot; scope: Scope }>();
+    readonly preparing = new Map<
+        number,
+        { entry: UIStackEntrySnapshot; scope: Scope; registration?: ViewRegistration<TNode> }
+    >();
 
     readonly popupQueue: PopupQueue<TNode> = new PopupQueue(this);
 
@@ -96,9 +99,11 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         const id = ++this.nextInstanceId;
         const scope = this.rootScope.child('request:' + id);
         const requestedAtMs = this.opts.clock.deviceNowMs();
-        const descriptor = this.descriptors.get(key.id);
+        const registration = this.descriptors.get(key.id);
+        const descriptor = registration?.descriptor;
         this.preparing.set(id, {
             scope,
+            registration,
             entry: Object.freeze({
                 instanceId: id,
                 viewId: key.id,
@@ -157,21 +162,34 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         record.inputLocked = true;
         record.timestamps.closingAtMs = this.opts.clock.deviceNowMs();
     }
-    register<P, R, L extends UILayer>(descriptor: ViewDescriptor<P, R, L, TNode>): Disposable {
+    register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_UI_DISPOSED', 'UIManager is disposed');
         forgeInvariant(
             !this.descriptors.has(descriptor.key.id),
             'FORGE_UI_DUPLICATE_VIEW',
             `View "${descriptor.key.id}" is already registered`,
         );
-        this.descriptors.set(
-            descriptor.key.id,
-            descriptor as unknown as ViewDescriptor<unknown, unknown, UILayer, TNode>,
-        );
+        const id = descriptor.key.id;
+        const registration = { descriptor: descriptor as unknown as ViewDescriptor<unknown, unknown, UILayer, TNode> };
+        this.descriptors.set(id, registration);
         return {
             dispose: () => {
-                if (this.descriptors.get(descriptor.key.id) === (descriptor as unknown)) {
-                    this.descriptors.delete(descriptor.key.id);
+                if (this.descriptors.get(id) !== registration) return;
+                this.descriptors.delete(id);
+                const idle = this.idlePool.get(id);
+                if (idle) {
+                    this.idlePool.delete(id);
+                    try {
+                        if (!this.opts.host.isDestroyed(idle.node)) this.opts.host.destroyNode(idle.node);
+                    } finally {
+                        idle.shellScope.dispose();
+                    }
+                }
+                for (const pending of this.preparing.values())
+                    if (pending.registration === registration) pending.scope.dispose();
+                for (const record of this.allActiveRecords()) {
+                    if (record.registration === registration)
+                        void beginTwoPhaseClose(this, record, { status: 'cancelled' });
                 }
             },
         };

@@ -93,8 +93,6 @@ export class DiscreteEventClock<T> {
 
     clear(): void {
         this.queue.length = this.count = 0;
-        this.paused.clear();
-        this.fractionUs = 0;
     }
 
     /** consume 返回 false 表示在事件时刻停止，例如暂停/结束；不把剩余帧时间带到恢复后。 */

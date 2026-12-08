@@ -1,9 +1,11 @@
-import { _decorator } from 'cc';
+import { BattleStagePageKey, BattleAssets } from '@code/shared/contracts/battle-contract';
+import { definePage } from '@forge/runtime/cocos-views';
+import { _decorator, type Node } from 'cc';
 import type { ClockDriver, ViewSessionHandle } from '@forge/contracts';
-import { createStopwatch, effect, forgeInvariant } from '@forge/core';
-import type { ToastPort } from '@code/shared/contracts/app-contract';
+import { createStopwatch, effect } from '@forge/core';
+import type { BattleInstallContext, ToastPort } from '@code/shared/contracts/app-contract';
 import type { BattleStageParams, BattleStageResult, SettleBattle } from '@code/shared/contracts/battle-contract';
-import type { TbCrops } from '@code/shared/contracts/cfg/schema';
+import { TbCrops } from '@code/shared/contracts/cfg/schema';
 import { BattleStagePageBinding } from './BattleStagePageBinding';
 import { BattleStageViewModel } from './BattleStageViewModel';
 
@@ -17,18 +19,14 @@ export interface BattleStageDeps {
 }
 
 @ccclass('battle.BattleStagePage')
-export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, BattleStageResult> {
-    private deps?: BattleStageDeps;
+export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, BattleStageResult, BattleStageDeps> {
     private advanceSimulation?: () => void;
 
-    attachDeps(deps: BattleStageDeps): this {
-        this.deps = deps;
-        return this;
-    }
-
-    protected override onBind(session: ViewSessionHandle<BattleStageParams, BattleStageResult>): void {
-        forgeInvariant(this.deps !== undefined, 'BATTLE_DEPS_MISSING', 'BattleStagePage requires attached deps');
-        const { clock, cropsTable, toasts, settleBattle } = this.deps;
+    protected override onBind(
+        session: ViewSessionHandle<BattleStageParams, BattleStageResult>,
+        deps: BattleStageDeps,
+    ): void {
+        const { clock, cropsTable, toasts, settleBattle } = deps;
         const vm = new BattleStageViewModel(cropsTable, session.params, settleBattle);
         const elapsed = createStopwatch(clock, session.scope);
         this.advanceSimulation = () => vm.advanceTo(elapsed());
@@ -48,7 +46,16 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
             }
         });
         this.bindClick(this.btnSettle, () => {
-            void session.finish(vm.settle());
+            let result: BattleStageResult;
+            try {
+                result = vm.settle();
+            } catch (error) {
+                console.error('[Battle] Cannot save settlement', error);
+                toasts.show('本场奖励暂未保存，请重试结算');
+                return;
+            }
+            if (result.settlement === 'pending-recovery') toasts.show(`第 ${result.runId} 场的奖励到账记录待核对`);
+            void session.finish(result);
         });
     }
 
@@ -56,3 +63,15 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         this.advanceSimulation?.();
     }
 }
+
+export const StagePage = definePage({
+    key: BattleStagePageKey,
+    prefab: BattleAssets.stagePrefab,
+    component: BattleStagePage,
+    tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
+    cache: 'none',
+    tables: { cropsTable: [BattleAssets.cropsTable, TbCrops] },
+    prepare({ clock, toasts, settleBattle }: BattleInstallContext<Node>, _params, tables) {
+        return { clock, toasts, settleBattle, ...tables };
+    },
+});

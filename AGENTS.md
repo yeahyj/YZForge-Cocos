@@ -28,7 +28,7 @@
 5. **零手写路径查找，统一使用生成绑定类**：
    - 在 Creator 将视图挂在 Prefab 根节点。`npm run forge -- bind` 根据该 Prefab 的节点前缀与实际组件生成相邻的 `*Binding.ts`，业务视图继承它。`btn_play` 生成 `btnPlay: Button`，静态装饰节点用普通名称，绑定字段名在本视图内唯一。
    - **严禁手写 `getChildByName`、`getChildByPath`、`find` 或 `resolveBoundNode`**（`FORGE_BINDING_UNTYPED`）。
-   - 在 Prefab 的视图组件上设置 `forgeMaskHost`、`forgeContent`、`forgePanel`。根遮罩与内部内容、动画节点物理分离。门禁检查嵌套 Prefab 和 Variant 的实际引用。
+   - Prefab 根节点承载遮罩。启用默认弹窗动效时将 `forgePanel` 指向内部面板，指定 `forgeContent` 时选择本视图内的子节点。门禁检查嵌套 Prefab 和 Variant 的实际引用。切片在组件旁声明 `definePage` / `definePopup`，所属分包入口显式调用 `registerViews`。
 6. **单向响应式与生命周期归属**：
    - `*ViewModel.ts` 保持 **100% 零 `'cc'` 与零 `@forge/runtime` 依赖**（`FORGE_VIEWMODEL_UI_DEPENDENCY`），可在纯 Node 环境通过 `parseLubanTable` 秒级单测。
    - 经济账本走 `TransactionalPersistStore.openLedger` + `commitReceipt` 原子幂等提交；外围普通键值走帧末合并 `PersistStore`。

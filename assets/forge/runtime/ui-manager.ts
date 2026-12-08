@@ -28,7 +28,7 @@ export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIMan
         return this.windows.stackSig;
     }
 
-    register<P, R, L extends UILayer>(descriptor: ViewDescriptor<P, R, L, TNode>): Disposable {
+    register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable {
         return this.windows.register(descriptor);
     }
 

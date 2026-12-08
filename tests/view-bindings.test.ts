@@ -159,6 +159,82 @@ test('reports ambiguous names, types and paths before replacing a working bindin
     assert.equal(await f.read(output), before);
 });
 
+test('indexes aliased view declarations and diagnoses duplicate, missing or wrong-bundle registrations and prefab roots', async (t) => {
+    const f = await fixture(t);
+    await f.bind();
+    const layout = {
+        boot: 'assets/boot',
+        features: { 'assets/code/lobby': 'code-lobby', 'assets/code/battle': 'code-battle' },
+        resourceBundles: { 'assets/res/lobby': 'res-lobby' },
+    };
+    await f.write(
+        'forge.config.json',
+        JSON.stringify({ gameBindings: { ...config, scripts: [...config.scripts, 'assets/boot/**/*.ts'] }, layout }),
+    );
+    await f.write('assets/boot/GameRoot.ts', "loadInstaller('code-lobby','test.LobbyModuleEntry');");
+    await f.write(
+        'assets/forge/runtime/cocos-views.ts',
+        'export function definePopup(d){return d;} export function registerViews(ctx,views){}',
+    );
+    await f.write(
+        'assets/forge/contracts.ts',
+        'export function defineViewKey(id,layer){return {id,layer};} export function defineAssetKey(id,bundle,path,type){return {id,bundle,path,type};}',
+    );
+    const definition =
+        f.source +
+        `
+        import {definePopup as declare} from '../../forge/runtime/cocos-views';
+        import {defineViewKey,defineAssetKey} from '../../forge/contracts';
+        export const Popup=declare({key:defineViewKey('lobby.sample','popup'),component:Screen,prefab:defineAssetKey('sample','res-lobby','Screen','Prefab')});
+    `;
+    const app = 'assets/code/lobby/LobbyModuleEntry.ts';
+    await f.write(screen, definition);
+    await f.write('assets/code/lobby/Views.ts', "export {Popup as Sample} from './Screen';");
+    const boot = (list: string, name = 'LobbyModuleEntry') =>
+        `import {Sample as Local} from './Views'; import {registerViews as register} from '../../forge/runtime/cocos-views';
+        @ccclass('test.${name}') export class ${name} { install(ctx) { register(ctx,[${list}]); } }`;
+    await f.asset(app, boot('Local'));
+    const explain = (): Promise<{
+        diagnostics: { code: string; line?: number }[];
+        summary: { view?: { entry: string } };
+    }> => runForgeCli(['explain', 'lobby.sample'], f.root);
+    const report = await explain();
+    assert.deepEqual(report.diagnostics, []);
+    assert.equal(report.summary.view?.entry, app);
+    await f.write(app, boot('Local,Local'));
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION' && d.line));
+    await f.write(app, boot(''));
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION'));
+    await f.write(app, boot('Local').replace('install(ctx)', 'install(ctx) {} unused(ctx)'));
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION'));
+    await f.write(app, boot('Local').replace('register(ctx,[Local]);', 'if (false) register(ctx,[Local]);'));
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION'));
+    await f.write(app, boot(''));
+    await f.asset('assets/code/lobby/UnusedModuleEntry.ts', boot('Local', 'UnusedModuleEntry'));
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION'));
+    await f.asset(
+        'assets/code/battle/BattleModuleEntry.ts',
+        boot('Local', 'BattleModuleEntry').replace('./Views', '../lobby/Views'),
+    );
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION'));
+    await f.write(
+        screen,
+        definition
+            .replace("'res-lobby','Screen'", "'res-lobby','Other'")
+            .replace('extends UI {}', 'extends UI { async onBind(){} }'),
+    );
+    const codes = (await explain()).diagnostics.map((d) => d.code);
+    assert.ok(codes.includes('FORGE_PREFAB_VIEW_ROOT'));
+    assert.ok(codes.includes('FORGE_VIEW_BIND_ASYNC'));
+    for (const statement of ['return Promise.resolve()', 'if (Math.random()) return Promise.resolve()']) {
+        await f.write(screen, definition.replace('extends UI {}', `extends UI { onBind(){ ${statement} } }`));
+        assert.ok(
+            (await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_BIND_ASYNC'),
+            statement,
+        );
+    }
+});
+
 test('bootstraps from ForgeView, validates the base connection and preserves authored targets', async (t) => {
     const f = await fixture(t);
     await f.write(

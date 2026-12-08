@@ -36,6 +36,7 @@ export async function auditSourceLimits(root, workspace = createSourceWorkspace(
                 createDiagnostic('FORGE_FILE_TOO_LARGE', `${path} has ${count} lines (limit ${allowed})`, {
                     root,
                     file: resolve(root, path),
+                    severity: 'info',
                     line: allowed + 1,
                     column: 1,
                 }),

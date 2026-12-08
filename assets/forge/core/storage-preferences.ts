@@ -6,7 +6,9 @@ import type {
     PersistStoreContract,
     StorageBackend,
 } from '../contracts';
+import { assertSessionStorageBackend } from './web-storage-writer';
 import { forgeInvariant } from './errors';
+import { NamespaceJournal } from './storage-journal';
 import { hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
 
 export interface PersistStoreOptions {
@@ -19,10 +21,13 @@ interface DirtyEntry {
     key: PersistKey<unknown>;
     value: unknown;
     seq: number;
+    token: object;
 }
 
 export class PersistStore implements PersistStoreContract {
-    private readonly cache = new Map<string, { value: unknown; seq: number }>();
+    private readonly cache = new Map<string, { value: unknown; seq: number; token: object }>();
+    private readonly journal: NamespaceJournal;
+    private readonly reader = { getItem: (slot: string) => this.journal.getItem(this.backend, slot) };
     private readonly dirty = new Map<string, DirtyEntry>();
     private readonly children = new Map<string, PersistStore>();
     private parent?: PersistStore;
@@ -36,6 +41,8 @@ export class PersistStore implements PersistStoreContract {
         private readonly backend: StorageBackend,
         private readonly options: PersistStoreOptions = {},
     ) {
+        assertSessionStorageBackend(backend);
+        this.journal = NamespaceJournal.open(backend, prefix);
         this.scheduleEndOfFrame =
             options.scheduleEndOfFrame ??
             ((cb) => {
@@ -66,6 +73,15 @@ export class PersistStore implements PersistStoreContract {
         return child;
     }
 
+    private cached(id: string) {
+        const entry = this.cache.get(id);
+        return entry && entry.token === this.journal.cacheToken(id) ? entry : undefined;
+    }
+
+    private remember(id: string, value: unknown, seq: number): void {
+        this.cache.set(id, { value, seq, token: this.journal.cacheToken(id) });
+    }
+
     read<T>(key: PersistKey<T>): PersistReadResult<T> {
         const pending = this.dirty.get(key.id);
         if (pending) {
@@ -75,15 +91,15 @@ export class PersistStore implements PersistStoreContract {
                 seq: pending.seq,
             });
         }
-        const result = readDualSlot(this.backend, this.prefix, key);
+        const result = readDualSlot(this.reader, this.prefix, key);
         if (hasReadValue(result)) {
-            this.cache.set(key.id, { value: result.value, seq: result.seq });
-        }
+            this.remember(key.id, result.value, result.seq);
+        } else this.cache.delete(key.id);
         return result;
     }
 
     get<T>(key: PersistKey<T>): T {
-        const cached = this.cache.get(key.id);
+        const cached = this.dirty.get(key.id) ?? this.cached(key.id);
         if (cached !== undefined) {
             return cached.value as T;
         }
@@ -96,7 +112,7 @@ export class PersistStore implements PersistStoreContract {
         if (!hasReadValue(res)) {
             // Non-critical preferences fall back to defaultValue while read() preserves `corrupted` diagnostic
             const fallback = key.defaultValue();
-            this.cache.set(key.id, { value: fallback, seq: 0 });
+            this.remember(key.id, fallback, 0);
             return fallback;
         }
         return res.value;
@@ -105,19 +121,19 @@ export class PersistStore implements PersistStoreContract {
     set<T>(key: PersistKey<T>, value: T): void {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
         forgeInvariant(key.validate(value), 'FORGE_STORAGE_INVALID', `Invalid value for PersistKey "${key.id}"`);
-        const existingSeq = this.cache.get(key.id)?.seq ?? this.resolveDiskSeq(key);
+        const existingSeq = this.dirty.get(key.id)?.seq ?? this.cached(key.id)?.seq ?? this.resolveDiskSeq(key);
         const nextSeq = existingSeq + 1;
-        this.cache.set(key.id, { value, seq: nextSeq });
         this.dirty.set(key.id, {
             key: key as PersistKey<unknown>,
             value,
             seq: nextSeq,
+            token: this.journal.cacheToken(key.id),
         });
         this.armEndOfFrameFlush();
     }
 
     private resolveDiskSeq<T>(key: PersistKey<T>): number {
-        const disk = readDualSlot(this.backend, this.prefix, key);
+        const disk = readDualSlot(this.reader, this.prefix, key);
         forgeInvariant(
             disk.status !== 'incompatible',
             'FORGE_STORAGE_INCOMPATIBLE',
@@ -160,7 +176,14 @@ export class PersistStore implements PersistStoreContract {
         for (const item of entries) {
             const keyId = this.prefix.slice(basePrefix.length) + item.key.id;
             try {
-                writeDualSlot(this.backend, this.prefix, item.key, item.value, item.seq);
+                this.journal.replay(this.backend);
+                const seq =
+                    item.token === this.journal.cacheToken(item.key.id)
+                        ? item.seq
+                        : Math.max(item.seq, this.resolveDiskSeq(item.key) + 1);
+                writeDualSlot(this.backend, this.prefix, item.key, item.value, seq);
+                this.journal.invalidate(item.key.id);
+                this.remember(item.key.id, item.value, seq);
                 flushedKeys.push(keyId);
             } catch (error) {
                 // Retain dirty entry so caller or next flush can retry without losing latest in-memory value
@@ -183,11 +206,13 @@ export class PersistStore implements PersistStoreContract {
 
     remove<T>(key: PersistKey<T>): void {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
-        this.dirty.delete(key.id);
-        this.cache.delete(key.id);
+        this.journal.replay(this.backend);
         const paths = slotPaths(this.prefix, key.id);
         this.backend.removeItem(paths.backup);
         this.backend.removeItem(paths.primary);
+        this.dirty.delete(key.id);
+        this.cache.delete(key.id);
+        this.journal.invalidate(key.id);
     }
 
     dispose(): void {

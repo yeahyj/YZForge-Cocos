@@ -93,6 +93,42 @@ export class VirtualListGeometry<T> {
         }
         this.contentExtent = rowCount === 0 ? startPad + endPad : cursor + endPad;
     }
+    /** Re-measure one changed item; all remaining geometry uses cached heights. */
+    updateHeight(index: number, item: T): boolean {
+        const measure = this.layout.itemHeight;
+        if (typeof measure !== 'function') return false;
+        const height = measure(item, index);
+        const previous = this.itemHeights[index];
+        if (previous === height) return false;
+        this.itemHeights[index] = height;
+        const row = Math.floor(index / this.layout.columns);
+        const end = Math.min(this.itemHeights.length, (row + 1) * this.layout.columns);
+        if (this.horizontal) {
+            const delta = height - previous;
+            for (let i = index + 1; i < end; i++) this.crossOffsets[i] += delta;
+            const edge = (i: number) => this.crossOffsets[i] + this.itemHeights[i] + this.layout.paddingBottom;
+            const extent = edge(end - 1);
+            if (extent >= this.crossExtent) this.crossExtent = extent;
+            else if (extent - delta >= this.crossExtent) {
+                this.crossExtent = this.layout.paddingTop + this.layout.paddingBottom;
+                for (let r = 0; r < this.rowOffsets.length; r++)
+                    this.crossExtent = Math.max(
+                        this.crossExtent,
+                        edge(Math.min((r + 1) * this.layout.columns, this.itemHeights.length) - 1),
+                    );
+            }
+        } else {
+            let maxHeight = 0;
+            for (let i = row * this.layout.columns; i < end; i++) maxHeight = Math.max(maxHeight, this.itemHeights[i]);
+            const delta = maxHeight - this.rowExtents[row];
+            if (delta) {
+                this.rowExtents[row] = maxHeight;
+                for (let i = row + 1; i < this.rowOffsets.length; i++) this.rowOffsets[i] += delta;
+                this.contentExtent += delta;
+            }
+        }
+        return true;
+    }
     firstVisibleRow(offset: number): number {
         const rowCount = this.rowOffsets.length;
         if (rowCount === 0) return 0;
@@ -142,7 +178,10 @@ export class VirtualListGeometry<T> {
     alignedOffset(index: number, viewportMain: number, align: 'start' | 'center' | 'end'): number {
         const row = Math.floor(index / this.layout.columns);
         const rowStart = this.rowOffsets[row];
-        const rowH = this.rowExtents[row];
+        const rowH =
+            this.horizontal || typeof this.layout.itemHeight === 'number'
+                ? this.rowExtents[row]
+                : this.itemHeights[index];
         let targetOffset = rowStart;
         if (align === 'center') {
             targetOffset = rowStart - (viewportMain - rowH) / 2;

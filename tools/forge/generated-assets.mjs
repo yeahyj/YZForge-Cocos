@@ -39,7 +39,12 @@ export async function createGeneratedAssets(root, files, connect = createClient)
         client = connect(root);
         await client.call('get_project_info');
     } catch (error) {
-        if (error.code !== 'ENOENT' && error.cause?.code !== 'ECONNREFUSED') throw error;
+        const refused = (cause) =>
+            cause instanceof AggregateError
+                ? cause.errors.length > 0 && cause.errors.every(refused)
+                : cause?.code === 'ECONNREFUSED';
+        const missingConfig = !client && !(error instanceof AggregateError) && error.code === 'ENOENT';
+        if (!missingConfig && !refused(error instanceof AggregateError ? error : (error.cause ?? error))) throw error;
         for (const file of files) {
             const path = resolve(root, file.relPosix);
             await mkdir(dirname(path), { recursive: true });

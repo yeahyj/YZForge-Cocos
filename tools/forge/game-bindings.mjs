@@ -47,8 +47,15 @@ function auditAuthoredAccess(root, file, tree) {
     return diagnostics;
 }
 
-export async function auditGameBindings(root, config, workspace = createSourceWorkspace()) {
+import { indexViewDeclarations } from './view-declarations.mjs';
+
+export async function auditGameBindings(root, config, workspace = createSourceWorkspace(), layout) {
     const { diagnostics, views, components, summary, metrics } = await compileViewBindings(root, config, { workspace });
+    const index =
+        components && layout
+            ? indexViewDeclarations(root, layout, components, views)
+            : { byId: new Map(), diagnostics: [] };
+    diagnostics.push(...index.diagnostics);
     if (components) {
         const targets = new Set([...views.values()].map((view) => view.target));
         for (const issue of diagnostics) if (issue.code === 'FORGE_BINDING_ORPHAN') targets.add(issue.file);
@@ -69,5 +76,9 @@ export async function auditGameBindings(root, config, workspace = createSourceWo
                 );
         }
     }
-    return { diagnostics, metrics: { ...metrics, generatedClasses: summary.classes, generatedFields: summary.fields } };
+    return {
+        declarations: index.byId,
+        diagnostics,
+        metrics: { ...metrics, generatedClasses: summary.classes, generatedFields: summary.fields },
+    };
 }

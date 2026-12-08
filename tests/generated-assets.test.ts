@@ -41,6 +41,34 @@ test('preserves AssetDB UUIDs when a later creation batch fails', async (t) => {
     );
 });
 
+test('uses offline generation only when every connection in an aggregate was refused', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'forge-connections-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const file = { relPosix: 'generated.ts', kind: 'typescript', content: 'export {};\n' };
+    const failure = (code: string) => Object.assign(new Error(code), { code });
+    const aggregate = (...errors: (Error & { code: string })[]) =>
+        Object.assign(new AggregateError(errors), { code: errors[0].code });
+    const refused = failure('ECONNREFUSED'),
+        denied = failure('EACCES');
+    const generate = (error: Error) =>
+        createGeneratedAssets(root, [file], () => ({
+            async call() {
+                throw new TypeError('fetch failed', { cause: error });
+            },
+        }));
+    for (const error of [
+        aggregate(refused, denied),
+        aggregate(denied, refused),
+        aggregate(refused, aggregate(denied, refused)),
+    ]) {
+        await assert.rejects(generate(error), (errorThrown) => (errorThrown as Error).cause === error);
+        await assert.rejects(readFile(join(root, file.relPosix)), { code: 'ENOENT' });
+    }
+    await generate(aggregate(refused, aggregate(refused, refused)));
+    assert.equal(await readFile(join(root, file.relPosix), 'utf8'), file.content);
+    assert.ok(JSON.parse(await readFile(join(root, file.relPosix + '.meta'), 'utf8')).uuid);
+});
+
 test('resolves overrides and component removal independently for two instances of one prefab', async () => {
     const asset = { __uuid__: '52a6a8e4-de65-48e5-b07e-1ddfc290e5a5' };
     const source = [

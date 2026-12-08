@@ -46,7 +46,6 @@ export class CalendarClock implements CalendarClockContract {
         this.lastEstimateMs = initialNow;
         this.observedDayIdx = dayIndex(initialNow, this.rules);
         const initialKey = computeDayKey(initialNow, this.rules);
-        this.notifiedDayKeys.add(initialKey);
         this.dayKeySig = signal<string>(initialKey);
         this.stopState = clock.onStateChange(() => {
             if (this.disposed) return;
@@ -117,7 +116,7 @@ export class CalendarClock implements CalendarClockContract {
         const nextKey = computeDayKey(now, this.rules);
         const notify = currentIdx > this.observedDayIdx && !this.notifiedDayKeys.has(nextKey);
         this.observedDayIdx = currentIdx;
-        this.notifiedDayKeys.add(nextKey);
+        if (notify) this.notifiedDayKeys.add(nextKey);
         this.scheduleNextBoundaryWake(now);
         this.dayKeySig.set(nextKey);
         if (notify) {

@@ -13,6 +13,17 @@ import { ChannelSdkSession } from './channel-sdk-session';
 import { close, dispose, fullscreenBusy, initialize, inspect, notifyVisibility } from './sdk-operations';
 
 export type { ChannelCashier };
+type SessionArgs = ConstructorParameters<typeof ChannelSdkSession>;
+export interface GameSdkOptions {
+    readonly config: SessionArgs[0];
+    readonly runtime: SessionArgs[1];
+    readonly owner: SessionArgs[2];
+    readonly adapter: SessionArgs[3];
+    readonly clock: SessionArgs[4]['clock'];
+    readonly audio?: SessionArgs[4]['audio'];
+    readonly integrations?: SessionArgs[5];
+    readonly privacy?: SessionArgs[6];
+}
 export interface ChannelPurchaseDriver extends Pick<
     IapPlatformDriver,
     'queryUnfinishedTransactions' | 'finishTransaction'
@@ -90,8 +101,13 @@ export class GameSdk implements Disposable {
         return this.sdk.runtime;
     }
 
-    constructor(...args: ConstructorParameters<typeof ChannelSdkSession>) {
-        this.sdk = new ChannelSdkSession(...args);
+    constructor(options: GameSdkOptions);
+    constructor(...args: SessionArgs);
+    constructor(...args: [GameSdkOptions] | SessionArgs) {
+        if (args.length === 1) {
+            const { config, runtime, owner, adapter, clock, audio, integrations, privacy } = args[0];
+            this.sdk = new ChannelSdkSession(config, runtime, owner, adapter, { clock, audio }, integrations, privacy);
+        } else this.sdk = new ChannelSdkSession(...args);
     }
 
     get fullscreenBusy(): boolean {

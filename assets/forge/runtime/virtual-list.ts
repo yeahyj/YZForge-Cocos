@@ -47,6 +47,8 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             assertSyncFunction(options.initSlot, 'VirtualList.initSlot');
         }
 
+        const ownsScroll = () => this.host.ownsScroll?.(this.viewportNode, this.contentNode) ?? false;
+        const neededKeys = new Set<VirtualItemKey>();
         const listScope = options.owner.child('virtual-list') as Scope;
         const layout = normalizeLayout(options.layout);
         const horizontal = layout.direction === 'horizontal';
@@ -83,7 +85,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         const freeSlots: ResidentSlot<TNode, TCellState>[] = [];
         const activeByKey = new Map<VirtualItemKey, ResidentSlot<TNode, TCellState>>();
 
-        // Resolve template prototype (either embedded child or Part Prefab)
         let prototypeFactory: (() => TNode) | null = null;
         let readyPromise: Promise<void> = Promise.resolve();
         let warming = true;
@@ -96,7 +97,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 options.source.templateNode,
                 options.source.templateNodeName,
             );
-            // Keep embedded template permanently hidden in place!
             this.host.setActive(embedded, false);
             prototypeFactory = () => {
                 const clone = this.host.cloneNode(embedded);
@@ -200,7 +200,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 return;
             }
 
-            // Dispose previous slot Scope synchronously and advance generation BEFORE binding new data!
             if (slot.scope !== null) {
                 const prev = slot.scope;
                 slot.scope = null;
@@ -226,8 +225,7 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             assertSyncValue(options.bindSlot(ctx, slot.cellState), 'VirtualList.bindSlot');
         };
 
-        const rebuildMetrics = () => {
-            geometry.rebuild(items);
+        const resizeContent = () => {
             const main = Math.max(viewportMain, geometry.contentExtent);
             const cross = Math.max(viewportCross, geometry.crossExtent);
             const contentW = horizontal ? main : cross;
@@ -235,6 +233,10 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             this.host.setSize(this.contentNode, contentW, contentH);
         };
 
+        const rebuildMetrics = () => {
+            geometry.rebuild(items);
+            resizeContent();
+        };
         const syncContentPosition = () => {
             syncingPosition = true;
             try {
@@ -253,14 +255,14 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             const clamped = Math.max(0, Math.min(maxScroll, scrollOffset));
             if (clamped !== scrollOffset) {
                 scrollOffset = clamped;
-                syncContentPosition();
+                if (!scrollOnly || !ownsScroll()) syncContentPosition();
             }
 
             if (items.length === 0) {
                 windowCapacity = 0;
                 visibleStartIndex = 0;
                 visibleEndIndex = -1;
-                for (const slot of Array.from(activeByKey.values())) {
+                for (const slot of activeByKey.values()) {
                     parkSlot(slot);
                 }
                 return;
@@ -284,12 +286,12 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             visibleStartIndex = startIdx;
             visibleEndIndex = endIdx;
 
-            const neededKeys = new Set<VirtualItemKey>();
+            neededKeys.clear();
             for (let i = startIdx; i <= endIdx; i++) {
                 neededKeys.add(keys[i]);
             }
 
-            for (const [k, slot] of Array.from(activeByKey.entries())) {
+            for (const [k, slot] of activeByKey) {
                 if (!neededKeys.has(k)) {
                     parkSlot(slot);
                 }
@@ -309,7 +311,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             }
         };
 
-        // Pre-warm initial slot capacity
         const mainItemSize = horizontal ? layout.itemWidth : layout.itemHeight;
         const estimatedExtent = typeof mainItemSize === 'number' ? Math.max(1, mainItemSize) : 64;
         const estimatedRows = Math.ceil(viewportMain / estimatedExtent) + layout.overscanRows * 2 + 1;
@@ -347,7 +348,7 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         // Direct pointer/touch drag listener on viewportNode when no external ScrollView intercepts input
         const detachDrag = this.host.onDrag
             ? this.host.onDrag(this.viewportNode, (deltaX, deltaY) => {
-                  if (listScope.disposed) return;
+                  if (listScope.disposed || ownsScroll()) return;
                   const deltaMain = horizontal ? -deltaX : deltaY;
                   if (deltaMain === 0) return;
                   applyScrollPosition(scrollOffset + deltaMain);
@@ -387,8 +388,9 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 return items.length;
             },
 
-            setItems(nextItems: readonly T[], resetScroll = false): void {
+            setItems: (nextItems: readonly T[], resetScroll = false): void => {
                 forgeInvariant(!listScope.disposed, 'FORGE_SCOPE_DISPOSED', 'VirtualList is disposed');
+                const previousExtent = geometry.contentExtent;
                 const { nextKeys, seen } = indexVirtualItems(nextItems, options);
                 items = nextItems.slice();
                 keys = nextKeys;
@@ -397,7 +399,10 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 if (resetScroll) {
                     applyScrollPosition(0, true);
                 } else {
-                    // Force rebind for items whose object reference changed while keeping identical key
+                    if (geometry.contentExtent < previousExtent && ownsScroll()) {
+                        const pos = this.host.getPosition(this.contentNode);
+                        scrollOffset = horizontal ? originX - pos.x : pos.y - originY;
+                    }
                     reconcileWindow(true);
                 }
             },
@@ -411,29 +416,23 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 );
                 const prevKey = keys[index];
                 const nextKey = options.keyOf(item, index);
-                if (nextKey !== prevKey) {
-                    forgeInvariant(
-                        !keyIndexCheck.has(nextKey),
-                        'FORGE_VIRTUAL_LIST_DUPLICATE_KEY',
-                        `Duplicate item key "${String(nextKey)}"`,
-                    );
+                const changedKey = nextKey !== prevKey;
+                forgeInvariant(
+                    !changedKey || !keyIndexCheck.has(nextKey),
+                    'FORGE_VIRTUAL_LIST_DUPLICATE_KEY',
+                    'Duplicate item key: ' + nextKey,
+                );
+                const resized = geometry.updateHeight(index, item);
+                if (changedKey) {
                     keyIndexCheck.delete(prevKey);
                     keyIndexCheck.add(nextKey);
-                    const oldSlot = activeByKey.get(prevKey);
-                    if (oldSlot) {
-                        parkSlot(oldSlot);
-                    }
-                    items[index] = item;
                     keys[index] = nextKey;
-                    rebuildMetrics();
-                    reconcileWindow(false);
-                    return;
+                    const oldSlot = activeByKey.get(prevKey);
+                    if (oldSlot) parkSlot(oldSlot);
                 }
-
-                // Fast path: fixed height & unchanged key -> O(1) targeted slot update!
                 items[index] = item;
-                if (typeof layout.itemHeight === 'function') {
-                    rebuildMetrics();
+                if (resized) resizeContent();
+                if (changedKey || resized) {
                     reconcileWindow(false, nextKey);
                     return;
                 }

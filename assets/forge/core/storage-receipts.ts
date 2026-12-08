@@ -4,14 +4,16 @@ import type {
     PersistKey,
     PrepareOrderInput,
     ReadonlySignal,
+    Signal,
     ReceiptCommitOutcome,
     ReceiptDecision,
+    ReceiptDeliveryEvidence,
     ReceiptRecord,
     ReceiptStoreContract,
 } from '../contracts';
 import type { TransactionalPersistStore } from './storage';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
-import { computed, signal } from './signals';
+import { computed, signal, untracked } from './signals';
 import { computeChecksum, hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
 
 interface DurableReceiptLedger<TState> {
@@ -77,6 +79,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     private set ledger(next: DurableReceiptLedger<TState>) {
         this.ledgerSignal.set(next);
     }
+    private readonly observedOrders = new Map<string, Signal<number>>();
     private readonly stateSig;
     private readonly readNow: () => number;
 
@@ -144,10 +147,20 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         legacy = false,
     ): ReceiptRecord<TPayload> | undefined {
         const archiveKey = this.archiveKeyFor(orderId);
+        let foreignOrder: string | undefined;
+        const legacyId = legacy ? `receipt.${encodeURIComponent(this.ledgerId)}.${encodeURIComponent(orderId)}` : '';
         const key = legacy
             ? {
                   ...archiveKey,
-                  id: `receipt.${encodeURIComponent(this.options.ledgerId)}.${encodeURIComponent(orderId)}`,
+                  id: legacyId,
+                  validate: (value: unknown): value is ReceiptRecord => {
+                      if (!isReceiptRecord(value)) return false;
+                      if (value.orderId === orderId) return true;
+                      if (legacyId.slice('receipt.'.length).endsWith('.' + encodeURIComponent(value.orderId))) {
+                          foreignOrder = value.orderId;
+                      }
+                      return false;
+                  },
               }
             : archiveKey;
         const paths = slotPaths(this.journal.prefix, key.id);
@@ -157,6 +170,14 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         const res = readDualSlot(this.journal, this.journal.prefix, key);
         if (res.status === 'loaded' || res.status === 'migrated' || res.status === 'recovered') {
             return res.value as ReceiptRecord<TPayload>;
+        }
+        if (res.status === 'incompatible') throw new ForgeError('FORGE_STORAGE_INCOMPATIBLE', key.id);
+        if (foreignOrder !== undefined) {
+            throw new ForgeError('FORGE_RECEIPT_LEGACY_AMBIGUOUS', 'Legacy archive belongs to another order', {
+                ledgerId: this.ledgerId,
+                orderId,
+                foreignOrder,
+            });
         }
         throw new ForgeError('FORGE_STORAGE_CORRUPT', `Archived receipt "${orderId}" is corrupted`);
     }
@@ -179,6 +200,18 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             return found as ReceiptRecord<TPayload>;
         }
         return this.readArchivedReceipt<TPayload>(orderId);
+    }
+
+    /** A reactive lookup with dependencies limited to this order. */
+    observeReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined {
+        let revision = this.observedOrders.get(orderId);
+        if (!revision) this.observedOrders.set(orderId, (revision = signal(0)));
+        revision();
+        return untracked(() => this.getReceipt<TPayload>(orderId));
+    }
+
+    private notifyOrder(orderId: string): void {
+        this.observedOrders.get(orderId)?.update((version) => version + 1);
     }
 
     listPending(): readonly ReceiptRecord[] {
@@ -228,6 +261,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         // Persist durably BEFORE mutating in-memory ledger so disk failure leaves clean state
         writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, nextSeq);
         this.ledger = nextLedger;
+        this.notifyOrder(input.orderId);
         return record;
     }
 
@@ -235,7 +269,45 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         return this.journal.transaction(() => this.commit(input));
     }
 
-    private commit<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload> {
+    /** Report an ambiguous lookup before staging changes so the caller can retain its order in the same transaction. */
+    tryCommitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>) {
+        return this.journal.transaction(() => {
+            let receipt: ReceiptRecord<TPayload> | undefined;
+            try {
+                receipt = this.getReceipt<TPayload>(input.orderId);
+            } catch (error) {
+                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')
+                    return { status: 'pending-recovery' as const };
+                throw error;
+            }
+            return this.commit(input, undefined, { receipt });
+        });
+    }
+
+    reconcileLegacyOrder<TPayload>(
+        input: CommitOrderInput<TState, TPayload>,
+        evidence: ReceiptDeliveryEvidence,
+    ): ReceiptCommitOutcome<TState, TPayload> {
+        forgeInvariant(
+            evidence.ledgerId === this.ledgerId &&
+                evidence.orderId === input.orderId &&
+                (evidence.delivery === 'already-granted' || evidence.delivery === 'not-granted'),
+            'FORGE_RECEIPT_CONFLICT',
+            'Delivery evidence must identify this ledger, order and delivery status',
+        );
+        return this.journal.transaction(() => this.commit(input, evidence.delivery));
+    }
+
+    /** The payment driver verified a previously cancelled order for this recipient. */
+    restoreCancelledOrder<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload> {
+        return this.journal.transaction(() => this.commit(input, 'restore-cancelled'));
+    }
+
+    private commit<TPayload>(
+        input: CommitOrderInput<TState, TPayload>,
+        recovery?: 'already-granted' | 'not-granted' | 'restore-cancelled',
+        checked?: { receipt: ReceiptRecord<TPayload> | undefined },
+    ): ReceiptCommitOutcome<TState, TPayload> {
         assertSyncFunction(input.applyState, 'ReceiptStore.commitOrder applyState');
         forgeInvariant(
             typeof input.orderId === 'string' && input.orderId.length > 0,
@@ -243,7 +315,27 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             'orderId must be a non-empty string',
         );
         const { identity, payload } = receiptContents(input);
-        const existing = this.getReceipt<TPayload>(input.orderId);
+        let existing: ReceiptRecord<TPayload> | undefined;
+        let ambiguous = false;
+        try {
+            existing = checked ? checked.receipt : this.getReceipt<TPayload>(input.orderId);
+        } catch (error) {
+            if (
+                (recovery !== 'already-granted' && recovery !== 'not-granted') ||
+                !(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')
+            )
+                throw error;
+            ambiguous = true;
+        }
+        if (recovery) {
+            forgeInvariant(
+                ambiguous ||
+                    existing?.status === 'committed' ||
+                    (recovery === 'restore-cancelled' && existing?.status === 'cancelled'),
+                'FORGE_RECEIPT_CONFLICT',
+                'Order does not qualify for this recovery',
+            );
+        }
 
         if (existing) {
             forgeInvariant(
@@ -253,7 +345,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                 { orderId: input.orderId },
             );
             forgeInvariant(
-                existing.status !== 'cancelled',
+                existing.status !== 'cancelled' || recovery === 'restore-cancelled',
                 'FORGE_RECEIPT_CANCELLED',
                 'Cannot commit a cancelled order',
             );
@@ -281,10 +373,13 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             checksum: computeChecksum(identity),
         });
 
-        const nextState = assertSyncValue(
-            input.applyState(this.ledger.state, committedReceipt),
-            'ReceiptStore.commitOrder applyState',
-        ) as TState;
+        const nextState =
+            recovery === 'already-granted'
+                ? this.ledger.state
+                : (assertSyncValue(
+                      input.applyState(this.ledger.state, committedReceipt),
+                      'ReceiptStore.commitOrder applyState',
+                  ) as TState);
         forgeInvariant(
             this.options.validateState(nextState),
             'FORGE_RECEIPT_STATE_INVALID',
@@ -301,6 +396,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
 
         writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, nextSeq);
         this.ledger = nextLedger;
+        this.notifyOrder(input.orderId);
 
         return Object.freeze({
             status: 'committed',
@@ -338,6 +434,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                 continue;
             }
             changed = true;
+            this.notifyOrder(pending.orderId);
             const idx = workingReceipts.findIndex((r) => r.orderId === pending.orderId);
             if (decision.action === 'discard') {
                 workingSeq++;

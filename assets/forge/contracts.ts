@@ -41,6 +41,7 @@ export type {
     PrepareOrderInput,
     CommitOrderInput,
     ReceiptCommitOutcome,
+    ReceiptDeliveryEvidence,
     ReceiptStoreContract,
 } from './core/contracts-lifecycle';
 export type {

@@ -1,9 +1,11 @@
+import type { LobbyViewContext } from '../LobbyModuleEntry';
+import { definePage } from '@forge/runtime/cocos-views';
 import { _decorator, type Node } from 'cc';
 import type { RedDotEngineContract, UIManagerContract, ViewSessionHandle } from '@forge/contracts';
-import { effect, forgeInvariant } from '@forge/core';
+import { effect } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
-import { BattleStagePageKey } from '@code/shared/contracts/battle-contract';
-import { LobbyRedDots, LobbyShopPopupKey } from '@code/shared/contracts/lobby-contract';
+import { BattleStagePageKey, type BattleStageParams } from '@code/shared/contracts/battle-contract';
+import { LobbyAssets, LobbyHomePageKey, LobbyRedDots, LobbyShopPopupKey } from '@code/shared/contracts/lobby-contract';
 import type { AccountStore } from '../account/AccountStore';
 import { LobbyHomePageBinding } from './LobbyHomePageBinding';
 import { LobbyHomeViewModel } from './LobbyHomeViewModel';
@@ -18,17 +20,9 @@ export interface LobbyHomeDeps {
 }
 
 @ccclass('lobby.LobbyHomePage')
-export class LobbyHomePage extends LobbyHomePageBinding<void, void> {
-    private deps?: LobbyHomeDeps;
-
-    attachDeps(deps: LobbyHomeDeps): this {
-        this.deps = deps;
-        return this;
-    }
-
-    protected override onBind(session: ViewSessionHandle<void, void>): void {
-        forgeInvariant(this.deps !== undefined, 'LOBBY_DEPS_MISSING', 'LobbyHomePage requires attached dependencies');
-        const { account, ui, redDots, toasts } = this.deps;
+export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDeps> {
+    protected override onBind(session: ViewSessionHandle<void, void>, deps: LobbyHomeDeps): void {
+        const { account, ui, redDots, toasts } = deps;
         const vm = new LobbyHomeViewModel(account);
 
         this.lblTitle.string = 'YZForge 脚手架主城';
@@ -46,9 +40,17 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void> {
         });
 
         this.bindClick(this.btnPlay, () => {
-            void ui.open(BattleStagePageKey, vm.startBattle(1)).then((result) => {
+            let stage: BattleStageParams;
+            try {
+                stage = vm.startBattle(1);
+            } catch (error) {
+                console.error('[Lobby] Cannot reserve battle', error);
+                toasts.show('暂时无法分配局号，请检查存档后重试');
+                return;
+            }
+            void ui.open(BattleStagePageKey, stage).then((result) => {
                 if (session.scope.disposed) return;
-                if (result.status === 'completed' && result.value.earnedGold > 0) {
+                if (result.status === 'completed' && result.value.settlement === 'credited') {
                     toasts.show(
                         `果园丰收 ${result.value.harvestedFruit} 颗果实，获得 +${result.value.earnedGold} 金币！`,
                     );
@@ -59,3 +61,14 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void> {
         });
     }
 }
+
+export const HomePage = definePage({
+    key: LobbyHomePageKey,
+    prefab: LobbyAssets.homePrefab,
+    component: LobbyHomePage,
+    tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
+    cache: 'keepOne',
+    prepare({ account, ui, redDots, toasts }: LobbyViewContext) {
+        return { account, ui, redDots, toasts };
+    },
+});

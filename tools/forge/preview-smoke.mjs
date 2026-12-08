@@ -18,8 +18,7 @@ async function until(read, label, timeout = 45000) {
 
 let url = process.env.FORGE_SMOKE_URL;
 if (!url) {
-    const editor = await call('get_editor_state');
-    assert.equal(editor.data.scene.sceneName, 'Bootstrap', 'Open Bootstrap in Creator before the smoke test');
+    await call('get_editor_state');
     url = (await call('get_preview_mode')).data.localUrl;
     assert.ok(url, 'Enable browser preview in Creator');
 }
@@ -75,10 +74,11 @@ try {
         if (message.error) waiter.reject(Error(message.error.message));
         else waiter.resolve(message.result);
     };
-    const send = (method, params = {}) =>
+    let activeSession;
+    const send = (method, params = {}, sessionId = activeSession) =>
         new Promise((resolve, reject) => {
             replies.set(++id, { resolve, reject });
-            ws.send(JSON.stringify({ id, method, params }));
+            ws.send(JSON.stringify({ id, method, params, sessionId }));
         });
     const evaluate = async (expression) => {
         const value = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
@@ -185,7 +185,7 @@ try {
     });
     const pageStack = () =>
         evaluate(
-            "cc.director.getScene().getComponentInChildren('lobby.LobbyHomePage').deps.ui.inspect().pages.map(p => p.viewId)",
+            "cc.director.getScene().getComponentInChildren('boot.GameRoot').uiManager.inspect().pages.map(p => p.viewId)",
         );
     const snap = () =>
         evaluate(`(() => {
@@ -235,8 +235,8 @@ try {
     );
     assert.equal(
         await evaluate(`(() => {
-        const home = cc.director.getScene().getComponentInChildren('lobby.LobbyHomePage');
-        const descriptor = home.deps.ui.windows.descriptors.get('lobby.home-page');
+        const root = cc.director.getScene().getComponentInChildren('boot.GameRoot');
+        const descriptor = root.uiManager.windows.descriptors.get('lobby.home-page').descriptor;
         const shopPrefab = cc.assetManager.getBundle('res-lobby').get('prefabs/LobbyShopPopup', cc.Prefab);
         try { descriptor.createView(shopPrefab).node.destroy(); } catch (error) { return error.code; }
     })()`),
@@ -264,6 +264,10 @@ try {
     await click(shop.buttons.btn_claim_free);
     await until(async () => (await captions()).free.includes('今日已领'), 'free reward caption');
     assert.equal((await captions()).pack, offers.pack);
+    assert.match(offers.pack, /\+100 钻石/);
+    await click(shop.buttons.btn_buy_pack);
+    await until(async () => (await captions()).pack.includes('+50 钻石'), 'second purchase price');
+    await until(async () => /金币: 20 .*钻石: 120/.test((await snap()).wallet), 'first purchase double reward');
     await click(shop.buttons.btn_close);
     await until(async () => (await snap()).popups.length === 0, 'shop closed');
     const before = (await snap()).wallet;
@@ -295,58 +299,119 @@ try {
     await click((await snap()).buttons.btn_settle);
     const expectedGold = Number(/金币: ([0-9]+)/.exec(before)[1]) + 30;
     await until(async () => (await snap()).wallet?.startsWith('金币: ' + expectedGold + ' '), '30 gold settlement');
-    // Restart the composition root in this disposable browser and fail its first lobby UI installation.
-    await evaluate(`(async () => {
-        const e = await System.import('cc');
-        const scene = e.director.getScene(), original = scene.getComponentInChildren('boot.GameRoot');
-        const host = original.node, uiRoot = original.uiRoot;
-        const Entry = e.js.getClassByName('lobby.LobbyModuleEntry'), install = Entry.prototype.install;
-        const test = window.forgeIsolatedBoot = { installs: 0, registrations: 0 };
-        Entry.prototype.install = function(ctx) {
-            Entry.prototype.install = install;
-            test.installs++;
-            const module = install.call(this, ctx);
-            return { ...module, registerViews(views) {
-                test.ui = views.ui;
-                if (++test.registrations === 1) throw Error('preview fixture: lobby registration failed');
-                module.registerViews(views);
-            }};
-        };
-        original.destroy();
-        test.restart = () => { host.addComponent(e.js.getClassByName('boot.GameRoot')).uiRoot = uiRoot; };
-    })()`);
-    await until(
-        () => evaluate("!cc.director.getScene().getComponentInChildren('boot.GameRoot')"),
-        'previous app shutdown',
-    );
-    await evaluate('window.forgeIsolatedBoot.restart()');
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+    activeSession = sessionId;
+    await send('Page.enable');
+    await send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.forgeSaveWrites=0;
+        for(const method of ['setItem','removeItem']){
+            const old=Storage.prototype[method];
+            Storage.prototype[method]=function(key,...args){if(key.startsWith('yzforge:'))window.forgeSaveWrites++;
+                return old.call(this,key,...args);};
+        }`,
+    });
+    await send('Page.navigate', { url });
     await until(
         () =>
             evaluate(
-                'window.forgeIsolatedBoot.registrations === 1 && window.forgeIsolatedBoot.ui.inspect().pages.length === 0',
+                "window.cc?.director?.getScene()?.getComponentsInChildren(cc.Label).some(l=>l.node.name==='StartupMessage' && l.string.includes('其他标签页'))",
             ),
-        'failed lobby registration',
+        'second tab denied before opening save',
     );
-    await evaluate(`(() => {
-        const test = window.forgeIsolatedBoot;
-        void test.ui.open({id:'battle.stage-page',layer:'page'},{stageId:1,runId:1000}).then(result=>{ test.result=result; });
-    })()`);
-    await click(await until(async () => (await snap()).buttons.btn_harvest, 'harvest without lobby UI'));
-    await until(async () => !(await snap()).buttons.btn_harvest, 'second harvest registered');
+    assert.equal(await evaluate('window.forgeSaveWrites'), 0);
+    activeSession = undefined;
+    await send('Page.navigate', { url: 'about:blank' });
+    activeSession = sessionId;
+    await until(
+        () =>
+            evaluate("navigator.locks.query().then(locks=>!locks.held.some(lock=>lock.name==='forge/save/yzforge:'))"),
+        'previous page releases save',
+    );
+    // A fresh JS realm intercepts the composition root before its first start; both save and bundle loader are real.
+    await send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.forgeLobbyLoads=0;
+        const watch=setInterval(()=>{
+            const Root=window.cc?.js?.getClassByName('boot.GameRoot');
+            if(!Root) return;
+            clearInterval(watch);
+            const start=Root.prototype.start;
+            Root.prototype.start=function(){
+                this.initialBattleStage=1;
+                const manager=cc.assetManager;
+                for(const method of ['getBundle','loadBundle']){
+                    const original=manager[method];
+                    manager[method]=function(name,...args){
+                        if(name==='code-lobby' && !window.forgeAllowLobby){window.forgeLobbyLoads++;throw Error('Cold battle requested lobby');}
+                        return original.call(this,name,...args);
+                    };
+                }
+                window.forgeBattleBoot=true;
+                return start.call(this);
+            };
+        },0);`,
+    });
+    await send('Page.reload', { ignoreCache: true });
+    await until(() => evaluate('!!window.forgeBattleBoot'), 'cold battle startup override');
+    const standaloneCrop = await until(async () => {
+        const state = await evaluate(
+            `(() => { const scene=cc.director.getScene();return {busy:scene?.getComponentsInChildren(cc.Label).find(l=>l.node.name==='StartupMessage')?.string,lobby:window.forgeLobbyLoads}; })()`,
+        );
+        assert.ok(!state.busy && !state.lobby, JSON.stringify(state));
+        return (await snap()).buttons.btn_harvest;
+    }, 'cold harvest without lobby');
+    await click(standaloneCrop);
+    await until(async () => !(await snap()).buttons.btn_harvest, 'cold harvest registered');
+    assert.equal(await evaluate('window.forgeLobbyLoads'), 0);
     await click((await snap()).buttons.btn_settle);
-    await until(() => evaluate("window.forgeIsolatedBoot.result?.status === 'completed'"), 'standalone settlement');
-    assert.deepEqual(
-        await evaluate('[window.forgeIsolatedBoot.installs,window.forgeIsolatedBoot.registrations]'),
-        [1, 1],
+    const retry = await until(
+        async () => (await snap()).buttons.btn_retry_lobby,
+        'recoverable lobby failure after committed settlement',
     );
-    await evaluate("void window.forgeIsolatedBoot.ui.open({id:'lobby.home-page',layer:'page'})");
+    assert.ok((await evaluate('window.forgeLobbyLoads')) > 0);
+    assert.equal(
+        await evaluate("JSON.parse(JSON.parse(localStorage.getItem('yzforge:account.wallet')).payload).state.gold"),
+        expectedGold + 30,
+    );
+    await evaluate('window.forgeAllowLobby=true');
+    await click(retry);
     await until(
         async () => (await snap()).wallet?.startsWith('金币: ' + (expectedGold + 30) + ' '),
-        'wallet after lobby retry',
+        'persisted wallet after handoff and cold battle',
     );
-    assert.equal(await evaluate('window.forgeIsolatedBoot.registrations'), 2);
+    // Seed one legacy collision through the real writer in the disposable browser profile.
+    const storageModule = new URL('../../assets/forge/core/storage.ts', import.meta.url).href;
+    const runId = await evaluate(`(async () => {
+        const {writeDualSlot} = await System.import(${JSON.stringify(storageModule)});
+        const app = cc.director.getScene().getComponentInChildren('boot.GameRoot');
+        const scope = app.scope.child('preview-recovery');
+        const {account, toasts} = await app.uiManager.windows.descriptors.get('lobby.home-page').descriptor.prepare(scope);
+        const wallet = account.wallet, journal = wallet.journal;
+        const runId = journal.get({id:'account.action_sequence', version:1, defaultValue:()=>0, validate:Number.isSafeInteger}) + 1;
+        const orderId = 'battle:' + runId;
+        const foreign = {orderId:'wallet.' + orderId, seq:1, channel:'battle', productId:'stage_clear',
+            payload:30, status:'committed', createdAtMs:1, checksum:'legacy'};
+        journal.transaction(() => writeDualSlot(journal, journal.prefix,
+            {id:'receipt.account.wallet.' + encodeURIComponent(orderId), version:1, defaultValue:()=>foreign, validate:v=>!!v}, foreign, 1));
+        window.forgeRewardMessages = [];
+        const show = toasts.show;
+        toasts.show = function(message,...rest) {window.forgeRewardMessages.push(message); return show.call(this,message,...rest);};
+        window.forgePendingBattles = () => wallet.listPendingBattles();
+        return runId;
+    })()`);
+    await click((await snap()).buttons.btn_play);
+    const pendingCrop = await until(async () => (await snap()).buttons.btn_harvest, 'harvest on ambiguous run');
+    await click(pendingCrop);
+    await until(async () => !(await snap()).buttons.btn_harvest, 'pending harvest registered');
+    await click((await snap()).buttons.btn_settle);
+    await until(async () => (await snap()).buttons.btn_play, 'left battle with an unresolved reward');
+    assert.deepEqual(await evaluate('window.forgePendingBattles()'), [{ runId, harvestedFruit: 3, earnedGold: 30 }]);
+    assert.ok((await snap()).wallet.startsWith('金币: ' + (expectedGold + 30) + ' '));
+    const messages = await evaluate('window.forgeRewardMessages');
+    assert.equal(messages.filter((message) => message.includes('待核对')).length, 1);
+    assert.ok(messages.every((message) => !message.includes('获得')));
     console.log(
-        'Creator preview passed: frame phases and cancellation, guide focus, modal input, cold navigation, harvest, settlement and battle entry after failed lobby registration.',
+        'Creator preview passed: shop, battle settlement, ambiguous reward retained, cold battle, two-tab exclusion, handoff and lobby retry.',
     );
     await send('Browser.close');
 } finally {

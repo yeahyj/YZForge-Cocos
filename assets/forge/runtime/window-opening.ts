@@ -9,8 +9,7 @@ import type {
     ViewSessionHandle,
     OpenArgs,
 } from '../contracts';
-import { ForgeError } from '../core/errors';
-import { Scope } from '../core/scope';
+import { ForgeError, assertSyncValue, isPromiseLike } from '../core/errors';
 import type { TimingSample } from './telemetry';
 import type { ActiveViewRecord } from './ui-manager-types';
 import type { RuntimeNode } from './node-host';
@@ -36,9 +35,9 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
         return Object.freeze({ status: 'cancelled' });
     }
 
-    let rawDesc = stack.descriptors.get(key.id);
-    timing?.cache(rawDesc ? 'warm' : 'cold');
-    if (!rawDesc) {
+    let registration = stack.descriptors.get(key.id);
+    timing?.cache(registration ? 'warm' : 'cold');
+    if (!registration) {
         const lazyBundle = stack.findBundleLoader(key.id);
         if (lazyBundle) {
             let loadTask = stack.inFlightBundleLoads.get(lazyBundle.prefix);
@@ -63,139 +62,92 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
             if (options?.owner?.disposed || stack.disposed) {
                 return Object.freeze({ status: 'cancelled' });
             }
-            rawDesc = stack.descriptors.get(key.id);
+            registration = stack.descriptors.get(key.id);
         }
     }
-    if (!rawDesc) {
+    if (!registration) {
         const err = new ForgeError('FORGE_UI_VIEW_NOT_REGISTERED', `View "${key.id}" is not registered`);
         stack.opts.onError?.(err);
         return Object.freeze({ status: 'failed', error: err });
     }
     timing?.stage('code');
-    if (rawDesc.key.layer !== key.layer) {
+    if (registration.descriptor.key.layer !== key.layer) {
         const err = new ForgeError(
             'FORGE_UI_LAYER_MISMATCH',
-            `ViewKey "${key.id}" declared layer "${key.layer}" but registered as "${rawDesc.key.layer}"`,
+            `ViewKey "${key.id}" declared layer "${key.layer}" but registered as "${registration.descriptor.key.layer}"`,
         );
         stack.opts.onError?.(err);
         return Object.freeze({ status: 'failed', error: err });
     }
 
-    const descriptor = rawDesc as unknown as ViewDescriptor<P, R, UILayer, TNode>;
-    if (descriptor.prepare) {
-        const owner = options?.owner ?? stack.rootScope;
-        try {
-            const task = descriptor.prepare(owner);
-            if (task) await owner.guardAsync(task, undefined, 'prepare:' + key.id);
-        } catch (error) {
-            if (owner.disposed || stack.disposed) return Object.freeze({ status: 'cancelled' });
-            stack.opts.onError?.(error);
-            return Object.freeze({ status: 'failed', error });
-        }
-        if (owner.disposed || stack.disposed) return Object.freeze({ status: 'cancelled' });
-    }
-    timing?.stage('prepare');
+    const descriptor = registration.descriptor as unknown as ViewDescriptor<P, R, UILayer, TNode>;
+    const request = stack.preparing.get(instanceId);
+    if (request) request.registration = registration;
+    const owner = options.owner ?? stack.rootScope;
     const cachePolicy: ViewCachePolicy = descriptor.cachePolicy ?? 'none';
-
-    // Check `keepOne` idle pool first!
-    let shellScope: Scope;
-    let visualScope: Scope;
-    let viewInstance: ManagedViewInstance<P, R, TNode>;
-    let viewNode: TNode;
-    let generation: number;
-
-    const pooled = stack.idlePool.get(key.id);
-    if (pooled && !stack.opts.host.isDestroyed(pooled.node)) {
-        timing?.cache('pooled');
+    let pooled = stack.idlePool.get(key.id);
+    if (pooled) {
         stack.idlePool.delete(key.id);
-        shellScope = pooled.shellScope;
-        generation = ++pooled.generation;
-        visualScope = shellScope.child(`visual:g${generation}`);
-        viewInstance = pooled.view as ManagedViewInstance<P, R, TNode>;
-        viewNode = pooled.node;
-    } else {
-        if (pooled) {
-            stack.idlePool.delete(key.id);
+        if (stack.opts.host.isDestroyed(pooled.node)) {
             pooled.shellScope.dispose();
-        }
-        generation = 1;
-        shellScope = stack.rootScope.child(`shell:${key.id}:${stack.nextInstanceId + 1}`);
-        visualScope = shellScope.child(`visual:g${generation}`);
-
-        // Async preparation phase (Prefab + preloadAssets) guarded against caller `owner` cancellation!
-        let callerAbortedDuringPrep = false;
-        const offCallerPrep = options?.owner
-            ? options.owner.onDispose(() => {
-                  callerAbortedDuringPrep = true;
-                  shellScope.dispose();
-              })
-            : () => {};
-
-        let prefabAsset: unknown = undefined;
-        try {
-            if (descriptor.prefab) {
-                const syncPrefab = stack.opts.assets.acquireSync(descriptor.prefab, shellScope);
-                if (syncPrefab !== undefined) {
-                    prefabAsset = syncPrefab.asset;
-                } else {
-                    const lease = await stack.opts.assets.acquire(descriptor.prefab, shellScope);
-                    prefabAsset = lease.asset;
-                }
-            }
-            if (descriptor.preloadAssets && descriptor.preloadAssets.length > 0) {
-                await stack.opts.assets.preload(descriptor.preloadAssets, visualScope);
-            }
-        } catch (error) {
-            offCallerPrep();
-            shellScope.dispose();
-            if (callerAbortedDuringPrep || options?.owner?.disposed) {
-                return Object.freeze({ status: 'cancelled' });
-            }
-            stack.opts.onError?.(error);
-            return Object.freeze({ status: 'failed', error });
-        }
-        offCallerPrep();
-
-        if (callerAbortedDuringPrep || options?.owner?.disposed || stack.disposed) {
-            shellScope.dispose();
-            return Object.freeze({ status: 'cancelled' });
-        }
-
-        try {
-            viewInstance = descriptor.createView(prefabAsset, visualScope);
-            viewNode = viewInstance.node;
-        } catch (error) {
-            shellScope.dispose();
-            stack.opts.onError?.(error);
-            return Object.freeze({ status: 'failed', error });
-        }
+            pooled = undefined;
+        } else timing?.cache('pooled');
     }
-
-    // Preload any per-open preloadAssets when reusing a pooled instance too
-    if (pooled && descriptor.preloadAssets && descriptor.preloadAssets.length > 0) {
-        const discard = () => {
-            if (!stack.opts.host.isDestroyed(viewNode)) stack.opts.host.destroyNode(viewNode);
-            shellScope.dispose();
-        };
-        const detach = options.owner!.onDispose(discard);
-        try {
-            await stack.opts.assets.preload(descriptor.preloadAssets, visualScope);
-        } catch (error) {
+    const generation = pooled ? ++pooled.generation : 1;
+    const shellScope = pooled?.shellScope ?? stack.rootScope.child('shell:' + key.id + ':' + instanceId);
+    const visualScope = shellScope.child('visual:g' + generation);
+    let viewInstance: ManagedViewInstance<P, R, TNode> | undefined = pooled?.view as
+        ManagedViewInstance<P, R, TNode> | undefined;
+    const discard = () => {
+        if (viewInstance && !stack.opts.host.isDestroyed(viewInstance.node))
+            stack.opts.host.destroyNode(viewInstance.node);
+        if (!shellScope.disposed) shellScope.dispose();
+    };
+    const detach = owner.onDispose(discard);
+    const tasks: Promise<unknown>[] = [];
+    let data: unknown, prefabAsset: unknown;
+    try {
+        if (!pooled && descriptor.prefab) {
+            const warm = stack.opts.assets.acquireSync(descriptor.prefab, shellScope);
+            if (warm) prefabAsset = warm.asset;
+            else
+                tasks.push(
+                    stack.opts.assets.acquire(descriptor.prefab, shellScope).then((lease) => {
+                        prefabAsset = lease.asset;
+                    }),
+                );
+        }
+        if (descriptor.preloadAssets?.length)
+            tasks.push(stack.opts.assets.preload(descriptor.preloadAssets, visualScope));
+        const preparation = descriptor.prepare?.(owner, params);
+        if (isPromiseLike(preparation))
+            tasks.push(
+                Promise.resolve(preparation).then((value) => {
+                    data = value;
+                }),
+            );
+        else data = preparation;
+        if (tasks.length) await owner.guardAsync(Promise.all(tasks), undefined, 'prepare:' + key.id);
+        if (owner.disposed || stack.disposed) {
             discard();
-            if (options.owner?.disposed || stack.disposed) return { status: 'cancelled' };
-            stack.opts.onError?.(error);
-            return Object.freeze({ status: 'failed', error });
-        } finally {
-            detach();
+            return { status: 'cancelled' };
         }
+        timing?.stage('prepare');
+        viewInstance ??= descriptor.createView(prefabAsset, visualScope);
+    } catch (error) {
+        void Promise.allSettled(tasks);
+        discard();
+        if (owner.disposed || stack.disposed) return { status: 'cancelled' };
+        stack.opts.onError?.(error);
+        return { status: 'failed', error };
+    } finally {
+        detach();
     }
-
-    if (options?.owner?.disposed || stack.disposed) {
-        if (!stack.opts.host.isDestroyed(viewNode)) stack.opts.host.destroyNode(viewNode);
-        shellScope.dispose();
-        return Object.freeze({ status: 'cancelled' });
+    if (owner.disposed || stack.disposed) {
+        discard();
+        return { status: 'cancelled' };
     }
-
+    const viewNode = viewInstance.node;
     timing?.stage('resources');
     const preparedAtMs = stack.opts.clock.deviceNowMs();
     const businessScope = visualScope.child('business');
@@ -222,6 +174,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     const record: ActiveViewRecord<P, R, TNode> = {
         instanceId,
         generation,
+        registration,
         descriptor,
         node: viewNode,
         blockerNode,
@@ -278,7 +231,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
             stack.insertIntoLayer(layerRecord);
             stack.updateInput();
             if (businessScope.disposed) return;
-            viewInstance.onMount(session);
+            assertSyncValue(viewInstance.onMount(session, data), 'view.onMount');
 
             timing?.stage('mount');
             record.timestamps.mountedAtMs = stack.opts.clock.deviceNowMs();

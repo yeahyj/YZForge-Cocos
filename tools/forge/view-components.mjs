@@ -29,7 +29,7 @@ export async function readViewComponents(root, patterns, workspace) {
             baseUrl: root,
             paths: config?.compilerOptions?.paths,
             target: ts.ScriptTarget.ESNext,
-            noLib: true,
+            lib: ['lib.es2022.d.ts'],
             types: [],
         },
     );
@@ -105,7 +105,25 @@ export async function readViewComponents(root, patterns, workspace) {
                 importPath?.startsWith('.') &&
                 (baseImport.propertyName ?? baseImport.name).text === name + 'Binding' &&
                 resolve(dirname(file), importPath.replace(/\.ts$/, '') + '.ts') === expectedFile;
+            let defaultTransition = false;
+            const ancestors = new Set();
+            for (
+                let current = declaration;
+                current && !ancestors.has(current);
+                current = baseDeclaration(current, checker)
+            ) {
+                ancestors.add(current);
+                const property = current.members.find(
+                    (member) => member.name?.getText() === 'enableDefaultPopupTransition',
+                );
+                if (property) {
+                    defaultTransition = property.initializer?.kind === ts.SyntaxKind.TrueKeyword;
+                    break;
+                }
+                if (current === forgeView) break;
+            }
             const script = {
+                defaultTransition,
                 path,
                 name,
                 registered,
@@ -127,6 +145,8 @@ export async function readViewComponents(root, patterns, workspace) {
     }
     return {
         authored,
+        checker,
+        program,
         byFile,
         byName,
         byUuid,

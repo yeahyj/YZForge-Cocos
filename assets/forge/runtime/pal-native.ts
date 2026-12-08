@@ -9,28 +9,19 @@ export {
     NativeOrderedEventBridge,
 } from './native-events';
 
-export interface HotUpdateFileEntry {
-    readonly path: string;
-    readonly sizeBytes: number;
-    readonly checksum: string;
-}
-
-export interface HotUpdateBundleEntry {
-    readonly bundle: string;
-    readonly version: string;
-    readonly required: boolean;
-    readonly dependencies?: readonly string[];
-    readonly files: readonly HotUpdateFileEntry[];
-}
-
-export interface HotUpdateReleaseManifest {
-    readonly releaseId: string;
-    readonly minClientVersion: string;
-    readonly maxClientVersion?: string;
-    readonly assetFormatVersion: number;
-    readonly bundles: readonly HotUpdateBundleEntry[];
-    readonly signature: string;
-}
+import {
+    canonicalizeManifestForSignature,
+    validateReleaseManifest,
+    type HotUpdateFileEntry,
+    type HotUpdateReleaseManifest,
+    type HotUpdateBundleEntry,
+} from './hot-update-manifest';
+export {
+    canonicalizeManifestForSignature,
+    type HotUpdateFileEntry,
+    type HotUpdateBundleEntry,
+    type HotUpdateReleaseManifest,
+} from './hot-update-manifest';
 
 export interface HotUpdateFsAdapter {
     readFile(path: string): Uint8Array | null;
@@ -65,33 +56,6 @@ export interface HotUpdateApplyResult {
     readonly reusedFiles: number;
     readonly downloadedFiles: number;
     readonly error?: string;
-}
-
-function compareSemver(a: string, b: string): number {
-    const pa = a.split('.').map((x) => Number.parseInt(x, 10) || 0);
-    const pb = b.split('.').map((x) => Number.parseInt(x, 10) || 0);
-    const len = Math.max(pa.length, pb.length);
-    for (let i = 0; i < len; i++) {
-        const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-        if (diff !== 0) return diff > 0 ? 1 : -1;
-    }
-    return 0;
-}
-
-export function canonicalizeManifestForSignature(manifest: HotUpdateReleaseManifest): string {
-    return JSON.stringify({
-        releaseId: manifest.releaseId,
-        minClientVersion: manifest.minClientVersion,
-        maxClientVersion: manifest.maxClientVersion ?? null,
-        assetFormatVersion: manifest.assetFormatVersion,
-        bundles: manifest.bundles.map((b) => ({
-            bundle: b.bundle,
-            version: b.version,
-            required: b.required,
-            dependencies: b.dependencies ?? [],
-            files: b.files.map((f) => ({ path: f.path, sizeBytes: f.sizeBytes, checksum: f.checksum })),
-        })),
-    });
 }
 
 const POINTER_PRIMARY_PATH = 'hotupdate/active-pointer.json';
@@ -219,45 +183,8 @@ export class HotUpdateValidator {
         }
     }
 
-    validateManifest(manifest: HotUpdateReleaseManifest): {
-        ok: boolean;
-        reason?: 'invalid-signature' | 'incompatible-client' | 'invalid-dependency';
-    } {
-        const canonical = canonicalizeManifestForSignature(manifest);
-        if (!this.opts.verifySignature(canonical, manifest.signature)) {
-            return { ok: false, reason: 'invalid-signature' };
-        }
-        if (manifest.assetFormatVersion !== this.opts.assetFormatVersion) {
-            return { ok: false, reason: 'incompatible-client' };
-        }
-        if (compareSemver(this.opts.clientVersion, manifest.minClientVersion) < 0) {
-            return { ok: false, reason: 'incompatible-client' };
-        }
-        if (manifest.maxClientVersion && compareSemver(this.opts.clientVersion, manifest.maxClientVersion) > 0) {
-            return { ok: false, reason: 'incompatible-client' };
-        }
-
-        const bundleNames = new Set(manifest.bundles.map((b) => b.bundle));
-        const segment = (name: string) => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(name);
-        if (!segment(manifest.releaseId) || bundleNames.size !== manifest.bundles.length)
-            return { ok: false, reason: 'invalid-dependency' };
-        for (const b of manifest.bundles) {
-            if (
-                !segment(b.bundle) ||
-                b.bundle === 'manifest.json' ||
-                new Set(b.files.map((f) => f.path)).size !== b.files.length ||
-                b.files.some(
-                    (f) => !f.path.split('/').every(segment) || !Number.isSafeInteger(f.sizeBytes) || f.sizeBytes < 0,
-                )
-            )
-                return { ok: false, reason: 'invalid-dependency' };
-            for (const dep of b.dependencies ?? []) {
-                if (!bundleNames.has(dep)) {
-                    return { ok: false, reason: 'invalid-dependency' };
-                }
-            }
-        }
-        return { ok: true };
+    validateManifest(manifest: HotUpdateReleaseManifest) {
+        return validateReleaseManifest(manifest, this.opts);
     }
 
     private fileStagePath(releaseId: string, bundle: string, filePath: string): string {
@@ -301,11 +228,9 @@ export class HotUpdateValidator {
         if (!check.ok) {
             return {
                 status:
-                    check.reason === 'invalid-signature'
-                        ? 'invalid-signature'
-                        : check.reason === 'incompatible-client'
-                          ? 'incompatible-client'
-                          : 'failed',
+                    check.reason === 'invalid-signature' || check.reason === 'incompatible-client'
+                        ? check.reason
+                        : 'failed',
                 activeReleaseId: this.readPointer().activeReleaseId,
                 downloadedBundles: [],
                 reusedFiles: 0,
@@ -330,11 +255,14 @@ export class HotUpdateValidator {
         }
 
         if ([pointer.activeReleaseId, pointer.previousReleaseId].includes(manifest.releaseId)) {
-            const saved = this.readText(this.manifestPath(manifest.releaseId));
-            if (
-                !saved ||
-                canonicalizeManifestForSignature(JSON.parse(saved)) !== canonicalizeManifestForSignature(manifest)
-            )
+            let installed: string | undefined;
+            try {
+                const saved = this.readText(this.manifestPath(manifest.releaseId));
+                if (saved) installed = canonicalizeManifestForSignature(JSON.parse(saved));
+            } catch {
+                /* An unreadable manifest cannot authorize replacement. */
+            }
+            if (installed !== canonicalizeManifestForSignature(manifest))
                 return {
                     status: 'failed',
                     activeReleaseId: pointer.activeReleaseId,
@@ -357,6 +285,15 @@ export class HotUpdateValidator {
         let reusedFiles = 0;
         let downloadedFiles = 0;
         const downloadedBundles: string[] = [];
+        const staging = `hotupdate/staging/${manifest.releaseId}`;
+        const superseded = (current: HotUpdateStatePointer): HotUpdateApplyResult => ({
+            status: 'superseded',
+            activeReleaseId: current.activeReleaseId,
+            downloadedBundles,
+            reusedFiles,
+            downloadedFiles,
+        });
+        const downloads: Array<{ path: string; dest: string; file: HotUpdateFileEntry }> = [];
 
         try {
             for (const b of orderedBundles) {
@@ -372,14 +309,23 @@ export class HotUpdateValidator {
                         reusedFiles++;
                         continue;
                     }
+                    const path = `${staging}/f-${f.sizeBytes}-${encodeURIComponent(f.checksum)}/${b.bundle}/${f.path}`;
+                    const cached = this.opts.fs.readFile(path);
+                    downloads.push({ path, dest, file: f });
+                    if (cached && cached.byteLength === f.sizeBytes && this.opts.digest(cached) === f.checksum) {
+                        reusedFiles++;
+                        continue;
+                    }
                     const payload = await this.opts.downloadFile(manifest.releaseId, b.bundle, f.path);
+                    const current = this.readPointer();
+                    if (current.revision !== pointer.revision) return superseded(current);
                     if (payload.byteLength !== f.sizeBytes || this.opts.digest(payload) !== f.checksum) {
                         throw new ForgeError(
                             'FORGE_HOTUPDATE_CORRUPT_FILE',
                             `Digest mismatch on ${b.bundle}/${f.path} in release ${manifest.releaseId}`,
                         );
                     }
-                    this.opts.fs.writeFile(dest, payload);
+                    this.opts.fs.writeFile(path, payload);
                     downloadedFiles++;
                     bundleFetchedAny = true;
                 }
@@ -388,24 +334,23 @@ export class HotUpdateValidator {
                 }
             }
 
-            // Final whole-release verification before touching active pointer!
-            if (!this.verifyReleaseIntegrity(manifest, orderedBundles)) {
-                throw new ForgeError(
-                    'FORGE_HOTUPDATE_VERIFY_FAILED',
-                    'Staged release failed whole-version verification',
-                );
-            }
-
             const current = this.readPointer();
-            if (current.revision !== pointer.revision) {
-                return {
-                    status: 'superseded',
-                    activeReleaseId: current.activeReleaseId,
-                    downloadedBundles,
-                    reusedFiles,
-                    downloadedFiles,
-                };
+            if (current.revision !== pointer.revision) return superseded(current);
+            // No await between revision check, installation and publishing the pointer.
+            for (const { path, dest, file } of downloads) {
+                const bytes = this.opts.fs.readFile(path);
+                forgeInvariant(
+                    bytes && bytes.byteLength === file.sizeBytes && this.opts.digest(bytes) === file.checksum,
+                    'FORGE_HOTUPDATE_VERIFY_FAILED',
+                    'Invalid staged file: ' + path,
+                );
+                this.opts.fs.writeFile(dest, bytes);
             }
+            forgeInvariant(
+                this.verifyReleaseIntegrity(manifest, orderedBundles),
+                'FORGE_HOTUPDATE_VERIFY_FAILED',
+                'Installed bytes failed verification',
+            );
             this.writeText(this.manifestPath(manifest.releaseId), JSON.stringify(manifest));
 
             this.writePointerAtomically({
@@ -418,6 +363,11 @@ export class HotUpdateValidator {
                 bootAttempts: 0,
             });
 
+            try {
+                this.opts.fs.removePath(staging);
+            } catch {
+                /* Already published. A later retry can reuse or discard verified staged files. */
+            }
             return {
                 status: 'activated',
                 activeReleaseId: manifest.releaseId,

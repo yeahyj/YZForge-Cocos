@@ -15,7 +15,7 @@ function missingAsNull(cause) {
     throw cause;
 }
 
-function renderViewBinding(view) {
+export function renderViewBinding(view) {
     const types = new Map(view.fields.map(({ component }) => [component.serialized ?? 'cc.Node', component]));
     const names = new Map();
     const imports = new Map();
@@ -50,7 +50,7 @@ function renderViewBinding(view) {
                 .join(', ');
             return `import { ${symbols} } from ${JSON.stringify(module)};`;
         }),
-        `export abstract class ${view.className}<P = void, R = void> extends ForgeView<P, R> {`,
+        `export abstract class ${view.className}<P = void, R = void, Data = unknown> extends ForgeView<P, R, Data> {`,
     ];
     for (const { name, path, component } of view.fields) {
         const local = names.get(component.serialized ?? 'cc.Node');

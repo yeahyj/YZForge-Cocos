@@ -312,6 +312,12 @@ export interface CommitOrderInput<TState, TPayload = unknown> {
     readonly applyState: (currentState: TState, receipt: ReceiptRecord<TPayload>) => NotPromise<TState>;
 }
 
+export interface ReceiptDeliveryEvidence {
+    readonly ledgerId: string;
+    readonly orderId: string;
+    readonly delivery: 'already-granted' | 'not-granted';
+}
+
 export interface ReceiptCommitOutcome<TState, TPayload = unknown> {
     readonly status: 'committed' | 'duplicate';
     readonly seq: number;
@@ -328,6 +334,13 @@ export interface ReceiptStoreContract<TState> {
     readonly lastSeq: number;
     getState(): TState;
     getReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined;
+    /** Reactive lookup scoped to changes of one specific order. */
+    observeReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined;
+    /** Resolve only a colliding legacy archive using independent delivery history for this ledger and order. */
+    reconcileLegacyOrder<TPayload>(
+        input: CommitOrderInput<TState, TPayload>,
+        evidence: ReceiptDeliveryEvidence,
+    ): ReceiptCommitOutcome<TState, TPayload>;
     listPending(): readonly ReceiptRecord[];
     /** Persists a `pending` order record before invoking an external/simulated payment channel. */
     prepareOrder<TPayload>(input: PrepareOrderInput<TPayload>): ReceiptRecord<TPayload>;
@@ -337,6 +350,10 @@ export interface ReceiptStoreContract<TState> {
      * Mismatched payload for an existing `orderId` throws `FORGE_RECEIPT_CONFLICT`.
      */
     commitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload>;
+    /** Lets an enclosing transaction persist the original order when its legacy archive is ambiguous. */
+    tryCommitOrder<TPayload>(
+        input: CommitOrderInput<TState, TPayload>,
+    ): ReceiptCommitOutcome<TState, TPayload> | { readonly status: 'pending-recovery' };
     /**
      * Reconciles unconfirmed `pending` orders on startup/re-entry.
      * A commit updates the balance. Cancel durably closes the order, discard removes it,

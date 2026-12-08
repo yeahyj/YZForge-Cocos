@@ -1,4 +1,4 @@
-import { _decorator, Color, Game, game, Label, Node, sys, UIOpacity, UITransform } from 'cc';
+import { _decorator, Button, Color, Game, game, Label, Node, sys, UIOpacity, UITransform } from 'cc';
 import { BYTEDANCE, WECHAT } from 'cc/env';
 import type { StorageBackend } from '@forge/contracts';
 import {
@@ -8,6 +8,7 @@ import {
     Scope,
     TransactionalPersistStore,
     createMiniGameStorageBackend,
+    acquireWebStorageWriter,
     type MiniGameStorageApi,
 } from '@forge/core';
 import { AndroidBackRouter, AssetCache, RedDotEngine, ToastQueue, UIManager } from '@forge/runtime';
@@ -23,16 +24,19 @@ import {
 import { ForgeComponent } from '@forge/runtime/forge-component';
 import type {
     BattleInstallContext,
-    AccountInstallContext,
-    LobbyModule,
+    LobbyInstallContext,
     FeatureBundleInstaller,
 } from '@code/shared/contracts/app-contract';
-import { BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS } from '@code/shared/contracts/battle-contract';
+import { BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS, BattleStagePageKey } from '@code/shared/contracts/battle-contract';
 import { LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS, LobbyHomePageKey } from '@code/shared/contracts/lobby-contract';
+
+import { WalletLedger } from '@code/shared/wallet/WalletLedger';
 
 const { ccclass, property } = _decorator;
 
-function resolveStorageBackend(): StorageBackend {
+const SAVE_PREFIX = 'yzforge:';
+let nativeSaveOwner: Scope | undefined;
+async function resolveStorageBackend(owner: Scope): Promise<StorageBackend> {
     const globals = globalThis as typeof globalThis & {
         wx?: Partial<MiniGameStorageApi>;
         tt?: Partial<MiniGameStorageApi>;
@@ -43,6 +47,16 @@ function resolveStorageBackend(): StorageBackend {
         typeof api?.removeStorageSync === 'function' &&
         typeof api?.getStorageInfoSync === 'function';
 
+    if (sys.isBrowser && !sys.isNative && !WECHAT && !BYTEDANCE) {
+        if (!sys.localStorage)
+            throw new ForgeError('FORGE_STORAGE_WRITER_UNAVAILABLE', 'Shared storage is unavailable');
+        return acquireWebStorageWriter(sys.localStorage, SAVE_PREFIX, owner);
+    }
+    if (nativeSaveOwner) throw new ForgeError('FORGE_STORAGE_BUSY', 'Another game session owns this save');
+    nativeSaveOwner = owner;
+    owner.onDispose(() => {
+        nativeSaveOwner = undefined;
+    });
     if (WECHAT && isMini(globals.wx)) return createMiniGameStorageBackend(globals.wx);
     if (BYTEDANCE && isMini(globals.tt)) return createMiniGameStorageBackend(globals.tt);
     if (sys.localStorage) return sys.localStorage;
@@ -81,23 +95,48 @@ async function loadInstaller<C, R>(bundle: string, entry: string): Promise<Featu
 export class GameRoot extends ForgeComponent {
     @property(Node) private uiRoot: Node | null = null;
 
+    @property({ tooltip: 'Positive stage ID starts directly in battle' }) initialBattleStage = 0;
     private appScope?: Scope;
+    private windows?: UIManager<Node>;
+    get uiManager() {
+        return this.windows;
+    }
 
     protected start(): void {
-        const uiRoot = this.uiRoot ?? this.node;
-
         const rootScope = new Scope('app');
         this.appScope = rootScope;
+        void resolveStorageBackend(rootScope)
+            .then((backend) => {
+                if (!rootScope.disposed) this.startWithStorage(rootScope, backend);
+            })
+            .catch((error: unknown) => {
+                if (rootScope.disposed) return;
+                rootScope.dispose();
+                console.error('[GameRoot] Cannot start game', error);
+                const message = new Node('StartupMessage');
+                const root = this.uiRoot ?? this.node;
+                message.layer = root.layer;
+                root.addChild(message);
+                const label = message.addComponent(Label);
+                label.string =
+                    error instanceof ForgeError && error.code === 'FORGE_STORAGE_BUSY'
+                        ? '游戏已在其他标签页运行，关闭后可重新进入'
+                        : '无法安全打开存档，请重新进入';
+                this.scope.onDispose(() => message.destroy());
+            });
+    }
 
+    private startWithStorage(rootScope: Scope, storageBackend: StorageBackend): void {
+        const uiRoot = this.uiRoot ?? this.node;
         const host = createCocosNodeHost();
         const clock = createCocosClockDriver(rootScope);
         const calendarClock = rootScope.own(new CalendarClock(clock));
         const assets = rootScope.own(new AssetCache(createCocosAssetDriver()));
         const ui = rootScope.own(new UIManager<Node>({ rootNode: uiRoot, host, assets, clock }));
+        this.windows = ui;
         const redDots = rootScope.own(new RedDotEngine<Node>(host));
-        const storageBackend = resolveStorageBackend();
         const persist = rootScope.own(
-            new PersistStore('yzforge:', storageBackend, {
+            new PersistStore(SAVE_PREFIX, storageBackend, {
                 scheduleEndOfFrame: (flush) => onceCocosFrame('afterDraw', flush),
             }),
         );
@@ -149,7 +188,7 @@ export class GameRoot extends ForgeComponent {
         );
         bindCocosAndroidBackKey(backRouter, rootScope);
 
-        const storage = rootScope.own(TransactionalPersistStore.open(storageBackend, 'yzforge:', persist));
+        const storage = rootScope.own(TransactionalPersistStore.open(storageBackend, SAVE_PREFIX, persist));
         const feature = <T, R>(label: string, load: () => Promise<T>, install: (loaded: T, scope: Scope) => R) => {
             let installed: Promise<R> | undefined;
             return () => {
@@ -168,37 +207,76 @@ export class GameRoot extends ForgeComponent {
                 return installed;
             };
         };
-        const account = feature(
-            'lobby.account',
-            () => loadInstaller<AccountInstallContext, LobbyModule<Node>>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),
-            (entry) => entry.install({ calendarClock, storage }),
-        );
-        const lobby = feature('lobby.views', account, (module, scope) =>
-            module.registerViews({ scope, ui, assets, toasts, redDots }),
+        const wallet = new WalletLedger(storage);
+        const lobby = feature(
+            'lobby.views',
+            () => loadInstaller<LobbyInstallContext<Node>, void>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),
+            (entry, scope) => entry.install({ scope, ui, assets, redDots, toasts, wallet, calendarClock }),
         );
         const battle = feature(
             'battle.views',
-            () =>
-                Promise.all([
-                    loadInstaller<BattleInstallContext<Node>, void>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
-                    account(),
-                ]),
-            ([entry, module], scope) =>
-                entry.install({ scope, ui, assets, toasts, clock, settleBattle: module.settleBattle }),
+            () => loadInstaller<BattleInstallContext<Node>, void>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
+            (entry, scope) =>
+                entry.install({
+                    scope,
+                    ui,
+                    assets,
+                    toasts,
+                    clock,
+                    settleBattle: (reward) => wallet.settleBattle(reward),
+                }),
         );
         rootScope.own(ui.registerBundleLoader('lobby.', lobby));
         rootScope.own(ui.registerBundleLoader('battle.', battle));
 
-        void ui.open(LobbyHomePageKey, undefined, { owner: rootScope }).then((result) => {
-            if (result.status === 'failed' && !rootScope.disposed) {
-                console.error('[GameRoot] Failed to open LobbyHomePage', result.error);
-                toasts.show('主界面加载失败，请重新进入');
-            }
-        });
+        const openLobby = () => {
+            if (rootScope.disposed) return;
+            void ui.open(LobbyHomePageKey, undefined, { owner: rootScope }).then((result) => {
+                if (result.status !== 'failed' || rootScope.disposed) return;
+                console.error('[GameRoot] Lobby unavailable', result.error);
+                const owner = rootScope.child('retry-lobby');
+                const retry = new Node('btn_retry_lobby');
+                retry.layer = uiRoot.layer;
+                uiRoot.addChild(retry);
+                const label = retry.addComponent(Label);
+                label.string = '大厅加载失败，点击重试';
+                label.fontSize = 30;
+                label.lineHeight = 38;
+                retry.addComponent(Button);
+                const again = () => {
+                    owner.dispose();
+                    openLobby();
+                };
+                retry.on(Button.EventType.CLICK, again);
+                owner.onDispose(() => {
+                    retry.off(Button.EventType.CLICK, again);
+                    retry.destroy();
+                });
+            });
+        };
+        if (this.initialBattleStage <= 0) {
+            openLobby();
+            return;
+        }
+        void ui
+            .open(
+                BattleStagePageKey,
+                { stageId: this.initialBattleStage, runId: wallet.reserveActionId() },
+                { owner: rootScope },
+            )
+            .then((result) => {
+                if (rootScope.disposed || result.status === 'cancelled') return;
+                if (result.status === 'failed') {
+                    console.error('[GameRoot] Battle unavailable', result.error);
+                    toasts.show('关卡加载失败，正在返回大厅');
+                }
+                openLobby();
+            });
     }
 
     protected override onDispose(): void {
         this.appScope?.dispose();
         this.appScope = undefined;
+        this.windows = undefined;
     }
 }
