@@ -1,4 +1,17 @@
-import { _decorator, Button, Color, Game, game, Label, Node, sys, UIOpacity, UITransform } from 'cc';
+import {
+    _decorator,
+    Button,
+    Color,
+    Game,
+    game,
+    Graphics,
+    Label,
+    LabelOutline,
+    Node,
+    sys,
+    UIOpacity,
+    UITransform,
+} from 'cc';
 import { BYTEDANCE, WECHAT } from 'cc/env';
 import type { StorageBackend } from '@forge/contracts';
 import {
@@ -87,6 +100,20 @@ async function loadInstaller<C, R>(bundle: string, entry: string): Promise<Featu
     throw new ForgeError('FORGE_BUNDLE_INSTALLER_INVALID', 'Loaded bundle entry does not implement install()');
 }
 
+function drawWarmPill(node: Node, width: number, height: number): void {
+    const bg = new Node('PillBg');
+    bg.layer = node.layer;
+    bg.addComponent(UITransform).setContentSize(width, height);
+    const g = bg.addComponent(Graphics);
+    g.fillColor = new Color(46, 28, 16, 232);
+    g.strokeColor = new Color(242, 202, 122, 240);
+    g.lineWidth = 3;
+    g.roundRect(-width / 2, -height / 2, width, height, height / 2);
+    g.fill();
+    g.stroke();
+    node.addChild(bg);
+}
+
 /** Bootstrap 场景的启动组件。它取得存档写入权后创建钱包、窗口和资源缓存，按需安装大厅或战斗分包。 */
 @ccclass('boot.GameRoot')
 export class GameRoot extends ForgeComponent {
@@ -113,16 +140,24 @@ export class GameRoot extends ForgeComponent {
                 if (rootScope.disposed) return;
                 rootScope.dispose();
                 console.error('[GameRoot] Cannot start game', error);
-                const message = new Node('StartupMessage');
                 const root = this.uiRoot ?? this.node;
+                const holder = new Node('StartupNotice');
+                holder.layer = root.layer;
+                holder.addComponent(UITransform).setContentSize(760, 88);
+                drawWarmPill(holder, 760, 88);
+                root.addChild(holder);
+                const message = new Node('StartupMessage');
                 message.layer = root.layer;
-                root.addChild(message);
+                holder.addChild(message);
                 const label = message.addComponent(Label);
+                label.fontSize = 30;
+                label.lineHeight = 40;
+                label.color = new Color(255, 246, 224, 255);
                 label.string =
                     error instanceof ForgeError && error.code === 'FORGE_STORAGE_BUSY'
                         ? '游戏已在其他标签页运行，关闭后可重新进入'
                         : '无法安全打开存档，请重新进入';
-                this.scope.onDispose(() => message.destroy());
+                this.scope.onDispose(() => holder.destroy());
             });
     }
 
@@ -143,25 +178,46 @@ export class GameRoot extends ForgeComponent {
 
         const toastLayer = new Node('ToastOverlay');
         toastLayer.layer = uiRoot.layer;
-        toastLayer.addComponent(UITransform).setContentSize(960, 540);
+        toastLayer.addComponent(UITransform).setContentSize(1280, 720);
+        toastLayer.setPosition(0, 320, 0);
         uiRoot.addChild(toastLayer);
         rootScope.onDispose(() => {
             if (toastLayer.isValid) toastLayer.destroy();
         });
 
+        const toastHost = {
+            ...host,
+            setLabelText: (node: Node, text: string) => {
+                const lbl = node.getComponentInChildren(Label) ?? node.addComponent(Label);
+                lbl.string = text;
+            },
+        };
         const toasts = rootScope.own(
             new ToastQueue<Node>({
                 container: toastLayer,
-                host,
+                host: toastHost,
+                stackSpacingY: 68,
                 createToastNode: () => {
                     const item = new Node('ToastItem');
                     item.layer = uiRoot.layer;
-                    item.addComponent(UITransform).setContentSize(520, 48);
+                    item.addComponent(UITransform).setContentSize(468, 56);
                     item.addComponent(UIOpacity);
-                    const label = item.addComponent(Label);
-                    label.fontSize = 28;
-                    label.lineHeight = 36;
-                    label.color = new Color(255, 248, 220, 255);
+                    drawWarmPill(item, 468, 56);
+                    const textNode = new Node('Text');
+                    textNode.layer = uiRoot.layer;
+                    textNode.addComponent(UITransform).setContentSize(432, 40);
+                    const label = textNode.addComponent(Label);
+                    label.fontSize = 24;
+                    label.lineHeight = 32;
+                    label.isBold = true;
+                    label.overflow = Label.Overflow.SHRINK;
+                    label.horizontalAlign = Label.HorizontalAlign.CENTER;
+                    label.verticalAlign = Label.VerticalAlign.CENTER;
+                    label.color = new Color(255, 248, 224, 255);
+                    const outline = textNode.addComponent(LabelOutline);
+                    outline.color = new Color(54, 28, 12, 220);
+                    outline.width = 2;
+                    item.addChild(textNode);
                     return item;
                 },
             }),
@@ -237,11 +293,17 @@ export class GameRoot extends ForgeComponent {
                 const owner = rootScope.child('retry-lobby');
                 const retry = new Node('btn_retry_lobby');
                 retry.layer = uiRoot.layer;
+                retry.addComponent(UITransform).setContentSize(480, 80);
+                drawWarmPill(retry, 480, 80);
                 uiRoot.addChild(retry);
-                const label = retry.addComponent(Label);
+                const labelNode = new Node('Caption');
+                labelNode.layer = uiRoot.layer;
+                retry.addChild(labelNode);
+                const label = labelNode.addComponent(Label);
                 label.string = '大厅加载失败，点击重试';
                 label.fontSize = 30;
                 label.lineHeight = 38;
+                label.color = new Color(255, 246, 224, 255);
                 retry.addComponent(Button);
                 const again = () => {
                     owner.dispose();

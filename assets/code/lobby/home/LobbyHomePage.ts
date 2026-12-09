@@ -1,10 +1,12 @@
 import type { LobbyViewContext } from '../LobbyModuleEntry';
+import { watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePage } from '@forge/runtime/cocos-views';
-import { _decorator, type Node } from 'cc';
+import { _decorator, Color, Sprite, view, type Node } from 'cc';
 import type { RedDotEngineContract, UIManagerContract, ViewSessionHandle } from '@forge/contracts';
-import { effect } from '@forge/core';
+import { computed, effect } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
-import { BattleStagePageKey, type BattleStageParams } from '@code/shared/contracts/battle-contract';
+import { BattleStagePageKey, ORCHARD_STAGES, type BattleStageParams } from '@code/shared/contracts/battle-contract';
+import { TbShopItems } from '@code/shared/contracts/cfg/schema';
 import { LobbyAssets, LobbyHomePageKey, LobbyRedDots, LobbyShopPopupKey } from '@code/shared/contracts/lobby-contract';
 import type { AccountStore } from '../account/AccountStore';
 import { LobbyHomePageBinding } from './LobbyHomePageBinding';
@@ -12,33 +14,90 @@ import { LobbyHomeViewModel } from './LobbyHomeViewModel';
 
 const { ccclass } = _decorator;
 
+const ACTIVE_TAB_TINT = new Color(255, 214, 96, 255);
+const IDLE_TAB_TINT = new Color(255, 255, 255, 238);
+const ACTIVE_TAB_TEXT = new Color(92, 42, 8, 255);
+const IDLE_TAB_TEXT = new Color(110, 74, 46, 255);
+
 /** 大厅页面在挂载时收到的服务。 */
 export interface LobbyHomeDeps {
-    /** 提供金币、钻石与新操作编号。 */
+    /** 提供金币、钻石、商店规则检查与新操作编号。 */
     readonly account: AccountStore;
+    /** 商品配置表，用于数据驱动商店免费红点。 */
+    readonly shopTable: TbShopItems;
     /** 打开商店弹窗或进入果园。 */
     readonly ui: UIManagerContract<Node>;
-    /** 把商店补给资格显示为红点。 */
+    /** 把商店免费补给资格显示为红点。 */
     readonly redDots: RedDotEngineContract<Node>;
     /** 显示加载失败或奖励到账的短提示。 */
     readonly toasts: ToastPort;
 }
 
-/** 大厅页面组件，显示钱包、绑定商店红点并提供商店和果园入口。 */
+/** 大厅页面组件，展示钱包 HUD、关卡选择器、数据驱动红点与商店/果园入口。 */
 @ccclass('lobby.LobbyHomePage')
 export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDeps> {
-    /** 订阅当前会话的钱包数据，给按钮注册当前页面的点击处理。 */
+    /** 订阅当前会话的钱包与关卡数据，连接红点与各按钮点击处理。 */
     protected override onBind(session: ViewSessionHandle<void, void>, deps: LobbyHomeDeps): void {
-        const { account, ui, redDots, toasts } = deps;
+        const { account, shopTable, ui, redDots, toasts } = deps;
         const vm = new LobbyHomeViewModel(account);
 
-        this.lblTitle.string = 'YZForge 脚手架主城';
+        this.lblTitle.string = '阳光果园';
+
+        const applyViewportLayout = () => {
+            const vis = view.getVisibleSize();
+            const wide = vis.width >= 960;
+            this.nodeBrand.active = wide;
+            if (wide) {
+                const half = vis.width * 0.5;
+                this.nodeBrand.setPosition(-half + 205, 0, 0);
+                this.nodeWalletGroup.setPosition(half - 292, 0, 0);
+            } else {
+                this.nodeWalletGroup.setPosition(0, 0, 0);
+            }
+            const hudScale = Math.min(1, (vis.width - 28) / 536);
+            this.nodeWalletGroup.setScale(hudScale, hudScale, 1);
+            const centerScale = Math.min(1, (vis.width - 24) / 584);
+            this.nodeHeroCrest.setScale(centerScale, centerScale, 1);
+            this.nodeStageDeck.setScale(centerScale, centerScale, 1);
+        };
+        applyViewportLayout();
+        watchCocosViewport(session.scope, applyViewportLayout, this.node, false);
+
+        const stageTabs = [
+            { stage: ORCHARD_STAGES[0], button: this.btnStage1, label: this.lblStage1 },
+            { stage: ORCHARD_STAGES[1], button: this.btnStage2, label: this.lblStage2 },
+            { stage: ORCHARD_STAGES[2], button: this.btnStage3, label: this.lblStage3 },
+        ] as const;
+
+        for (const tab of stageTabs) {
+            tab.label.string = `${tab.stage.stageId} · ${tab.stage.label}`;
+            this.bindClick(tab.button, () => vm.selectStage(tab.stage.stageId));
+        }
+
+        // 数据驱动红点：完全由 TbShopItems 中是否存在可领免费商品决定，零硬编码商品 ID
+        redDots.bindSignal(
+            LobbyRedDots.shopFree,
+            computed(() => account.hasClaimableFreeGoods(shopTable)),
+            session.scope,
+        );
+        redDots.bindNode(LobbyRedDots.shopFree, this.nodeShopRed, session.scope);
 
         effect(() => {
-            this.lblWallet.string = vm.walletSummary();
-        }, session.scope);
+            this.lblGold.string = vm.goldText();
+            this.lblDiamonds.string = vm.diamondsText();
+            this.lblPlay.string = vm.playCaption();
+            this.lblStageHint.string = vm.stageHint();
 
-        redDots.bindNode(LobbyRedDots.shopFree, this.nodeShopRed, session.scope);
+            const activeId = vm.selectedStageId();
+            for (const tab of stageTabs) {
+                const selected = tab.stage.stageId === activeId;
+                const spr = tab.button.node.getComponent(Sprite);
+                if (spr) spr.color = selected ? ACTIVE_TAB_TINT : IDLE_TAB_TINT;
+                tab.label.color = selected ? ACTIVE_TAB_TEXT : IDLE_TAB_TEXT;
+                const scale = selected ? 1.06 : 0.98;
+                tab.button.node.setScale(scale, scale, 1);
+            }
+        }, session.scope);
 
         this.bindClick(this.btnShop, () => {
             void ui.open(LobbyShopPopupKey, undefined, { owner: session.scope }).then((result) => {
@@ -49,7 +108,7 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
         this.bindClick(this.btnPlay, () => {
             let stage: BattleStageParams;
             try {
-                stage = vm.startBattle(1);
+                stage = vm.startBattle();
             } catch (error) {
                 console.error('[Lobby] Cannot reserve battle', error);
                 toasts.show('暂时无法分配局号，请检查存档后重试');
@@ -69,14 +128,15 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
     }
 }
 
-/** 大厅页面的注册声明，允许关闭后缓存一份可复用的界面。 */
+/** 大厅页面的注册声明，加载大厅分包商品表以驱动红点并允许关闭后复用界面实例。 */
 export const HomePage = definePage({
     key: LobbyHomePageKey,
     prefab: LobbyAssets.homePrefab,
     component: LobbyHomePage,
     tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
     cache: 'keepOne',
-    prepare({ account, ui, redDots, toasts }: LobbyViewContext) {
-        return { account, ui, redDots, toasts };
+    tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems] },
+    prepare({ account, ui, redDots, toasts }: LobbyViewContext, _params, tables) {
+        return { account, ui, redDots, toasts, ...tables };
     },
 });

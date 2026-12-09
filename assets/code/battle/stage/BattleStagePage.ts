@@ -1,10 +1,17 @@
-import { BattleStagePageKey, BattleAssets } from '@code/shared/contracts/battle-contract';
+import {
+    BattleAssets,
+    BattleStagePageKey,
+    resolveRipeTreeAsset,
+    type BattleStageParams,
+    type BattleStageResult,
+    type SettleBattle,
+} from '@code/shared/contracts/battle-contract';
+import { assignScopedSpriteFrame, watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePage } from '@forge/runtime/cocos-views';
-import { _decorator, type Node } from 'cc';
-import type { ClockDriver, ViewSessionHandle } from '@forge/contracts';
+import { _decorator, isValid, view, type Node, type SpriteFrame, UIOpacity } from 'cc';
+import type { AssetCacheContract, ClockDriver, ViewSessionHandle } from '@forge/contracts';
 import { createStopwatch, effect } from '@forge/core';
 import type { BattleInstallContext, ToastPort } from '@code/shared/contracts/app-contract';
-import type { BattleStageParams, BattleStageResult, SettleBattle } from '@code/shared/contracts/battle-contract';
 import { TbCrops } from '@code/shared/contracts/cfg/schema';
 import { BattleStagePageBinding } from './BattleStagePageBinding';
 import { BattleStageViewModel } from './BattleStageViewModel';
@@ -19,39 +26,115 @@ export interface BattleStageDeps {
     readonly clock: ClockDriver;
     /** 本次页面使用的作物配置表。 */
     readonly cropsTable: TbCrops;
+    /** 按当前作物 spriteKey 加载生长/成熟果树贴图并随页面释放。 */
+    readonly assets: AssetCacheContract;
     /** 发布采摘、结算和存档失败提示。 */
     readonly toasts: ToastPort;
 }
 
-/** 果园页面组件。把采摘、结算按钮绑定到本场 ViewModel，并在页面有效期内推进模拟。 */
+/** 果园页面组件。展示果树生长、成熟高光、进度条与采摘结算反馈。 */
 @ccclass('battle.BattleStagePage')
 export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, BattleStageResult, BattleStageDeps> {
     private advanceSimulation?: () => void;
+    private isRipeNow = false;
+    private animTime = 0;
+    private harvestBounce = 0;
 
-    /** 用当前局参数和已加载的配表初始化画面、按钮与计时器。 */
+    /** 用当前局参数和已加载的作物表初始化果树贴图、进度条、按钮与计时器。 */
     protected override onBind(
         session: ViewSessionHandle<BattleStageParams, BattleStageResult>,
         deps: BattleStageDeps,
     ): void {
-        const { clock, cropsTable, toasts, settleBattle } = deps;
+        const { clock, cropsTable, assets, toasts, settleBattle } = deps;
         const vm = new BattleStageViewModel(cropsTable, session.params, settleBattle);
         const elapsed = createStopwatch(clock, session.scope);
+        this.animTime = 0;
+        this.harvestBounce = 0;
+        this.isRipeNow = false;
+
+        this.lblStageTitle.string = vm.stageTitle;
+        this.lblStageSub.string = vm.stageSubtitle;
+
+        const applyViewportLayout = () => {
+            const vis = view.getVisibleSize();
+            const wide = vis.width >= 1140;
+            if (wide) {
+                const half = vis.width * 0.5;
+                this.nodeStagePill.setPosition(-half + 306, 0, 0);
+                this.nodeStagePill.setScale(1, 1, 1);
+                this.nodeCounters.setPosition(half - 298, 0, 0);
+                this.nodeCounters.setScale(1, 1, 1);
+                this.nodeStatusDock.setPosition(0, 326, 0);
+                this.nodeStatusDock.setScale(1, 1, 1);
+            } else {
+                const topScale = Math.min(1, (vis.width - 24) / 560);
+                this.nodeStagePill.setPosition(0, 4, 0);
+                this.nodeStagePill.setScale(topScale, topScale, 1);
+                this.nodeCounters.setPosition(0, -84 * topScale, 0);
+                this.nodeCounters.setScale(topScale, topScale, 1);
+                this.nodeStatusDock.setPosition(0, 248, 0);
+                this.nodeStatusDock.setScale(topScale, topScale, 1);
+            }
+            const dockScale = Math.min(1, (vis.width - 24) / 740);
+            this.nodeBottomDock.setScale(dockScale, dockScale, 1);
+        };
+        applyViewportLayout();
+        watchCocosViewport(session.scope, applyViewportLayout, this.node, false);
+
+        let growingFrame: SpriteFrame | null = null;
+        let ripeFrame: SpriteFrame | null = null;
+        const applyTreeFrame = (ripe: boolean) => {
+            const frame = ripe ? ripeFrame : growingFrame;
+            if (frame && isValid(this.sprTree, true)) {
+                assignScopedSpriteFrame(session.scope, this.sprTree, frame);
+            }
+        };
+
+        void Promise.all([
+            assets.acquire(BattleAssets.treeGrowing, session.scope),
+            assets.acquire(resolveRipeTreeAsset(vm.crop.spriteKey), session.scope),
+        ])
+            .then(([growLease, ripeLease]) => {
+                if (session.scope.disposed) return;
+                growingFrame = growLease.asset;
+                ripeFrame = ripeLease.asset;
+                applyTreeFrame(vm.canHarvest());
+            })
+            .catch((error: unknown) => {
+                if (!session.scope.disposed) console.error('[Battle] Failed loading tree sprites', error);
+            });
+
         this.advanceSimulation = () => vm.advanceTo(elapsed());
         session.scope.onDispose(() => {
             this.advanceSimulation = undefined;
+            this.isRipeNow = false;
         });
 
+        const harvestOpacity = this.btnHarvest.node.getComponent(UIOpacity);
+        const glowOpacity = this.nodeRipeGlow.getComponent(UIOpacity);
+
         effect(() => {
+            const ripe = vm.canHarvest();
+            this.isRipeNow = ripe;
             this.lblStatus.string = vm.statusText();
-            this.lblBasket.string = vm.basketText();
-            this.btnHarvest.interactable = vm.canHarvest();
+            this.lblBasket.string = vm.basketCountText();
+            this.lblEstGold.string = vm.estimatedGoldText();
+            this.lblHarvest.string = vm.harvestButtonCaption();
+            this.lblProgress.string = vm.progressCaption();
+            this.progressGrowth.progress = vm.progressRatio();
+            this.btnHarvest.interactable = ripe;
+            if (harvestOpacity) harvestOpacity.opacity = ripe ? 255 : 168;
+            if (!ripe && glowOpacity) glowOpacity.opacity = 0;
+            applyTreeFrame(ripe);
         }, session.scope);
 
         this.bindClick(this.btnHarvest, () => {
             if (vm.harvest()) {
-                toasts.show('采摘成功！继续生长下一轮');
+                this.harvestBounce = 1;
+                toasts.show(`采摘成功！收获 +${vm.crop.yieldCount} 颗${vm.crop.name}`);
             }
         });
+
         this.bindClick(this.btnSettle, () => {
             let result: BattleStageResult;
             try {
@@ -66,9 +149,28 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         });
     }
 
-    /** 页面更新时把前台经过的时间交给模拟。 */
-    protected override onViewTick(): void {
+    /** 页面更新时推进果园模拟，并驱动成熟光晕与采摘弹性缩放动画。 */
+    protected override onViewTick(dt: number): void {
         this.advanceSimulation?.();
+        this.animTime += dt;
+
+        const glowOpacity = this.nodeRipeGlow.getComponent(UIOpacity);
+        if (this.isRipeNow) {
+            if (glowOpacity) glowOpacity.opacity = Math.round(165 + 55 * Math.sin(this.animTime * 3.6));
+            const glowScale = 1 + 0.05 * Math.sin(this.animTime * 2.8);
+            this.nodeRipeGlow.setScale(glowScale, glowScale, 1);
+        }
+
+        if (this.harvestBounce > 0) {
+            this.harvestBounce = Math.max(0, this.harvestBounce - dt * 3.8);
+            const spring = Math.sin(this.harvestBounce * Math.PI);
+            this.sprTree.node.setScale(1 + 0.12 * spring, 1 - 0.08 * spring, 1);
+        } else if (this.isRipeNow) {
+            const breath = 1 + 0.025 * Math.sin(this.animTime * 4.2);
+            this.sprTree.node.setScale(breath, breath, 1);
+        } else {
+            this.sprTree.node.setScale(1, 1, 1);
+        }
     }
 }
 
@@ -80,7 +182,7 @@ export const StagePage = definePage({
     tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
     cache: 'none',
     tables: { cropsTable: [BattleAssets.cropsTable, TbCrops] },
-    prepare({ clock, toasts, settleBattle }: BattleInstallContext<Node>, _params, tables) {
-        return { clock, toasts, settleBattle, ...tables };
+    prepare({ clock, assets, toasts, settleBattle }: BattleInstallContext<Node>, _params, tables) {
+        return { clock, assets, toasts, settleBattle, ...tables };
     },
 });

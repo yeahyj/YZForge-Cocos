@@ -1,16 +1,107 @@
 [
   {
-    "id": "daily_free",
-    "title": "每日免费补给",
-    "kind": "free",
-    "costGold": 0,
-    "rewardDiamonds": 20
+    "id": 1001,
+    "title": "每日阳光补给",
+    "subtitle": "每日上线免费领取庄园好礼",
+    "badge": "每日免费",
+    "shelf": 1,
+    "cardStyle": 1,
+    "sort": 10,
+    "iconKey": "gift",
+    "payment": {
+      "$type": "PayFree"
+    },
+    "reward": {
+      "currency": 2,
+      "amount": 20
+    },
+    "rules": [
+      {
+        "$type": "RuleLimit",
+        "cycle": 1,
+        "maxCount": 1
+      }
+    ]
   },
   {
-    "id": "gem_pouch",
-    "title": "精选钻石袋",
-    "kind": "gold",
-    "costGold": 30,
-    "rewardDiamonds": 50
+    "id": 1002,
+    "title": "星辉钻石袋",
+    "subtitle": "首次兑换立享双倍星辉钻石",
+    "badge": "首购双倍",
+    "shelf": 2,
+    "cardStyle": 2,
+    "sort": 20,
+    "iconKey": "diamond",
+    "payment": {
+      "$type": "PayCurrency",
+      "currency": 1,
+      "amount": 30
+    },
+    "reward": {
+      "currency": 2,
+      "amount": 50
+    },
+    "rules": [
+      {
+        "$type": "RuleFirstBonus",
+        "multiplier": 2
+      }
+    ]
+  },
+  {
+    "id": 1003,
+    "title": "丰收金币箱",
+    "subtitle": "用星辉钻石换取庄园运转金币",
+    "badge": "每日限3次",
+    "shelf": 3,
+    "cardStyle": 3,
+    "sort": 30,
+    "iconKey": "gold",
+    "payment": {
+      "$type": "PayCurrency",
+      "currency": 2,
+      "amount": 40
+    },
+    "reward": {
+      "currency": 1,
+      "amount": 120
+    },
+    "rules": [
+      {
+        "$type": "RuleLimit",
+        "cycle": 1,
+        "maxCount": 3
+      }
+    ]
+  },
+  {
+    "id": 1004,
+    "title": "庄园秘宝礼盒",
+    "subtitle": "兑换星辉钻石袋后解锁珍藏礼盒",
+    "badge": "进阶秘宝",
+    "shelf": 3,
+    "cardStyle": 3,
+    "sort": 40,
+    "iconKey": "chest",
+    "payment": {
+      "$type": "PayCurrency",
+      "currency": 1,
+      "amount": 60
+    },
+    "reward": {
+      "currency": 2,
+      "amount": 150
+    },
+    "rules": [
+      {
+        "$type": "RuleUnlockAfter",
+        "prevGoodsId": 1002
+      },
+      {
+        "$type": "RuleLimit",
+        "cycle": 2,
+        "maxCount": 1
+      }
+    ]
   }
 ]

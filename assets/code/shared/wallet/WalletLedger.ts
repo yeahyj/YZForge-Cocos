@@ -1,6 +1,7 @@
 import type { PersistKey, ReadonlySignal, ReceiptDeliveryEvidence } from '@forge/contracts';
 import { ForgeError, TransactionalPersistStore, computed, forgeInvariant } from '@forge/core';
 import type { BattleReward, BattleSettlement } from '@code/shared/contracts/battle-contract';
+import { CurrencyId } from '@code/shared/contracts/cfg/schema';
 
 /** 钱包在收据账本中一次提交的两种货币余额。 */
 export interface WalletLedgerState {
@@ -8,6 +9,32 @@ export interface WalletLedgerState {
     readonly gold: number;
     /** 玩家当前持有的钻石。 */
     readonly diamonds: number;
+}
+
+/** 返回货币枚举的中文展示名称。 */
+export function formatCurrencyName(currency: CurrencyId): string {
+    return currency === CurrencyId.DIAMOND ? '钻石' : '金币';
+}
+
+/** 从钱包快照中读取指定货币的余额。 */
+export function readCurrencyBalance(state: WalletLedgerState, currency: CurrencyId): number {
+    return currency === CurrencyId.DIAMOND ? state.diamonds : state.gold;
+}
+
+/** 生成发放指定货币后的新钱包快照。 */
+export function creditCurrency(state: WalletLedgerState, currency: CurrencyId, amount: number): WalletLedgerState {
+    return currency === CurrencyId.DIAMOND
+        ? { ...state, diamonds: state.diamonds + amount }
+        : { ...state, gold: state.gold + amount };
+}
+
+/** 生成扣除指定货币后的新钱包快照；余额不足时返回 null。 */
+export function debitCurrency(state: WalletLedgerState, currency: CurrencyId, cost: number): WalletLedgerState | null {
+    const balance = readCurrencyBalance(state, currency);
+    if (balance < cost) return null;
+    return currency === CurrencyId.DIAMOND
+        ? { ...state, diamonds: state.diamonds - cost }
+        : { ...state, gold: state.gold - cost };
 }
 
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;

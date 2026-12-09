@@ -407,22 +407,47 @@ describe('Forge Next Core Primitives & Luban Helpers', () => {
 
     it('parses Luban JsonAsset payloads, enforces requireLubanRow, and supports grouped Tables', () => {
         const mockJsonAsset = {
-            json: [{ id: 'daily_free', title: '每日补给', kind: 'free', costGold: 0, rewardDiamonds: 20 }],
+            json: [
+                {
+                    id: 1001,
+                    title: '每日补给',
+                    subtitle: '每日领取',
+                    badge: '免费',
+                    shelf: 1,
+                    cardStyle: 1,
+                    sort: 10,
+                    iconKey: 'gift',
+                    payment: { $type: 'PayFree' },
+                    reward: { currency: 2, amount: 20 },
+                    rules: [],
+                },
+            ],
         };
         const tb = parseLubanTable(TbShopItems, mockJsonAsset);
-        assert.equal(requireLubanRow(tb, 'daily_free').rewardDiamonds, 20);
+        assert.equal(requireLubanRow(tb, 1001).reward.amount, 20);
         assert.throws(
-            () => requireLubanRow(tb, 'missing_id'),
+            () => requireLubanRow(tb, 9999),
             (err: unknown) => err instanceof ForgeError && err.code === 'FORGE_CONFIG_NOT_FOUND',
         );
 
         const tables = new Tables((file) =>
             file === 'shop-items'
                 ? mockJsonAsset.json
-                : [{ id: 'plum', name: '青梅', growMs: 1200, goldPerFruit: 10, yieldCount: 3 }],
+                : [
+                      {
+                          id: 101,
+                          stageId: 1,
+                          name: '青梅',
+                          subtitle: '清甜多汁',
+                          growMs: 1200,
+                          goldPerFruit: 10,
+                          yieldCount: 3,
+                          spriteKey: 'plum',
+                      },
+                  ],
         );
         assert.equal(tables.TbShopItems.getDataList().length, 1);
-        assert.equal(tables.TbCrops.get('plum')?.name, '青梅');
+        assert.equal(tables.TbCrops.get(101)?.name, '青梅');
     });
 
     it('aggregates RedDotEngine leaf signals onto parent nodes and cleans up on Scope dispose', () => {

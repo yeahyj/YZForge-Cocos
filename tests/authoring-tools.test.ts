@@ -65,7 +65,7 @@ test('validates keyed Excel edits with the data and Luban definitions in separat
     const fixtureTables = join(work, relative(root, tables));
     await cp(dirname(conf), dirname(config.conf), { recursive: true });
     await cp(tables, fixtureTables, { recursive: true });
-    const read = { name: 'TbShopItems', key: 'gem_pouch' };
+    const read = { name: 'TbShopItems', key: '1002' };
     const query = await tableCommand(root, config, read);
     assert.deepEqual(query.diagnostics, []);
     assert.ok(query.summary.file);
@@ -76,29 +76,29 @@ test('validates keyed Excel edits with the data and Luban definitions in separat
     fixture.sheet(0).name(sheetName);
     await fixture.toFileAsync(source);
     const original = await readFile(source);
-    const edit = { ...read, set: 'costGold', value: '35' };
+    const edit = { ...read, set: 'sort', value: '25' };
     const preview = await tableCommand(root, config, edit);
     assert.deepEqual(preview.diagnostics, []);
     assert.equal(preview.summary.sheet, sheetName);
-    assert.deepEqual(preview.summary.change, { field: 'costGold', before: 30, after: 35 });
+    assert.deepEqual(preview.summary.change, { field: 'sort', before: 20, after: 25 });
     assert.deepEqual(await readFile(source), original);
     const invalid = await tableCommand(root, config, { ...edit, value: 'invalid', write: true });
     assert.equal(invalid.diagnostics[0].code, 'FORGE_LUBAN_ERROR');
     assert.equal(invalid.diagnostics[0].file, relative(root, source).replaceAll('\\', '/'));
     assert.ok(invalid.diagnostics[0].hint?.includes(sheetName));
-    assert.match(invalid.diagnostics[0].hint ?? '', /E6/);
+    assert.match(invalid.diagnostics[0].hint ?? '', /H6/);
     assert.deepEqual(await readFile(source), original);
-    const otherRow = { name: read.name, key: 'daily_free' };
+    const otherRow = { name: read.name, key: '1001' };
     const beforeOther = (await tableCommand(root, config, otherRow)).summary.row;
     assert.equal((await tableCommand(root, config, { ...edit, write: true })).summary.written, true);
-    assert.equal((await tableCommand(root, config, read)).summary.row?.costGold, 35);
+    assert.equal((await tableCommand(root, config, read)).summary.row?.sort, 25);
     assert.deepEqual((await tableCommand(root, config, otherRow)).summary.row, beforeOther);
     const book = await XlsxPopulate.fromFileAsync(source);
-    book.sheet(0).cell('F5').formula('10+10');
+    book.sheet(0).cell('H5').formula('5+5');
     await book.toFileAsync(source);
     const withFormula = await readFile(source);
-    const formulaEdit = await tableCommand(root, config, { ...edit, value: '36', write: true });
-    assert.match(formulaEdit.diagnostics[0].message, /formula at F5/);
+    const formulaEdit = await tableCommand(root, config, { ...edit, value: '26', write: true });
+    assert.match(formulaEdit.diagnostics[0].message, /formula at H5/);
     assert.deepEqual(await readFile(source), withFormula);
 });
 
@@ -138,6 +138,15 @@ test('strictly exports a real Luban singleton and acquires its generated table f
     sheet.cell('F5').value(null);
     sheet.cell('G5').value('one');
     await workbook.toFileAsync(registry);
+    const cropsPath = join(work, 'config-tables/crops.xlsx');
+    const cropsBook = await XlsxPopulate.fromFileAsync(cropsPath);
+    const cropsSheet = cropsBook.sheet(0);
+    for (const row of [6, 7]) {
+        for (const col of ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']) {
+            cropsSheet.cell(col + row).value(null);
+        }
+    }
+    await cropsBook.toFileAsync(cropsPath);
     const binary = await resolveDotnet8(root);
     assert.ok(binary);
     const project = JSON.parse(await readFile(join(root, 'forge.config.json'), 'utf8'));
@@ -159,9 +168,9 @@ test('strictly exports a real Luban singleton and acquires its generated table f
         'outputDataDir=' + join(work, 'data'),
     ]);
     const schema = await import(pathToFileURL(join(work, 'code/schema.ts')).href);
-    const tableType: new (data: unknown[]) => { getData(): { id: string } } = schema.TbCrops;
+    const tableType: new (data: unknown[]) => { getData(): { id: number } } = schema.TbCrops;
     const raw = JSON.parse(await readFile(join(work, 'data/crops.json'), 'utf8'));
-    assert.equal(parseLubanTable(tableType, raw).getData().id, 'plum');
+    assert.equal(parseLubanTable(tableType, raw).getData().id, 101);
     const owner = new Scope('bundle');
     let released = 0;
     const assets = new AssetCache(
@@ -177,7 +186,7 @@ test('strictly exports a real Luban singleton and acquires its generated table f
         { maxLruBytes: 0 },
     );
     const key = defineAssetKey('crops', 'res-battle', 'config/crops', 'JsonAsset');
-    assert.equal((await acquireLubanTable(assets, key, tableType, owner)).getData().id, 'plum');
+    assert.equal((await acquireLubanTable(assets, key, tableType, owner)).getData().id, 101);
     owner.dispose();
     assert.equal(released, 1);
     assets.dispose();

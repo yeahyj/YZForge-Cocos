@@ -7,6 +7,70 @@
 //------------------------------------------------------------------------------
 
 /**
+ * 游戏货币枚举
+ */
+export enum CurrencyId {
+    /**
+     * 金币
+     */
+    GOLD = 1,
+    /**
+     * 钻石
+     */
+    DIAMOND = 2,
+}
+
+/**
+ * 商品限购周期
+ */
+export enum LimitCycle {
+    /**
+     * 按自然日重置
+     */
+    DAILY = 1,
+    /**
+     * 账号终身限购
+     */
+    LIFETIME = 2,
+}
+
+/**
+ * 商品卡片展示样式
+ */
+export enum ShopCardStyle {
+    /**
+     * 顶部横向免费补给条
+     */
+    FREE_BAR = 1,
+    /**
+     * 金色高光特惠大横幅
+     */
+    FEATURED_BANNER = 2,
+    /**
+     * 双列标准陈列卡
+     */
+    STANDARD_CARD = 3,
+}
+
+/**
+ * 商店货架分区
+ */
+export enum ShopShelf {
+    /**
+     * 每日免费补给区
+     */
+    DAILY = 1,
+    /**
+     * 精选推荐横幅区
+     */
+    FEATURED = 2,
+    /**
+     * 常规货架兑换区
+     */
+    EXCHANGE = 3,
+}
+
+/**
  * 果园作物配置表
  */
 export class Crop {
@@ -15,10 +79,18 @@ export class Crop {
             throw new Error();
         }
         this.id = _json_.id;
+        if (_json_.stageId === undefined) {
+            throw new Error();
+        }
+        this.stageId = _json_.stageId;
         if (_json_.name === undefined) {
             throw new Error();
         }
         this.name = _json_.name;
+        if (_json_.subtitle === undefined) {
+            throw new Error();
+        }
+        this.subtitle = _json_.subtitle;
         if (_json_.growMs === undefined) {
             throw new Error();
         }
@@ -31,16 +103,28 @@ export class Crop {
             throw new Error();
         }
         this.yieldCount = _json_.yieldCount;
+        if (_json_.spriteKey === undefined) {
+            throw new Error();
+        }
+        this.spriteKey = _json_.spriteKey;
     }
 
     /**
      * 作物ID
      */
-    readonly id: string;
+    readonly id: number;
+    /**
+     * 对应关卡
+     */
+    readonly stageId: number;
     /**
      * 作物名称
      */
     readonly name: string;
+    /**
+     * 风味介绍
+     */
+    readonly subtitle: string;
     /**
      * 成熟耗时(ms)
      */
@@ -53,6 +137,37 @@ export class Crop {
      * 单次产量
      */
     readonly yieldCount: number;
+    /**
+     * 成熟树图键
+     */
+    readonly spriteKey: string;
+
+    resolve(tables: Tables) {}
+}
+
+/**
+ * 货币与数量
+ */
+export class CurrencyAmount {
+    constructor(_json_: any) {
+        if (_json_.currency === undefined) {
+            throw new Error();
+        }
+        this.currency = _json_.currency;
+        if (_json_.amount === undefined) {
+            throw new Error();
+        }
+        this.amount = _json_.amount;
+    }
+
+    /**
+     * 货币类型
+     */
+    readonly currency: CurrencyId;
+    /**
+     * 数量
+     */
+    readonly amount: number;
 
     resolve(tables: Tables) {}
 }
@@ -70,42 +185,264 @@ export class ShopItem {
             throw new Error();
         }
         this.title = _json_.title;
-        if (_json_.kind === undefined) {
+        if (_json_.subtitle === undefined) {
             throw new Error();
         }
-        this.kind = _json_.kind;
-        if (_json_.costGold === undefined) {
+        this.subtitle = _json_.subtitle;
+        if (_json_.badge === undefined) {
             throw new Error();
         }
-        this.costGold = _json_.costGold;
-        if (_json_.rewardDiamonds === undefined) {
+        this.badge = _json_.badge;
+        if (_json_.shelf === undefined) {
             throw new Error();
         }
-        this.rewardDiamonds = _json_.rewardDiamonds;
+        this.shelf = _json_.shelf;
+        if (_json_.cardStyle === undefined) {
+            throw new Error();
+        }
+        this.cardStyle = _json_.cardStyle;
+        if (_json_.sort === undefined) {
+            throw new Error();
+        }
+        this.sort = _json_.sort;
+        if (_json_.iconKey === undefined) {
+            throw new Error();
+        }
+        this.iconKey = _json_.iconKey;
+        if (_json_.payment === undefined) {
+            throw new Error();
+        }
+        this.payment = ShopPayment.constructorFrom(_json_.payment);
+        if (_json_.reward === undefined) {
+            throw new Error();
+        }
+        this.reward = new CurrencyAmount(_json_.reward);
+        if (_json_.rules === undefined) {
+            throw new Error();
+        }
+        {
+            this.rules = [];
+            for (let _ele0 of _json_.rules) {
+                let _e0;
+                _e0 = ShopRule.constructorFrom(_ele0);
+                this.rules.push(_e0);
+            }
+        }
     }
 
     /**
      * 商品ID
      */
-    readonly id: string;
+    readonly id: number;
     /**
      * 商品标题
      */
     readonly title: string;
     /**
-     * 类型
+     * 卖点副标题
      */
-    readonly kind: string;
+    readonly subtitle: string;
     /**
-     * 金币价格
+     * 角标文案
      */
-    readonly costGold: number;
+    readonly badge: string;
     /**
-     * 奖励钻石
+     * 所属货架
      */
-    readonly rewardDiamonds: number;
+    readonly shelf: ShopShelf;
+    /**
+     * 展示样式
+     */
+    readonly cardStyle: ShopCardStyle;
+    /**
+     * 排序权重
+     */
+    readonly sort: number;
+    /**
+     * 图标键
+     */
+    readonly iconKey: string;
+    /**
+     * 支付方式
+     */
+    readonly payment: ShopPayment;
+    /**
+     * 发放奖励
+     */
+    readonly reward: CurrencyAmount;
+    /**
+     * 附加规则
+     */
+    readonly rules: ShopRule[];
+
+    resolve(tables: Tables) {
+        this.payment?.resolve(tables);
+        this.reward?.resolve(tables);
+        for (let _e of this.rules) {
+            _e?.resolve(tables);
+        }
+    }
+}
+
+/**
+ * 商品支付方式基类
+ */
+export abstract class ShopPayment {
+    static constructorFrom(_json_: any): ShopPayment {
+        switch (_json_['$type']) {
+            case 'PayFree':
+                return new PayFree(_json_);
+            case 'PayCurrency':
+                return new PayCurrency(_json_);
+            default:
+                throw new Error();
+        }
+    }
+
+    constructor(_json_: any) {}
 
     resolve(tables: Tables) {}
+}
+
+/**
+ * 消耗游戏内货币购买
+ */
+export class PayCurrency extends ShopPayment {
+    constructor(_json_: any) {
+        super(_json_);
+        if (_json_.currency === undefined) {
+            throw new Error();
+        }
+        this.currency = _json_.currency;
+        if (_json_.amount === undefined) {
+            throw new Error();
+        }
+        this.amount = _json_.amount;
+    }
+
+    /**
+     * 支付货币
+     */
+    readonly currency: CurrencyId;
+    /**
+     * 支付金额
+     */
+    readonly amount: number;
+
+    resolve(tables: Tables) {
+        super.resolve(tables);
+    }
+}
+
+/**
+ * 免费领取
+ */
+export class PayFree extends ShopPayment {
+    constructor(_json_: any) {
+        super(_json_);
+    }
+
+    resolve(tables: Tables) {
+        super.resolve(tables);
+    }
+}
+
+/**
+ * 商品附加规则基类
+ */
+export abstract class ShopRule {
+    static constructorFrom(_json_: any): ShopRule {
+        switch (_json_['$type']) {
+            case 'RuleLimit':
+                return new RuleLimit(_json_);
+            case 'RuleFirstBonus':
+                return new RuleFirstBonus(_json_);
+            case 'RuleUnlockAfter':
+                return new RuleUnlockAfter(_json_);
+            default:
+                throw new Error();
+        }
+    }
+
+    constructor(_json_: any) {}
+
+    resolve(tables: Tables) {}
+}
+
+/**
+ * 首购倍率翻倍规则
+ */
+export class RuleFirstBonus extends ShopRule {
+    constructor(_json_: any) {
+        super(_json_);
+        if (_json_.multiplier === undefined) {
+            throw new Error();
+        }
+        this.multiplier = _json_.multiplier;
+    }
+
+    /**
+     * 首购奖励倍率
+     */
+    readonly multiplier: number;
+
+    resolve(tables: Tables) {
+        super.resolve(tables);
+    }
+}
+
+/**
+ * 周期限购规则
+ */
+export class RuleLimit extends ShopRule {
+    constructor(_json_: any) {
+        super(_json_);
+        if (_json_.cycle === undefined) {
+            throw new Error();
+        }
+        this.cycle = _json_.cycle;
+        if (_json_.maxCount === undefined) {
+            throw new Error();
+        }
+        this.maxCount = _json_.maxCount;
+    }
+
+    /**
+     * 限购周期
+     */
+    readonly cycle: LimitCycle;
+    /**
+     * 周期内限购次数
+     */
+    readonly maxCount: number;
+
+    resolve(tables: Tables) {
+        super.resolve(tables);
+    }
+}
+
+/**
+ * 前置商品解锁规则
+ */
+export class RuleUnlockAfter extends ShopRule {
+    constructor(_json_: any) {
+        super(_json_);
+        if (_json_.prevGoodsId === undefined) {
+            throw new Error();
+        }
+        this.prevGoodsId = _json_.prevGoodsId;
+    }
+
+    /**
+     * 需先购买的前置商品ID
+     */
+    readonly prevGoodsId: number;
+    prevGoodsId_ref: ShopItem | undefined;
+
+    resolve(tables: Tables) {
+        super.resolve(tables);
+        this.prevGoodsId_ref = tables.TbShopItems.get(this.prevGoodsId);
+    }
 }
 
 export class vector2 {
@@ -181,10 +518,10 @@ export class vector4 {
  * 商店补给配置表
  */
 export class TbShopItems {
-    private _dataMap: Map<string, ShopItem>;
+    private _dataMap: Map<number, ShopItem>;
     private _dataList: ShopItem[];
     constructor(_json_: any) {
-        this._dataMap = new Map<string, ShopItem>();
+        this._dataMap = new Map<number, ShopItem>();
         this._dataList = [];
         for (var _json2_ of _json_) {
             let _v: ShopItem;
@@ -195,14 +532,14 @@ export class TbShopItems {
         }
     }
 
-    getDataMap(): Map<string, ShopItem> {
+    getDataMap(): Map<number, ShopItem> {
         return this._dataMap;
     }
     getDataList(): ShopItem[] {
         return this._dataList;
     }
 
-    get(key: string): ShopItem | undefined {
+    get(key: number): ShopItem | undefined {
         return this._dataMap.get(key);
     }
 
@@ -217,10 +554,10 @@ export class TbShopItems {
  * 果园作物配置表
  */
 export class TbCrops {
-    private _dataMap: Map<string, Crop>;
+    private _dataMap: Map<number, Crop>;
     private _dataList: Crop[];
     constructor(_json_: any) {
-        this._dataMap = new Map<string, Crop>();
+        this._dataMap = new Map<number, Crop>();
         this._dataList = [];
         for (var _json2_ of _json_) {
             let _v: Crop;
@@ -231,14 +568,14 @@ export class TbCrops {
         }
     }
 
-    getDataMap(): Map<string, Crop> {
+    getDataMap(): Map<number, Crop> {
         return this._dataMap;
     }
     getDataList(): Crop[] {
         return this._dataList;
     }
 
-    get(key: string): Crop | undefined {
+    get(key: number): Crop | undefined {
         return this._dataMap.get(key);
     }
 

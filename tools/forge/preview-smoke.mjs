@@ -201,8 +201,11 @@ try {
             if(n.name==='LobbyShopPopup') popups.push(n.name);
             if(n.name.startsWith('ModalBlocker_')) blockers.push({visible: (camera.visibility & n.layer)!==0, name:n.name, width:n.getComponent('cc.UITransform')?.width??0, components:n.components.map(c=>c.__classname__)});
         }
-        const wallet=scene.getComponentsInChildren(cc.Label).find(l=>l.node.name==='lbl_wallet')?.string;
-        return {buttons,popups,blockers,wallet};
+        const labels = scene.getComponentsInChildren(cc.Label).filter(l => l.node.activeInHierarchy);
+        const gold = labels.find(l => l.node.name === 'lbl_gold')?.string;
+        const diamonds = labels.find(l => l.node.name === 'lbl_diamonds')?.string;
+        const wallet = gold !== undefined && diamonds !== undefined ? '金币: ' + gold + '   钻石: ' + diamonds : undefined;
+        return {buttons,popups,blockers,wallet,gold,diamonds};
     })()`);
     const click = async (point) => {
         assert.ok(point, 'Missing interactive button');
@@ -215,7 +218,8 @@ try {
         const scene = cc.director.getScene(), camera = scene.getComponentInChildren(cc.Canvas).cameraComponent;
         const node = scene.getComponentsInChildren(cc.Button).find(b => b.node.name === 'btn_shop').node;
         const canvas = document.querySelector('#GameCanvas'), screen = camera.worldToScreen(node.worldPosition);
-        screen.y = 0.90 * canvas.height;
+        screen.y = 0.92 * canvas.height;
+        screen.x = 0.12 * canvas.width;
         const world = camera.screenToWorld(screen);
         node.setWorldPosition(world.x, world.y, node.worldPosition.z);
         window.forgeShopClicks = 0;
@@ -228,8 +232,8 @@ try {
     assert.deepEqual(
         await evaluate(`(() => {
         const view = cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup');
-        return [view.resolveBoundNode('') === view.node, view.lblClaimFree.node.parent === view.btnClaimFree.node,
-            view.lblBuyPack.node.parent === view.btnBuyPack.node, view.lblClaimFree !== view.lblBuyPack];
+        return [view.resolveBoundNode('') === view.node, view.nodeShelfDaily.children.length === 1,
+            view.nodeShelfFeatured.children.length === 1, view.nodeShelfExchange.children.length === 2];
     })()`),
         [true, true, true, true],
     );
@@ -253,20 +257,28 @@ try {
     await delay(400);
     assert.equal((await snap()).popups.length, 1);
     assert.equal(await evaluate('window.forgeShopClicks'), 1);
-    const captions = () =>
+    const cardState = () =>
         evaluate(`(() => {
         const view = cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup');
-        return { free: view.btnClaimFree.node.getComponentInChildren(cc.Label).string,
-                 pack: view.btnBuyPack.node.getComponentInChildren(cc.Label).string };
+        const read = (card) => ({
+            action: card.lblAction?.string,
+            reward: card.lblReward?.string,
+            interactable: Boolean(card.btnAction?.interactable),
+            locked: Boolean(card.nodeLock?.active),
+        });
+        const cards = view.node.getComponentsInChildren('lobby.ShopGoodsCard').filter(c => c.node.activeInHierarchy);
+        return Object.fromEntries(cards.map(c => [c.node.name, read(c)]));
     })()`);
-    const offers = await captions();
-    assert.match(offers.pack, /金币/);
-    await click(shop.buttons.btn_claim_free);
-    await until(async () => (await captions()).free.includes('今日已领'), 'free reward caption');
-    assert.equal((await captions()).pack, offers.pack);
-    assert.match(offers.pack, /\+100 钻石/);
-    await click(shop.buttons.btn_buy_pack);
-    await until(async () => (await captions()).pack.includes('+50 钻石'), 'second purchase price');
+    const offers = await cardState();
+    assert.equal(offers.card_goods_1001.action, '免费领取');
+    assert.equal(offers.card_goods_1002.reward, '+100 钻石');
+    assert.equal(offers.card_goods_1004.locked, true);
+    await click(shop.buttons.btn_goods_1001);
+    await until(async () => (await cardState()).card_goods_1001.action === '今日已领', 'free reward caption');
+    assert.equal((await cardState()).card_goods_1002.reward, '+100 钻石');
+    await click(shop.buttons.btn_goods_1002);
+    await until(async () => (await cardState()).card_goods_1002.reward === '+50 钻石', 'second purchase reward');
+    await until(async () => (await cardState()).card_goods_1004.locked === false, 'chain pack unlocked live');
     await until(async () => /金币: 20 .*钻石: 120/.test((await snap()).wallet), 'first purchase double reward');
     await click(shop.buttons.btn_close);
     await until(async () => (await snap()).popups.length === 0, 'shop closed');

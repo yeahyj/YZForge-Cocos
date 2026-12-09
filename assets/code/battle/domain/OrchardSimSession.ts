@@ -13,8 +13,8 @@ import type { Crop } from '@code/shared/contracts/cfg/schema';
 
 /** 供界面读取的一块果园地块快照。 */
 export interface OrchardPlotView {
-    /** 对应作物表的主键。 */
-    readonly cropId: string;
+    /** 对应作物表的数字主键。 */
+    readonly cropId: number;
     /** 显示在界面上的作物名。 */
     readonly cropName: string;
     /** 本场在该地块已收获的果实总数。 */
@@ -41,6 +41,7 @@ export class OrchardSimSession {
     private readonly queue: number[] = [];
     private readonly crops: readonly Crop[];
     private readonly revisionSig = signal(0);
+    private readonly progressSig = signal(0);
 
     private round = 1;
     private pickerStation = 0;
@@ -48,12 +49,18 @@ export class OrchardSimSession {
     private ripeOnTree = false;
     private readyToHarvest = false;
     private harvestedCount = 0;
+    private roundStartUs = 0;
+    private readyTargetUs = 1;
 
     private readonly projection: RevisionProjection<OrchardSnapshot>;
     /** 读取本场累计收获的果实数，可在 effect 中订阅。 */
     readonly harvestedFruit: ReadonlySignal<number>;
-    /** 读取当前是否可采摘，可直接驱动采摘按钮。 */
+    /** 读取当前是否可采摘，可直接驱动采摘按钮与果树形态切换。 */
     readonly ripe: ReadonlySignal<boolean>;
+    /** 读取当前轮次的生长进度（0~1），可用于驱动进度条。 */
+    readonly growthProgress: ReadonlySignal<number>;
+    /** 读取当前种植轮次（从 1 开始）。 */
+    readonly currentRound: ReadonlySignal<number>;
 
     /** 传入一行作物配置，开始种植第一轮。 */
     constructor(private readonly crop: Crop) {
@@ -73,6 +80,8 @@ export class OrchardSimSession {
         }));
         this.harvestedFruit = computed(() => this.snapshot.plots[0].harvested);
         this.ripe = computed(() => this.snapshot.ripe);
+        this.currentRound = computed(() => this.snapshot.round);
+        this.growthProgress = this.progressSig;
         this.plantNextRound();
     }
 
@@ -86,6 +95,11 @@ export class OrchardSimSession {
         return this.crop.goldPerFruit;
     }
 
+    /** 单次采摘可收获的果实数，取自作物配置。 */
+    get yieldCount(): number {
+        return this.crop.yieldCount;
+    }
+
     private plantNextRound(): void {
         this.ripeOnTree = false;
         this.readyToHarvest = false;
@@ -97,8 +111,13 @@ export class OrchardSimSession {
             (acc, pt, idx) => (idx === 0 ? 0 : acc + Math.hypot(pt.x - path[idx - 1].x, pt.y - path[idx - 1].y)),
             0,
         );
-        this.clock.scheduleAt(this.clock.nowUs + Math.round(travelSec * 1_000_000), 'arrived', 0, 'orchard');
-        this.clock.scheduleAt(this.clock.nowUs + Math.round(this.crop.growMs * 1_000), 'ripe', 0, 'orchard');
+        const travelUs = Math.round(travelSec * 1_000_000);
+        const growUs = Math.round(this.crop.growMs * 1_000);
+        this.roundStartUs = this.clock.nowUs;
+        this.readyTargetUs = this.roundStartUs + Math.max(1, travelUs, growUs);
+        this.clock.scheduleAt(this.clock.nowUs + travelUs, 'arrived', 0, 'orchard');
+        this.clock.scheduleAt(this.clock.nowUs + growUs, 'ripe', 0, 'orchard');
+        this.progressSig.set(0);
     }
 
     /** 推进 deltaMs 毫秒并处理途中到达、作物成熟等事件。 */
@@ -117,6 +136,13 @@ export class OrchardSimSession {
             }
             return true;
         });
+        const nextProgress = this.readyToHarvest
+            ? 1
+            : Math.max(
+                  0,
+                  Math.min(0.99, (this.clock.nowUs - this.roundStartUs) / (this.readyTargetUs - this.roundStartUs)),
+              );
+        this.progressSig.set(nextProgress);
     }
 
     /** 可采摘时累计产量、开启下一轮并返回 true。未成熟时返回 false。 */

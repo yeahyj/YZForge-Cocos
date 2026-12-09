@@ -1,4 +1,4 @@
-import { defineAssetKey, defineRedDotKey, defineViewKey } from '@forge/contracts';
+import { defineAssetKey, defineRedDotKey, defineViewKey, type AssetKey } from '@forge/contracts';
 
 /** 大厅逻辑所在的 Creator 代码分包名。 */
 export const LOBBY_CODE_BUNDLE = 'code-lobby';
@@ -12,11 +12,11 @@ export const LobbyShopPopupKey = defineViewKey<void, void, 'popup'>('lobby.shop-
 
 /** 大厅向界面公开的红点键。 */
 export const LobbyRedDots = Object.freeze({
-    /** 玩家当日有可领取补给时点亮的入口红点。 */
+    /** 玩家当日有可领取免费补给时点亮的入口红点。 */
     shopFree: defineRedDotKey('lobby.shop_free'),
 });
 
-/** 大厅页面、商店弹窗及其配表的资源键。 */
+/** 大厅页面、商店弹窗、配表与商品图标的资源键。 */
 export const LobbyAssets = Object.freeze({
     /** 大厅页面预制体。 */
     homePrefab: defineAssetKey<'Prefab'>('lobby/home-prefab', 'res-lobby', 'prefabs/LobbyHomePage', 'Prefab'),
@@ -24,4 +24,44 @@ export const LobbyAssets = Object.freeze({
     shopPrefab: defineAssetKey<'Prefab'>('lobby/shop-prefab', 'res-lobby', 'prefabs/LobbyShopPopup', 'Prefab'),
     /** 大厅资源包中的商品 JSON 表。 */
     shopItemsTable: defineAssetKey<'JsonAsset'>('lobby/shop-items', 'res-lobby', 'config/shop-items', 'JsonAsset'),
+    /** 商品图标：每日补给礼盒。 */
+    iconGift: defineAssetKey<'SpriteFrame'>(
+        'lobby/icon-gift',
+        'res-lobby',
+        'textures/icon_gift/spriteFrame',
+        'SpriteFrame',
+    ),
+    /** 商品图标：星辉钻石。 */
+    iconDiamond: defineAssetKey<'SpriteFrame'>(
+        'lobby/icon-diamond',
+        'res-lobby',
+        'textures/icon_diamond/spriteFrame',
+        'SpriteFrame',
+    ),
+    /** 商品图标：果园金币。 */
+    iconGold: defineAssetKey<'SpriteFrame'>(
+        'lobby/icon-gold',
+        'res-lobby',
+        'textures/icon_gold/spriteFrame',
+        'SpriteFrame',
+    ),
+    /** 商品图标：庄园秘宝箱。 */
+    iconChest: defineAssetKey<'SpriteFrame'>(
+        'lobby/icon-chest',
+        'res-lobby',
+        'textures/icon_chest/spriteFrame',
+        'SpriteFrame',
+    ),
 });
+
+const shopIconMap: Readonly<Record<string, AssetKey<'SpriteFrame'>>> = Object.freeze({
+    gift: LobbyAssets.iconGift,
+    diamond: LobbyAssets.iconDiamond,
+    gold: LobbyAssets.iconGold,
+    chest: LobbyAssets.iconChest,
+});
+
+/** 将配置表中的 iconKey 解析为大厅资源包内的 SpriteFrame 资源键。 */
+export function resolveShopIconAsset(iconKey: string): AssetKey<'SpriteFrame'> {
+    return shopIconMap[iconKey] ?? LobbyAssets.iconGift;
+}

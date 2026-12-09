@@ -3,24 +3,80 @@ import { ForgeView } from '@forge/runtime/cocos-bridge';
 import { Button, Label, type Node } from 'cc';
 /** 此预制体的强类型绑定。业务视图继承此类，在 onBind 中通过下列属性访问节点和组件。 */
 export abstract class LobbyHomePageBinding<P = void, R = void, Data = unknown> extends ForgeView<P, R, Data> {
-    /** Button 组件，对应预制体内的路径 "Content/btn_play"。用 bindClick 绑定本次窗口会话的点击。 */
+    /** Button 组件，对应预制体内的路径 "Content/ActionDock/btn_play"。用 bindClick 绑定本次窗口会话的点击。 */
     get btnPlay(): Button {
-        return this.resolveBoundComponent('Content/btn_play', Button);
+        return this.resolveBoundComponent('Content/ActionDock/btn_play', Button);
     }
-    /** Button 组件，对应预制体内的路径 "Content/btn_shop"。用 bindClick 绑定本次窗口会话的点击。 */
+    /** Button 组件，对应预制体内的路径 "Content/ActionDock/btn_shop"。用 bindClick 绑定本次窗口会话的点击。 */
     get btnShop(): Button {
-        return this.resolveBoundComponent('Content/btn_shop', Button);
+        return this.resolveBoundComponent('Content/ActionDock/btn_shop', Button);
     }
-    /** Label 组件，对应预制体内的路径 "Content/lbl_title"。设置 string 可更新显示文字。 */
+    /** Button 组件，对应预制体内的路径 "Content/node_stage_deck/btn_stage_1"。用 bindClick 绑定本次窗口会话的点击。 */
+    get btnStage1(): Button {
+        return this.resolveBoundComponent('Content/node_stage_deck/btn_stage_1', Button);
+    }
+    /** Button 组件，对应预制体内的路径 "Content/node_stage_deck/btn_stage_2"。用 bindClick 绑定本次窗口会话的点击。 */
+    get btnStage2(): Button {
+        return this.resolveBoundComponent('Content/node_stage_deck/btn_stage_2', Button);
+    }
+    /** Button 组件，对应预制体内的路径 "Content/node_stage_deck/btn_stage_3"。用 bindClick 绑定本次窗口会话的点击。 */
+    get btnStage3(): Button {
+        return this.resolveBoundComponent('Content/node_stage_deck/btn_stage_3', Button);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_top_hud/node_wallet_group/DiamondPill/lbl_diamonds"。设置 string 可更新显示文字。 */
+    get lblDiamonds(): Label {
+        return this.resolveBoundComponent('Content/node_top_hud/node_wallet_group/DiamondPill/lbl_diamonds', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_top_hud/node_wallet_group/GoldPill/lbl_gold"。设置 string 可更新显示文字。 */
+    get lblGold(): Label {
+        return this.resolveBoundComponent('Content/node_top_hud/node_wallet_group/GoldPill/lbl_gold', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/ActionDock/btn_play/lbl_play"。设置 string 可更新显示文字。 */
+    get lblPlay(): Label {
+        return this.resolveBoundComponent('Content/ActionDock/btn_play/lbl_play', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_stage_deck/btn_stage_1/lbl_stage_1"。设置 string 可更新显示文字。 */
+    get lblStage1(): Label {
+        return this.resolveBoundComponent('Content/node_stage_deck/btn_stage_1/lbl_stage_1', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_stage_deck/btn_stage_2/lbl_stage_2"。设置 string 可更新显示文字。 */
+    get lblStage2(): Label {
+        return this.resolveBoundComponent('Content/node_stage_deck/btn_stage_2/lbl_stage_2', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_stage_deck/btn_stage_3/lbl_stage_3"。设置 string 可更新显示文字。 */
+    get lblStage3(): Label {
+        return this.resolveBoundComponent('Content/node_stage_deck/btn_stage_3/lbl_stage_3', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_hero_crest/HintStrip/lbl_stage_hint"。设置 string 可更新显示文字。 */
+    get lblStageHint(): Label {
+        return this.resolveBoundComponent('Content/node_hero_crest/HintStrip/lbl_stage_hint', Label);
+    }
+    /** Label 组件，对应预制体内的路径 "Content/node_top_hud/node_brand/lbl_title"。设置 string 可更新显示文字。 */
     get lblTitle(): Label {
-        return this.resolveBoundComponent('Content/lbl_title', Label);
+        return this.resolveBoundComponent('Content/node_top_hud/node_brand/lbl_title', Label);
     }
-    /** Label 组件，对应预制体内的路径 "Content/lbl_wallet"。设置 string 可更新显示文字。 */
-    get lblWallet(): Label {
-        return this.resolveBoundComponent('Content/lbl_wallet', Label);
+    /** 节点，对应预制体内的路径 "Content/node_top_hud/node_brand"。 */
+    get nodeBrand(): Node {
+        return this.resolveBoundNode('Content/node_top_hud/node_brand');
     }
-    /** 节点，对应预制体内的路径 "Content/btn_shop/node_shop_red"。 */
+    /** 节点，对应预制体内的路径 "Content/node_hero_crest"。 */
+    get nodeHeroCrest(): Node {
+        return this.resolveBoundNode('Content/node_hero_crest');
+    }
+    /** 节点，对应预制体内的路径 "Content/ActionDock/btn_shop/node_shop_red"。 */
     get nodeShopRed(): Node {
-        return this.resolveBoundNode('Content/btn_shop/node_shop_red');
+        return this.resolveBoundNode('Content/ActionDock/btn_shop/node_shop_red');
+    }
+    /** 节点，对应预制体内的路径 "Content/node_stage_deck"。 */
+    get nodeStageDeck(): Node {
+        return this.resolveBoundNode('Content/node_stage_deck');
+    }
+    /** 节点，对应预制体内的路径 "Content/node_top_hud"。 */
+    get nodeTopHud(): Node {
+        return this.resolveBoundNode('Content/node_top_hud');
+    }
+    /** 节点，对应预制体内的路径 "Content/node_top_hud/node_wallet_group"。 */
+    get nodeWalletGroup(): Node {
+        return this.resolveBoundNode('Content/node_top_hud/node_wallet_group');
     }
 }
