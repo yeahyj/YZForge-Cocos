@@ -268,7 +268,7 @@ export interface RewardedResult {
 
 /** 控制一个已挂载的横幅广告，窗口关闭时可归还。 */
 export interface BannerHandle {
-    /** 设置底部可用区域的上沿，使用宿主窗口坐标。传 null 隐藏。 */
+    /** 设置底部可用区域的上沿，值为相对于窗口高度的比例（0 至 1），传 null 隐藏。 */
     setBottomSpace(top: number | null): void;
     /** 移除横幅、宿主监听及占用的广告资源。 */
     dispose(): void | Promise<void>;

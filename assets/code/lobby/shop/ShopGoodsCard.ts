@@ -44,10 +44,7 @@ export class ShopGoodsCard extends ForgeComponent {
             if (hasBadge && this.lblBadge) this.lblBadge.string = view.badgeText;
         }
 
-        if (this.btnAction) {
-            this.btnAction.interactable = view.interactable;
-            this.btnAction.node.name = `btn_goods_${view.id}`;
-        }
+        if (this.btnAction) this.btnAction.interactable = view.interactable;
 
         if (this.sprActionBg) {
             const frame = this.resolveToneFrame(view.actionTone);

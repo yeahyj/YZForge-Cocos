@@ -1,6 +1,6 @@
 import { _decorator, type Node } from 'cc';
 import { registerViews } from '@forge/runtime/cocos-views';
-import type { LobbyInstallContext } from '@code/shared/contracts/app-contract';
+import type { FeatureBundleInstaller, LobbyInstallContext } from '@code/shared/contracts/app-contract';
 import { LOBBY_ENTRY_CLASS } from '@code/shared/contracts/lobby-contract';
 import { AccountStore } from './account/AccountStore';
 import { HomePage } from './home/LobbyHomePage';
@@ -11,7 +11,7 @@ export type LobbyViewContext = LobbyInstallContext<Node> & { readonly account: A
 const { ccclass } = _decorator;
 /** 大厅代码分包的安装入口。 */
 @ccclass(LOBBY_ENTRY_CLASS)
-export class LobbyModuleEntry {
+export class LobbyModuleEntry implements FeatureBundleInstaller<LobbyInstallContext<Node>> {
     /** 组装账户并在分包作用域内注册大厅与补给商店；红点由大厅读取商品表后数据驱动绑定。 */
     install(ctx: LobbyInstallContext<Node>): void {
         const account = new AccountStore(ctx.wallet, () => ctx.calendarClock.dayKey());

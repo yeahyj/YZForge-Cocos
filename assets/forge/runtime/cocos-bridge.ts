@@ -1,7 +1,5 @@
 import {
     _decorator,
-    assetManager,
-    AssetManager,
     BlockInputEvents,
     Button,
     type Component,
@@ -27,6 +25,7 @@ import {
 import type { ManagedViewInstance, ScopeContract, ViewSessionHandle } from '../contracts';
 import { SystemClockDriver } from '../core/clock';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
+import { loadCocosBundle } from './cocos-assets';
 import { onCocosFrame, onceCocosFrame } from './cocos-frame';
 import { ForgeComponent } from './forge-component';
 import type { NodeHostAdapter } from './node-host';
@@ -46,6 +45,7 @@ const assignedFrames = new WeakMap<ScopeContract, Map<Sprite, { original: Sprite
 
 /** 将精灵帧赋给 Sprite。owner 结束时，若仍显示本次设置的帧就恢复原帧，原帧失效时清空。 */
 export function assignScopedSpriteFrame(owner: ScopeContract, sprite: Sprite, frame: SpriteFrame): void {
+    if (owner.disposed) return;
     let assigned = assignedFrames.get(owner);
     if (!assigned) {
         assigned = new Map();
@@ -166,13 +166,18 @@ export class ForgeView<P = void, R = void, Data = unknown>
     /** 把按钮点击绑定到当前会话，关闭时自动解除，输入锁定时忽略。 */
     protected bindClick(button: Button, handler: () => void): void {
         const session = this.session;
-        const click = () => {
-            if (!session.isInputLocked()) handler();
-        };
-        button.node.on(Button.EventType.CLICK, click);
-        session.scope.onDispose(() => {
-            if (button.node.isValid) button.node.off(Button.EventType.CLICK, click);
-        });
+        const node = button.node;
+        session.scope.listen<void>(
+            (click) => {
+                node.on(Button.EventType.CLICK, click);
+                return () => {
+                    if (isValid(node, true)) node.off(Button.EventType.CLICK, click);
+                };
+            },
+            () => {
+                if (!session.isInputLocked()) handler();
+            },
+        );
     }
 
     /** 可选的逐帧更新钩子，dt 单位为秒，调用随交互会话结束。 */
@@ -340,14 +345,14 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
             const lbl = node.getComponent(Label) ?? node.addComponent(Label);
             lbl.string = text;
         },
+        getSpriteAsset: (node) => node.getComponent(Sprite)?.spriteFrame ?? null,
         setSpriteAsset: (node, spriteAsset) => {
             const spr = node.getComponent(Sprite) ?? node.addComponent(Sprite);
             spr.spriteFrame = (spriteAsset as SpriteFrame | null) ?? null;
         },
         onClick: (node, handler) => {
-            const btn = node.getComponent(Button) ?? node.addComponent(Button);
+            if (!node.getComponent(Button)) node.addComponent(Button);
             node.on(Button.EventType.CLICK, handler);
-            void btn;
             return () => {
                 if (isValid(node, true)) {
                     node.off(Button.EventType.CLICK, handler);
@@ -399,28 +404,18 @@ export function createCocosClockDriver(owner: ScopeContract, continuesInBackgrou
     const clock = new SystemClockDriver(continuesInBackground);
     const onHide = () => clock.setBackground(true);
     const onShow = () => clock.setBackground(false);
-    game.on(Game.EVENT_HIDE, onHide);
-    game.on(Game.EVENT_SHOW, onShow);
     owner.onDispose(() => {
         game.off(Game.EVENT_HIDE, onHide);
         game.off(Game.EVENT_SHOW, onShow);
     });
+    game.on(Game.EVENT_HIDE, onHide);
+    game.on(Game.EVENT_SHOW, onShow);
     return clock;
 }
 
 /** 按分包名加载代码，再按注册类名取入口。启动层可据此延迟注册大厅或战斗功能。 */
 export async function loadCocosCodeBundleEntry<TEntry>(bundleName: string, className: string): Promise<TEntry> {
-    if (!assetManager.getBundle(bundleName)) {
-        await new Promise<AssetManager.Bundle>((resolve, reject) => {
-            assetManager.loadBundle(bundleName, (err, bundle) => {
-                if (err || !bundle) {
-                    reject(err ?? new ForgeError('FORGE_BUNDLE_LOAD_FAILED', `Failed loading bundle "${bundleName}"`));
-                } else {
-                    resolve(bundle);
-                }
-            });
-        });
-    }
+    await loadCocosBundle(bundleName);
     const entryCtor = js.getClassByName(className) as unknown as TEntry | null | undefined;
     if (!entryCtor) {
         throw new ForgeError(

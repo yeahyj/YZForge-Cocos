@@ -1,6 +1,5 @@
 import type { Disposable, QualityTier, ScopeContract, FixedStepClockContract } from '../contracts';
 import { forgeInvariant } from '../core/errors';
-import { Scope } from '../core/scope';
 import type { NodeHostAdapter, RuntimeNode } from './node-host';
 import type { Point2D } from './fly-reward-layer';
 export { type ToastShowOptions, type ToastQueueOptions, ToastQueue } from './toast-queue';
@@ -109,7 +108,6 @@ interface ActiveShakeLayer {
 
 /** 统一播放命中闪烁、镜头震动和可选的命中停顿。每帧以真实毫秒推进表现。 */
 export class FeedbackController<TNode extends RuntimeNode = RuntimeNode> implements Disposable {
-    private readonly rootScope = new Scope('feedback-controller');
     private readonly flashes = new Map<TNode, ActiveFlashState<TNode>>();
     private readonly shakes: ActiveShakeLayer[] = [];
     private stageBaseline: Point2D | null = null;
@@ -201,12 +199,13 @@ export class FeedbackController<TNode extends RuntimeNode = RuntimeNode> impleme
 
     /** 向镜头或舞台添加一次限时震动。 */
     shakeScreen(request: ScreenShakeRequest): void {
-        if (this.disposed || request.owner?.disposed || !this.opts.cameraOrStageRoot) return;
+        const stage = this.opts.cameraOrStageRoot;
+        if (this.disposed || request.owner?.disposed || !stage || this.opts.host.isDestroyed(stage)) return;
         const scale = this.effectiveShakeScale();
         if (scale <= 0 || request.amplitude <= 0 || request.durationMs <= 0) return;
 
         if (!this.stageBaseline) {
-            const pos = this.opts.host.getPosition(this.opts.cameraOrStageRoot);
+            const pos = this.opts.host.getPosition(stage);
             this.stageBaseline = { x: pos.x, y: pos.y };
         }
 
@@ -273,20 +272,21 @@ export class FeedbackController<TNode extends RuntimeNode = RuntimeNode> impleme
         this.elapsedTotalMs += realDeltaMs;
 
         // 1. Advance hit flashes
-        for (const [node, state] of Array.from(this.flashes.entries())) {
-            if (this.opts.host.isDestroyed(node)) {
-                this.flashes.delete(node);
-                state.detachOwner();
-                continue;
+        if (this.flashes.size)
+            for (const [node, state] of Array.from(this.flashes.entries())) {
+                if (this.opts.host.isDestroyed(node)) {
+                    this.flashes.delete(node);
+                    state.detachOwner();
+                    continue;
+                }
+                state.remainingMs -= realDeltaMs;
+                if (state.remainingMs <= 0) {
+                    this.restoreFlash(node);
+                } else {
+                    const ratio = state.remainingMs / state.totalMs;
+                    this.applyFlash(state, state.peakIntensity * ratio);
+                }
             }
-            state.remainingMs -= realDeltaMs;
-            if (state.remainingMs <= 0) {
-                this.restoreFlash(node);
-            } else {
-                const ratio = state.remainingMs / state.totalMs;
-                this.applyFlash(state, state.peakIntensity * ratio);
-            }
-        }
 
         // 2. Advance screen shakes
         if (this.shakes.length > 0) {
@@ -300,8 +300,7 @@ export class FeedbackController<TNode extends RuntimeNode = RuntimeNode> impleme
     private reconcileShakeNow(): void {
         const stage = this.opts.cameraOrStageRoot;
         if (!stage || this.opts.host.isDestroyed(stage)) {
-            this.shakes.length = 0;
-            this.stageBaseline = null;
+            this.clearShakes();
             return;
         }
 
@@ -365,6 +364,5 @@ export class FeedbackController<TNode extends RuntimeNode = RuntimeNode> impleme
             this.restoreFlash(node);
         }
         this.clearShakes();
-        this.rootScope.dispose();
     }
 }

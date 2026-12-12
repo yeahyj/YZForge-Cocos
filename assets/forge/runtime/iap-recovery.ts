@@ -12,6 +12,19 @@ export interface PlatformIapTransaction {
     readonly channelToken: string;
 }
 
+function isTransaction(value: unknown): value is PlatformIapTransaction {
+    if (!value || typeof value !== 'object') return false;
+    const tx = value as Partial<PlatformIapTransaction>;
+    return (
+        typeof tx.orderId === 'string' &&
+        tx.orderId.length > 0 &&
+        typeof tx.productId === 'string' &&
+        tx.productId.length > 0 &&
+        typeof tx.channelToken === 'string' &&
+        tx.channelToken.length > 0
+    );
+}
+
 /** 在本地保存以待渠道确认的票据，包含服务端核实标记。 */
 interface WalletTicket extends PlatformIapTransaction {
     /** 票据与受益人是否经过当前流程核实。 */
@@ -84,7 +97,6 @@ export interface IapPurchaseResult<TState> {
 export class IapRecoveryMachine<TState, TPayload = unknown> {
     private readonly inFlightByOrder = new Map<string, Promise<IapPurchaseResult<TState>>>();
     private readonly tickets: PersistKey<readonly WalletTicket[]>;
-    private readonly legacyTickets: PersistKey<readonly PlatformIapTransaction[]>;
     private recoveringPromise: Promise<number> | null = null;
 
     /** 以某个账本、收款人及渠道建立恢复流程。 */
@@ -113,27 +125,13 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             );
             if (!bound) store.journal.set(owner, recipientId);
         });
-        this.legacyTickets = {
-            id: 'iap.tokens/' + encodeURIComponent(channel),
+        this.tickets = {
+            id: 'iap.tokens/' + encodeURIComponent(channel) + '/' + ledger + '/' + encodeURIComponent(recipientId),
             version: 1,
             defaultValue: () => [],
-            validate: (value): value is readonly PlatformIapTransaction[] =>
-                Array.isArray(value) &&
-                value.every(
-                    (tx) =>
-                        tx &&
-                        typeof tx.orderId === 'string' &&
-                        typeof tx.productId === 'string' &&
-                        typeof tx.channelToken === 'string',
-                ),
-        };
-        this.tickets = {
-            ...this.legacyTickets,
-            id: this.legacyTickets.id + '/' + ledger + '/' + encodeURIComponent(recipientId),
-            defaultValue: () => [],
             validate: (value): value is readonly WalletTicket[] =>
-                this.legacyTickets.validate(value) &&
-                value.every((tx) => 'verified' in tx && typeof tx.verified === 'boolean'),
+                Array.isArray(value) &&
+                value.every((tx) => isTransaction(tx) && 'verified' in tx && typeof tx.verified === 'boolean'),
         };
     }
 
@@ -225,24 +223,16 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             throw error;
         }
         if (cashier.status === 'cancelled') return this.result(orderId, 'cancelled');
-        if (cashier.status === 'pending-external') return this.result(orderId, 'pending-recovery');
+        if (cashier.status !== 'paid' || typeof cashier.channelToken !== 'string' || !cashier.channelToken)
+            return this.result(orderId, 'pending-recovery');
         this.saveTicket({ orderId, productId, channelToken: cashier.channelToken }, false);
         return this.settle(orderId, productId, cashier.channelToken);
     }
 
     private pendingTickets(platform: readonly PlatformIapTransaction[]) {
-        const { store, channel } = this.opts;
+        const { store } = this.opts;
         const byId = new Map<string, PlatformIapTransaction>();
-        for (const tx of store.journal.get(this.legacyTickets)) {
-            try {
-                const receipt = store.getReceipt(tx.orderId);
-                if (receipt?.channel === channel && receipt.productId === tx.productId) byId.set(tx.orderId, tx);
-            } catch (error) {
-                if (!(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')) throw error;
-                this.opts.onRecoveryError?.(tx.orderId, error);
-            }
-        }
-        for (const tx of platform) byId.set(tx.orderId, tx);
+        for (const tx of platform) if (isTransaction(tx)) byId.set(tx.orderId, tx);
         for (const tx of store.journal.get(this.tickets)) {
             if (tx.verified || !byId.has(tx.orderId)) byId.set(tx.orderId, tx);
         }
@@ -256,13 +246,9 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             try {
                 await this.opts.driver.finishTransaction(orderId, token);
                 journal.transaction(() => {
-                    const removeFinished = <T extends PlatformIapTransaction>(key: PersistKey<readonly T[]>) => {
-                        const saved = journal.get(key);
-                        const kept = saved.filter((item) => item.orderId !== orderId || item.channelToken !== token);
-                        if (saved.length !== kept.length) journal.set(key, kept);
-                    };
-                    removeFinished(this.tickets);
-                    removeFinished(this.legacyTickets);
+                    const saved = journal.get(this.tickets);
+                    const kept = saved.filter((item) => item.orderId !== orderId || item.channelToken !== token);
+                    if (saved.length !== kept.length) journal.set(this.tickets, kept);
                 });
             } catch {
                 return this.result(orderId, 'pending-recovery');
@@ -295,7 +281,10 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         } catch {
             return this.result(orderId, 'pending-recovery');
         }
-        if (decision.status === 'retry-later' || decision.recipientId !== recipientId)
+        if (
+            (decision?.status !== 'valid' && decision?.status !== 'invalid-or-cancelled') ||
+            decision.recipientId !== recipientId
+        )
             return this.result(orderId, 'pending-recovery');
 
         privacy?.assertConsented('iap.verify');

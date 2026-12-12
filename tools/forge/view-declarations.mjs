@@ -76,7 +76,15 @@ export function indexViewDeclarations(root, layout, components, views) {
             const bundle = literal(node.arguments[0]);
             if (bundles.has(bundle)) {
                 const entry = literal(node.arguments[1]);
-                if (entry && components.byName.has(entry)) {
+                const loader = node.expression;
+                const isLoader = ts.isIdentifier(loader) && loader.text === 'loadInstaller';
+                if (isLoader && entry && components.byName.get(entry)?.length !== 1)
+                    report(
+                        'FORGE_VIEW_REGISTRATION',
+                        'Missing or ambiguous feature entry ' + entry + ' for ' + bundle,
+                        node.arguments[1],
+                    );
+                if (entry && (isLoader || components.byName.has(entry))) {
                     const names = entryClasses.get(bundle) ?? new Set();
                     names.add(entry);
                     entryClasses.set(bundle, names);
@@ -158,15 +166,20 @@ export function indexViewDeclarations(root, layout, components, views) {
         const [, bundle, asset, kind] = keyArgs(field(obj, 'prefab'), 'defineAssetKey');
         const component = declarationOf(field(obj, 'component'));
         const view = component && views.get(pathOf(component));
-        const prefab = bundlePaths.has(bundle) ? bundlePaths.get(bundle) + '/' + asset + '.prefab' : undefined;
+        const prefab =
+            kind === 'Prefab' && asset && bundlePaths.has(bundle)
+                ? bundlePaths.get(bundle) + '/' + asset + '.prefab'
+                : undefined;
         if (!id || layer !== (name === 'definePage' ? 'page' : 'popup') || !ts.isVariableDeclaration(declaration)) {
             report('FORGE_VIEW_DECLARATION', 'Declare a named view with a matching ViewKey layer', call);
             return;
         }
-        if (kind !== 'Prefab' || !view?.prefabs.includes(prefab)) {
+        if (!view?.prefabs.includes(prefab)) {
             report(
                 'FORGE_PREFAB_VIEW_ROOT',
-                'Declared Prefab root must carry the declared view component: ' + String(prefab),
+                prefab
+                    ? 'Declared Prefab root must carry the declared view component: ' + prefab
+                    : 'Expected a Prefab AssetKey with a configured resource bundle and a literal runtime path',
                 field(obj, 'prefab') ?? call,
             );
         }
@@ -202,15 +215,18 @@ export function indexViewDeclarations(root, layout, components, views) {
     }
     function visit(node) {
         if (ts.isCallExpression(node)) checkCall(node);
-        if (
-            ts.isMethodDeclaration(node) &&
-            node.name.getText() === 'onBind' &&
-            components.byFile.get(pathOf(node))?.isView
-        ) {
-            const signature = checker.getSignatureFromDeclaration(node);
+        if ((ts.isMethodDeclaration(node) || ts.isPropertyDeclaration(node)) && node.name.text === 'onBind') {
+            const script = components.byFile.get(pathOf(node));
+            const fn = ts.isMethodDeclaration(node) ? node : node.initializer;
             if (
-                node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ||
-                (signature && returnsThenable(checker.getReturnTypeOfSignature(signature)))
+                script?.isView &&
+                script.name === node.parent.name?.text &&
+                fn &&
+                (fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+                    checker
+                        .getTypeAtLocation(fn)
+                        .getCallSignatures()
+                        .some((s) => returnsThenable(checker.getReturnTypeOfSignature(s))))
             ) {
                 report('FORGE_VIEW_BIND_ASYNC', 'onBind must be synchronous; load dependencies in prepare', node.name);
             }

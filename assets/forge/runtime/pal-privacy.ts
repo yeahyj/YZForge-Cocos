@@ -10,7 +10,7 @@ import type {
     SyncFn,
 } from '../contracts';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
-import { signal } from '../core/signals';
+import { batch, signal } from '../core/signals';
 
 /** 小游戏宿主提供的隐私授权入口。 */
 export interface MiniGamePrivacyHost {
@@ -30,6 +30,8 @@ export interface PrivacyGateOptions {
     readonly persist?: PersistStoreContract;
     /** 可提供小游戏宿主的授权接口。 */
     readonly miniGameHost?: MiniGamePrivacyHost;
+    /** 异步初始化失败时接收渠道标识和错误，可在授权后重新尝试。 */
+    readonly onSdkError?: (id: string, error: unknown) => void;
 }
 
 /** 本地保存的隐私授权记录。 */
@@ -65,11 +67,7 @@ export class PrivacyGate implements PrivacyGateContract {
         reject: (err: unknown) => void;
         cleanup: () => void;
     }>();
-    private readonly sdkInitializers: Array<{
-        id: string;
-        initialized: boolean;
-        init: () => void | Promise<void>;
-    }> = [];
+    private readonly sdkInitializers = new Set<() => void>();
     private _blockedAttempts = 0;
     private disposed = false;
 
@@ -106,7 +104,7 @@ export class PrivacyGate implements PrivacyGateContract {
     /** 当前是否允许执行受保护操作。 */
     get consented(): boolean {
         const s = this.statusSig.peek();
-        return s === 'passthrough' || s === 'granted';
+        return !this.disposed && (s === 'passthrough' || s === 'granted');
     }
 
     /** 累计拦截的受保护操作次数。 */
@@ -118,18 +116,29 @@ export class PrivacyGate implements PrivacyGateContract {
     registerThirdPartySdk(sdkId: string, init: () => void | Promise<void>): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_PRIVACY_DISPOSED', 'PrivacyGate is disposed');
         forgeInvariant(sdkId.trim().length > 0, 'FORGE_PRIVACY_SDK_ID', 'SDK id is required');
-        const entry = { id: sdkId, initialized: false, init };
-        this.sdkInitializers.push(entry);
-
-        if (this.consented) {
-            entry.initialized = true;
-            void Promise.resolve().then(() => entry.init());
-        }
-
+        let started = false;
+        const start = () => {
+            if (started) return;
+            started = true;
+            void Promise.resolve()
+                .then(() => {
+                    if (!this.sdkInitializers.has(start) || !this.consented) {
+                        started = false;
+                        return;
+                    }
+                    return init();
+                })
+                .catch((error) => {
+                    started = false;
+                    if (this.opts.onSdkError) this.opts.onSdkError(sdkId, error);
+                    else console.error('[Forge] SDK initialization failed', sdkId, error);
+                });
+        };
+        this.sdkInitializers.add(start);
+        if (this.consented) start();
         return Object.freeze({
             dispose: () => {
-                const idx = this.sdkInitializers.indexOf(entry);
-                if (idx >= 0) this.sdkInitializers.splice(idx, 1);
+                this.sdkInitializers.delete(start);
             },
         });
     }
@@ -160,21 +169,14 @@ export class PrivacyGate implements PrivacyGateContract {
 
         this.opts.persist?.set(this.persistKey, { consentedPolicyVersion: this.policyVersion });
         this.opts.persist?.flush();
-        this.statusSig.set('granted');
-
-        for (const w of Array.from(this.waiters)) {
-            w.cleanup();
-            w.resolve();
-        }
-        this.waiters.clear();
-
-        for (let i = 0; i < this.sdkInitializers.length; i++) {
-            const entry = this.sdkInitializers[i];
-            if (!entry.initialized) {
-                entry.initialized = true;
-                void Promise.resolve().then(() => entry.init());
+        batch(() => {
+            this.statusSig.set('granted');
+            for (const w of this.waiters) {
+                w.cleanup();
+                w.resolve();
             }
-        }
+            for (const start of this.sdkInitializers) start();
+        });
     }
 
     /** 记录用户拒绝当前版本的隐私政策。 */
@@ -182,39 +184,28 @@ export class PrivacyGate implements PrivacyGateContract {
         forgeInvariant(!this.disposed, 'FORGE_PRIVACY_DISPOSED', 'PrivacyGate is disposed');
         if (this.statusSig.peek() === 'passthrough') return;
 
-        this.statusSig.set('declined');
-        const err = new ForgeError('FORGE_PRIVACY_DECLINED', 'User declined privacy policy');
-        for (const w of Array.from(this.waiters)) {
-            w.cleanup();
-            w.reject(err);
-        }
-        this.waiters.clear();
+        // 立即禁止访问，在通知界面前结束等待并删除授权记录。观察者抛错也不会留下旧授权。
+        batch(() => {
+            this.statusSig.set('declined');
+            const err = new ForgeError('FORGE_PRIVACY_DECLINED', 'User declined privacy policy');
+            for (const w of this.waiters) {
+                w.cleanup();
+                w.reject(err);
+            }
+            this.opts.persist?.remove(this.persistKey);
+        });
     }
 
     /** 等待允许受保护操作。可传 owner 以便界面退出时结束等待。 */
     whenConsented(owner?: ScopeContract): Promise<void> {
+        if (this.disposed) return Promise.reject(new ForgeError('FORGE_PRIVACY_DISPOSED', 'PrivacyGate disposed'));
         if (owner?.disposed) {
             return Promise.reject(
                 new ForgeError('FORGE_SCOPE_DISPOSED', 'Scope disposed while awaiting privacy consent'),
             );
         }
-        if (this.statusSig.peek() === 'passthrough') {
-            if (this.opts.miniGameHost?.requirePrivacyAuthorize) {
-                return new Promise<void>((resolve, reject) => {
-                    this.opts.miniGameHost!.requirePrivacyAuthorize!({
-                        success: () => resolve(),
-                        fail: () =>
-                            reject(
-                                new ForgeError('FORGE_PRIVACY_DECLINED', 'Mini-game privacy authorization rejected'),
-                            ),
-                    });
-                });
-            }
-            return Promise.resolve();
-        }
-        if (this.consented) {
-            return Promise.resolve();
-        }
+        const host = this.statusSig.peek() === 'passthrough' ? this.opts.miniGameHost : undefined;
+        if (this.consented && !host?.requirePrivacyAuthorize) return Promise.resolve();
         if (this.statusSig.peek() === 'declined') {
             return Promise.reject(new ForgeError('FORGE_PRIVACY_DECLINED', 'Privacy policy was declined'));
         }
@@ -236,6 +227,25 @@ export class PrivacyGate implements PrivacyGateContract {
                     reject(new ForgeError('FORGE_SCOPE_DISPOSED', 'Scope disposed while awaiting privacy consent'));
                 });
             }
+            if (host?.requirePrivacyAuthorize) {
+                try {
+                    host.requirePrivacyAuthorize({
+                        success: () => {
+                            waiter.cleanup();
+                            resolve();
+                        },
+                        fail: () => {
+                            waiter.cleanup();
+                            reject(
+                                new ForgeError('FORGE_PRIVACY_DECLINED', 'Mini-game privacy authorization rejected'),
+                            );
+                        },
+                    });
+                } catch (error) {
+                    waiter.cleanup();
+                    reject(error);
+                }
+            }
         });
     }
 
@@ -249,6 +259,7 @@ export class PrivacyGate implements PrivacyGateContract {
             w.reject(err);
         }
         this.waiters.clear();
-        this.sdkInitializers.length = 0;
+        this.sdkInitializers.clear();
+        this.statusSig.set('disposed');
     }
 }

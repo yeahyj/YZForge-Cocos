@@ -116,7 +116,7 @@ export interface GuideTargetLease<T> {
 /** 将页面中的节点注册为新手引导目标，使步骤可以等待尚未打开的界面。 */
 export class GuideTargetRegistry<T = RuntimeNode> implements Disposable {
     private readonly entries = new Map<string, GuideTargetLease<T>>();
-    private readonly waiters = new Map<string, Set<(target: GuideTargetLease<T>) => void>>();
+    private readonly waiters = new Map<string, Set<(target?: GuideTargetLease<T>) => void>>();
     private disposed = false;
 
     /** 将目标键与对象登记到 owner，返回可提前注销的函数。 */
@@ -176,6 +176,8 @@ export class GuideTargetRegistry<T = RuntimeNode> implements Disposable {
             'FORGE_GUIDE_TARGET_KEY',
             'Target key required',
         );
+        if (this.disposed)
+            return Promise.reject(new ForgeError('FORGE_GUIDE_DISPOSED', 'GuideTargetRegistry is disposed'));
         if (owner.disposed) {
             return Promise.reject(new ForgeError('FORGE_SCOPE_DISPOSED', `Scope disposed waiting for "${key}"`));
         }
@@ -197,9 +199,10 @@ export class GuideTargetRegistry<T = RuntimeNode> implements Disposable {
                 }
                 detach();
             };
-            const onArrive = (target: GuideTargetLease<T>) => {
+            const onArrive = (target?: GuideTargetLease<T>) => {
                 cleanup();
-                resolve(target);
+                if (target) resolve(target);
+                else reject(new ForgeError('FORGE_GUIDE_DISPOSED', `Registry disposed waiting for "${key}"`));
             };
             group.add(onArrive);
             detach = owner.onDispose(() => {
@@ -227,10 +230,10 @@ export class GuideTargetRegistry<T = RuntimeNode> implements Disposable {
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
+        for (const group of this.waiters.values()) for (const notify of group) notify();
         for (const entry of Array.from(this.entries.values())) {
             if (!entry.scope.disposed) entry.scope.dispose();
         }
         this.entries.clear();
-        this.waiters.clear();
     }
 }

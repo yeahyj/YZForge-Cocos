@@ -1,5 +1,5 @@
 import type { ReadonlySignal } from '@forge/contracts';
-import { computed, signal } from '@forge/core';
+import { batch, computed, signal } from '@forge/core';
 import {
     RevisionProjection,
     DiscreteEventClock,
@@ -34,7 +34,7 @@ export interface OrchardSnapshot {
 /** 在纯 TypeScript 中模拟果树成熟与采摘者移动。每场创建一个实例，向 advance 传入游戏经过的毫秒数，用 harvest 尝试采摘。 */
 export class OrchardSimSession {
     private readonly clock = new DiscreteEventClock<'arrived' | 'ripe'>();
-    private readonly lanes = new WaypointGraph([
+    private static readonly lanes = new WaypointGraph([
         { id: 0, x: 0, y: 0, adjacent: [1] },
         { id: 1, x: 1, y: 0, adjacent: [0] },
     ]);
@@ -50,7 +50,7 @@ export class OrchardSimSession {
     private readyToHarvest = false;
     private harvestedCount = 0;
     private roundStartUs = 0;
-    private readyTargetUs = 1;
+    private roundDurationUs = 1;
 
     private readonly projection: RevisionProjection<OrchardSnapshot>;
     /** 读取本场累计收获的果实数，可在 effect 中订阅。 */
@@ -106,7 +106,7 @@ export class OrchardSimSession {
         enqueueWork(this.queue, 1, this.round);
         const assigned = assignWork(this.queue, !this.activeJob, (job) => job % 2)!;
         this.activeJob = assigned;
-        const path = this.lanes.route(this.pickerStation, assigned.station)!;
+        const path = OrchardSimSession.lanes.route(this.pickerStation, assigned.station)!;
         const travelSec = path.reduce(
             (acc, pt, idx) => (idx === 0 ? 0 : acc + Math.hypot(pt.x - path[idx - 1].x, pt.y - path[idx - 1].y)),
             0,
@@ -114,35 +114,40 @@ export class OrchardSimSession {
         const travelUs = Math.round(travelSec * 1_000_000);
         const growUs = Math.round(this.crop.growMs * 1_000);
         this.roundStartUs = this.clock.nowUs;
-        this.readyTargetUs = this.roundStartUs + Math.max(1, travelUs, growUs);
+        this.roundDurationUs = Math.max(1, travelUs, growUs);
         this.clock.scheduleAt(this.clock.nowUs + travelUs, 'arrived', 0, 'orchard');
         this.clock.scheduleAt(this.clock.nowUs + growUs, 'ripe', 0, 'orchard');
-        this.progressSig.set(0);
     }
 
-    /** 推进 deltaMs 毫秒并处理途中到达、作物成熟等事件。 */
-    advance(deltaMs: number): void {
-        this.clock.advance(deltaMs / 1000, (evt) => {
-            if (evt === 'arrived' && this.activeJob) {
-                this.pickerStation = this.activeJob.station;
-                completeWork(this.queue, this.activeJob.job);
-                this.activeJob = undefined;
-            } else if (evt === 'ripe') {
-                this.ripeOnTree = true;
-            }
-            if (this.ripeOnTree && !this.activeJob && !this.readyToHarvest) {
-                this.readyToHarvest = true;
-                this.revisionSig.update((n) => n + 1);
-            }
-            return true;
+    private readonly consume = (event: 'arrived' | 'ripe'): boolean => {
+        if (event === 'arrived' && this.activeJob) {
+            this.pickerStation = this.activeJob.station;
+            completeWork(this.queue, this.activeJob.job);
+            this.activeJob = undefined;
+        } else if (event === 'ripe') {
+            this.ripeOnTree = true;
+        }
+        return true;
+    };
+
+    // 离开时钟回调后再通知界面，保证进度、可采摘状态与果篮来自同一轮。
+    private publishRound(): void {
+        batch(() => {
+            this.progressSig.set(this.readyToHarvest ? 1 : 0);
+            this.revisionSig.update((n) => n + 1);
         });
-        const nextProgress = this.readyToHarvest
-            ? 1
-            : Math.max(
-                  0,
-                  Math.min(0.99, (this.clock.nowUs - this.roundStartUs) / (this.readyTargetUs - this.roundStartUs)),
-              );
-        this.progressSig.set(nextProgress);
+    }
+
+    /** 推进 deltaMs 毫秒。成熟后等待玩家采摘，不把等待时间计入下一轮。 */
+    advance(deltaMs: number): void {
+        this.clock.advance(deltaMs / 1000, this.consume);
+        if (this.readyToHarvest) return;
+        if (this.ripeOnTree && !this.activeJob) {
+            this.readyToHarvest = true;
+            this.publishRound();
+        } else {
+            this.progressSig.set(Math.min(0.99, (this.clock.nowUs - this.roundStartUs) / this.roundDurationUs));
+        }
     }
 
     /** 可采摘时累计产量、开启下一轮并返回 true。未成熟时返回 false。 */
@@ -151,7 +156,7 @@ export class OrchardSimSession {
         this.harvestedCount += this.crop.yieldCount;
         this.round += 1;
         this.plantNextRound();
-        this.revisionSig.update((n) => n + 1);
+        this.publishRound();
         return true;
     }
 }

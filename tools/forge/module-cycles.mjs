@@ -2,7 +2,7 @@ import { relative } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 
 /** ES modules evaluate their static dependencies before executing the importing module. */
-export function auditEagerImports(root, importsByFile, resolveTarget) {
+export function auditEagerImports(root, importsByFile) {
     const diagnostics = [];
     const visited = new Set();
     const active = new Map();
@@ -13,7 +13,7 @@ export function auditEagerImports(root, importsByFile, resolveTarget) {
         path.push(file);
         for (const edge of importsByFile.get(file)) {
             if (edge.typeOnly || !edge.eager) continue;
-            const target = resolveTarget(file, edge.spec);
+            const target = edge.target;
             if (!importsByFile.has(target)) continue;
             if (active.has(target)) {
                 const chain = path.slice(active.get(target)).concat(target);

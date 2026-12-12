@@ -5,7 +5,6 @@ import {
     type GamePaymentResult,
     type LaunchInfo,
     type PlatformCredential,
-    type RewardedResult,
     type SdkAdapter,
     SdkError,
 } from './sdk-contracts';
@@ -17,7 +16,7 @@ import {
     supportsDouyinCustomerService,
 } from './minigame-host';
 import { createDouyinRecorder } from './douyin-recorder';
-import { createBanner, createInterstitial } from './channel-ads';
+import { createBanner, createInterstitial, createRewardedVideo } from './channel-ads';
 
 function launchInfo(value: unknown): LaunchInfo {
     const input =
@@ -74,20 +73,33 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
             : undefined;
 
     let adCleanupFailed = false;
-    const stopVideos = async () => {
-        await Promise.allSettled(Array.from(activeVideos, (cancel) => cancel()));
-        if (adCleanupFailed) throw new SdkError('SDK_AD_CLEANUP_FAILED', '广告实例未能完整清理');
-    };
-
-    const stop = async () => {
-        if (platform === 'douyin' && !early && host.onShow && host.offShow) host.offShow(shown);
-        if (passiveShareHandler && host.offShareAppMessage) host.offShareAppMessage(passiveShareHandler);
-        passiveShareHandler = undefined;
-        recorderBinding?.stop();
-        cancelInput?.();
-        for (const finish of Array.from(activePayments)) finish();
-        await stopVideos();
-    };
+    let stopping: Promise<void> | undefined;
+    const stop = () =>
+        (stopping ??= Promise.resolve().then(async () => {
+            let failed = false;
+            const releases = [
+                () => {
+                    if (platform === 'douyin' && !early && host.onShow) host.offShow?.(shown);
+                },
+                () => {
+                    if (passiveShareHandler) host.offShareAppMessage?.(passiveShareHandler);
+                },
+                () => recorderBinding?.stop(),
+                () => cancelInput?.(),
+                ...activePayments,
+            ];
+            for (const release of releases) {
+                try {
+                    release();
+                } catch {
+                    failed = true;
+                }
+            }
+            passiveShareHandler = undefined;
+            await Promise.allSettled(Array.from(activeVideos, (cancel) => cancel()));
+            if (adCleanupFailed) throw new SdkError('SDK_AD_CLEANUP_FAILED', '广告实例未能完整清理');
+            if (failed) throw new SdkError('SDK_CLEANUP_FAILED', '小游戏宿主资源清理失败');
+        }));
 
     const adapter: SdkAdapter = {
         id: platform,
@@ -116,7 +128,13 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
             const defaultShare = config.sdk.share.default;
             shareTitle = defaultShare?.title ?? '';
             shareTopic = defaultShare?.topic ?? '';
-            if (platform === 'douyin' && host.onShareAppMessage && defaultShare && !passiveShareHandler) {
+            if (
+                platform === 'douyin' &&
+                host.onShareAppMessage &&
+                host.offShareAppMessage &&
+                defaultShare &&
+                !passiveShareHandler
+            ) {
                 passiveShareHandler = () => {
                     const enterQuery = adapter.enter?.().query ?? {};
                     const encoded = Object.entries(enterQuery)
@@ -284,6 +302,7 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
                           typeof host.openAwemeCustomerService === 'function';
                       if (
                           (!validAndroid && !validIos) ||
+                          options.platform !== paymentPlatform() ||
                           !Number.isSafeInteger(options.orderAmount) ||
                           options.orderAmount <= 0 ||
                           !options.customId ||
@@ -373,85 +392,15 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
                   if (adCleanupFailed) {
                       throw new SdkError('SDK_AD_CLEANUP_FAILED', '上一个广告未能销毁，请重新启动 SDK');
                   }
-                  return new Promise<RewardedResult>((resolve, reject) => {
-                      const video = host.createRewardedVideoAd!({ adUnitId });
-                      let done = false;
-                      let presenting = false;
-                      let detach = () => {};
-                      let cleanup: Promise<void> | undefined;
-
-                      const finish = (success: boolean, result: unknown): Promise<void> => {
-                          if (done) return cleanup ?? Promise.resolve();
-                          done = true;
-                          detach();
-                          cleanup = (async () => {
-                              let failedCleanup = false;
-                              for (const release of [
-                                  () => video.offClose(closed),
-                                  () => video.offError(failed),
-                                  () => video.destroy?.(),
-                              ]) {
-                                  try {
-                                      await Promise.resolve(release());
-                                  } catch {
-                                      failedCleanup = true;
-                                  }
-                              }
-                              activeVideos.delete(disposeVideo);
-                              if (failedCleanup) {
-                                  adCleanupFailed = true;
-                                  throw new SdkError('SDK_AD_CLEANUP_FAILED', '广告实例清理失败');
-                              }
-                          })();
-                          void cleanup.then(() => {
-                              if (success) resolve(result as RewardedResult);
-                              else reject(result);
-                          }, reject);
-                          return cleanup;
-                      };
-
-                      const closed = (value?: { isEnded?: boolean; count?: number }) => {
-                          const status =
-                              value?.isEnded === true ? 'completed' : value?.isEnded === false ? 'skipped' : 'unknown';
-                          const completedCount =
-                              Number.isSafeInteger(value?.count) && value!.count! >= 0
-                                  ? value!.count!
-                                  : status === 'completed'
-                                    ? 1
-                                    : 0;
-                          void finish(true, Object.freeze({ status, completedCount, simulated: false }));
-                      };
-                      const failed = () => {
-                          void finish(false, new SdkError('SDK_AD_FAILED', '激励视频加载或展示失败'));
-                      };
-                      const disposeVideo = () => finish(false, new ForgeError('FORGE_SCOPE_DISPOSED', 'SDK 已结束'));
-                      activeVideos.add(disposeVideo);
-
-                      try {
-                          video.onClose(closed);
-                          video.onError(failed);
-                          detach = signal.onAbort((reason) => {
-                              if (!presenting || video.destroy) void finish(false, reason);
-                          });
-                          if (done) {
-                              detach();
-                              return;
-                          }
-                          void video
-                              .load()
-                              .then(() => {
-                                  if (done) return;
-                                  signal.throwIfAborted();
-                                  presenting = true;
-                                  return video.show().then(() => {
-                                      if (!done) onShown();
-                                  });
-                              })
-                              .catch(failed);
-                      } catch (error) {
-                          void finish(false, error);
-                      }
-                  });
+                  return createRewardedVideo(
+                      () => host.createRewardedVideoAd!({ adUnitId }),
+                      signal,
+                      activeVideos,
+                      () => {
+                          adCleanupFailed = true;
+                      },
+                      onShown,
+                  );
               }
             : undefined,
         share: host.shareAppMessage

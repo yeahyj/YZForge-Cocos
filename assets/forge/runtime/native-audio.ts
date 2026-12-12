@@ -1,4 +1,9 @@
-import type { AudioBackendDriver, AudioBackendStartInput, BackendVoiceHandle } from './audio-backend';
+import {
+    disposeAudioResources,
+    type AudioBackendDriver,
+    type AudioBackendStartInput,
+    type BackendVoiceHandle,
+} from './audio-backend';
 
 // 原生音效复用固定数量的声部，并按优先级决定抢占。背景音乐持有独立声部。
 
@@ -30,8 +35,6 @@ export interface NativeAudioBackendOptions {
 
 /** 一个原生音效声部的并发竞争状态。 */
 interface ActiveNativeSfxSlot {
-    /** 分配的实际声部。 */
-    readonly channel: NativeVoiceChannel;
     /** 当前播放请求的优先级。 */
     priority: number;
     /** 本次使用开始的顺序号，供并发满时选择声部。 */
@@ -48,12 +51,12 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
     let bgmChannel: NativeVoiceChannel | null = null;
     const freeChannels: NativeVoiceChannel[] = [];
     const activeSlots = new Set<ActiveNativeSfxSlot>();
-    let totalCreatedSfx = 0;
+    let nextChannelId = 0;
     let seqCounter = 0;
     let disposed = false;
 
     for (let i = 0; i < warmup; i++) {
-        freeChannels.push(options.createChannel('sfx', totalCreatedSfx++));
+        freeChannels.push(options.createChannel('sfx', nextChannelId++));
     }
 
     return {
@@ -67,11 +70,16 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
             let stopped = false;
             let paused = input.startPaused;
 
-            channel.play(input.clipAsset, input.loop, input.effectiveVolume, () => {
-                if (!stopped) input.onEnded();
-            });
-            if (input.startPaused) {
-                channel.pause();
+            try {
+                channel.play(input.clipAsset, input.loop, input.effectiveVolume, () => {
+                    if (!stopped) input.onEnded();
+                });
+                if (input.startPaused) channel.pause();
+            } catch (error) {
+                stopped = true;
+                bgmChannel = null;
+                disposeAudioResources([() => channel.stop(), () => channel.destroy?.()]);
+                throw error;
             }
 
             return {
@@ -93,7 +101,13 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
                 stop() {
                     if (stopped) return;
                     stopped = true;
-                    channel.stop();
+                    try {
+                        channel.stop();
+                    } catch (error) {
+                        bgmChannel = null;
+                        channel.destroy?.();
+                        throw error;
+                    }
                 },
             };
         },
@@ -102,8 +116,8 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
             if (disposed) return null;
 
             let channel = freeChannels.pop() ?? null;
-            if (!channel && totalCreatedSfx < maxSfxVoices) {
-                channel = options.createChannel('sfx', totalCreatedSfx++);
+            if (!channel && activeSlots.size < maxSfxVoices) {
+                channel = options.createChannel('sfx', nextChannelId++);
             }
 
             // Priority voice stealing when all hardware channels are saturated
@@ -130,35 +144,41 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
             const acquiredChannel = channel;
             let released = false;
 
-            const releaseSlot = (notifyEnded: boolean) => {
+            const releaseSlot = (notifyEnded: boolean, failed = false) => {
                 if (released) return;
                 released = true;
                 activeSlots.delete(slot);
-                if (!disposed) {
-                    freeChannels.push(acquiredChannel);
-                } else {
-                    acquiredChannel.destroy?.();
+                try {
+                    if (!disposed && !failed) freeChannels.push(acquiredChannel);
+                    else acquiredChannel.destroy?.();
+                } finally {
+                    if (notifyEnded) input.onEnded();
                 }
-                if (notifyEnded) {
-                    input.onEnded();
+            };
+            const stop = (notify: boolean) => {
+                if (released) return;
+                try {
+                    acquiredChannel.stop();
+                } catch (error) {
+                    releaseSlot(notify, true);
+                    throw error;
                 }
+                releaseSlot(notify);
             };
 
             const slot: ActiveNativeSfxSlot = {
-                channel: acquiredChannel,
                 priority: input.priority,
                 startedSeq: ++seqCounter,
-                evict: () => {
-                    if (released) return;
-                    acquiredChannel.stop();
-                    releaseSlot(true);
-                },
+                evict: () => stop(true),
             };
             activeSlots.add(slot);
 
-            acquiredChannel.play(input.clipAsset, false, input.effectiveVolume, () => releaseSlot(true));
-            if (input.startPaused) {
-                acquiredChannel.pause();
+            try {
+                acquiredChannel.play(input.clipAsset, false, input.effectiveVolume, () => releaseSlot(true));
+                if (!released && input.startPaused) acquiredChannel.pause();
+            } catch (error) {
+                releaseSlot(false, true);
+                throw error;
             }
 
             return {
@@ -172,9 +192,7 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
                     if (!released) acquiredChannel.resume();
                 },
                 stop() {
-                    if (released) return;
-                    acquiredChannel.stop();
-                    releaseSlot(false);
+                    stop(false);
                 },
             };
         },
@@ -184,7 +202,6 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
             while (freeChannels.length > warmup) {
                 const ch = freeChannels.pop()!;
                 ch.destroy?.();
-                totalCreatedSfx = Math.max(0, totalCreatedSfx - 1);
                 trimmed++;
             }
             return trimmed;
@@ -197,19 +214,14 @@ export function createNativeAudioBackend(options: NativeAudioBackendOptions): Au
         dispose(): void {
             if (disposed) return;
             disposed = true;
-            if (bgmChannel) {
-                bgmChannel.stop();
-                bgmChannel.destroy?.();
-                bgmChannel = null;
-            }
-            for (const slot of Array.from(activeSlots)) {
-                slot.channel.stop();
-                slot.channel.destroy?.();
-            }
-            activeSlots.clear();
-            while (freeChannels.length > 0) {
-                freeChannels.pop()!.destroy?.();
-            }
+            const music = bgmChannel;
+            bgmChannel = null;
+            disposeAudioResources([
+                () => music?.stop(),
+                () => music?.destroy?.(),
+                ...Array.from(activeSlots, (slot) => slot.evict),
+                ...freeChannels.splice(0).map((channel) => () => channel.destroy?.()),
+            ]);
         },
     };
 }

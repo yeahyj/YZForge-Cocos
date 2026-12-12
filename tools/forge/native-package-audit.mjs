@@ -55,6 +55,7 @@ async function readPackage(file, channel) {
             for await (const entry of archive.eachEntry()) {
                 const name = entry.fileName;
                 if (name.endsWith('/')) continue;
+                if (contents.has(name)) throw Error('Duplicate native package entry: ' + name);
                 contents.set(name, entry.uncompressedSize);
                 if (!settingsFile.test(name) && !isAppFile(name)) continue;
                 const stream = await archive.openReadStreamPromise(entry);
@@ -128,6 +129,19 @@ export async function auditNativePackage(file, { channel, budget, layout, root }
     }
     const expected = [...Object.values(layout?.features ?? {}), ...Object.values(layout?.resourceBundles ?? {})];
     const remote = settings?.assets?.remoteBundles ?? [];
+    const preloads = settings?.assets?.preloadBundles ?? [];
+    if (
+        !Array.isArray(remote) ||
+        !remote.every((name) => typeof name === 'string' && name) ||
+        !Array.isArray(preloads) ||
+        !preloads.every((item) => {
+            const name = typeof item === 'string' ? item : item?.bundle;
+            return typeof name === 'string' && name;
+        })
+    ) {
+        error('FORGE_NATIVE_PACKAGE_INVALID', 'Invalid remoteBundles or preloadBundles in Creator settings.');
+        return { ok: false, channel, budget, diagnostics };
+    }
     const localBundles = files
         .filter(
             (name) =>
@@ -140,9 +154,7 @@ export async function auditNativePackage(file, { channel, budget, layout, root }
         if (!localBundles.includes(name) && !remote.includes(name))
             error('FORGE_NATIVE_BUNDLE_MISSING', 'Missing native resource bundle ' + name);
     }
-    const preload = (settings?.assets?.preloadBundles ?? []).map((entry) =>
-        typeof entry === 'string' ? entry : entry.bundle,
-    );
+    const preload = preloads.map((entry) => (typeof entry === 'string' ? entry : entry.bundle));
     if (
         layout?.preloadBundles &&
         (preload.length !== layout.preloadBundles.length ||

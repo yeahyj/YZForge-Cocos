@@ -2,7 +2,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 export const FEATURE_BUNDLE_DOMAINS = new Set(['lobby', 'battle']);
-export async function walkFiles(dir, suffix) {
+export async function walkFiles(dir, suffix, directories) {
     let entries;
     try {
         entries = await readdir(dir, { withFileTypes: true });
@@ -15,7 +15,8 @@ export async function walkFiles(dir, suffix) {
         if (entry.isSymbolicLink()) continue;
         const full = resolve(dir, entry.name);
         if (entry.isDirectory()) {
-            results.push(...(await walkFiles(full, suffix)));
+            directories?.push(full);
+            results.push(...(await walkFiles(full, suffix, directories)));
         } else if (!suffix || entry.name.endsWith(suffix)) {
             results.push(full);
         }
@@ -24,12 +25,11 @@ export async function walkFiles(dir, suffix) {
 }
 
 export async function computeDirectoryBytes(dir, excludeFilter) {
+    const files = (await walkFiles(dir)).filter((file) => !file.endsWith('.meta') && !excludeFilter?.(file));
     let total = 0;
-    for (const file of await walkFiles(dir)) {
-        if (file.endsWith('.meta')) continue;
-        if (excludeFilter && excludeFilter(file)) continue;
-        const st = await stat(file);
-        total += st.size;
+    for (let offset = 0; offset < files.length; offset += 32) {
+        const stats = await Promise.all(files.slice(offset, offset + 32).map((file) => stat(file)));
+        for (const item of stats) total += item.size;
     }
     return total;
 }

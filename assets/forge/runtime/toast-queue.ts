@@ -46,8 +46,6 @@ interface ActiveToastItem<TNode extends RuntimeNode> {
     elapsedMs: number;
     /** 本条总展示时长，毫秒。 */
     durationMs: number;
-    /** 当前在同屏提示里的堆叠顺序。 */
-    slotOrder: number;
 }
 
 /** 尚未取得显示槽位的一条提示。 */
@@ -137,14 +135,8 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
     }
 
     private spawnToastItem(entry: QueuedToastEntry): void {
-        // Shift existing active toasts upward by 1 stack slot
-        for (let i = 0; i < this.active.length; i++) {
-            this.active[i].slotOrder++;
-        }
         const node = this.pool.acquire();
         this.opts.host.setLabelText(node, entry.text);
-        this.opts.host.setPosition(node, 0, 0);
-        this.opts.host.setOpacity(node, 0);
         this.opts.host.appendChild(this.opts.container, node);
 
         const item: ActiveToastItem<TNode> = {
@@ -153,10 +145,9 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
             repeatCount: 1,
             elapsedMs: 0,
             durationMs: entry.durationMs,
-            slotOrder: 0,
         };
         this.active.push(item);
-        this.applyItemVisuals(item);
+        this.applyItemVisuals(item, 0);
     }
 
     /** 按经过的毫秒数更新位置、移除到期提示并展示后续消息。 */
@@ -170,18 +161,18 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
             if (item.elapsedMs >= item.durationMs) {
                 this.pool.release(item.node);
             } else {
-                this.applyItemVisuals(item);
                 this.active[writeIdx++] = item;
             }
         }
         this.active.length = writeIdx;
+        for (let i = 0; i < writeIdx; i++) this.applyItemVisuals(this.active[i], writeIdx - 1 - i);
 
         while (this.active.length < this.maxVisible && this.queue.length > 0) {
             this.spawnToastItem(this.queue.shift()!);
         }
     }
 
-    private applyItemVisuals(item: ActiveToastItem<TNode>): void {
+    private applyItemVisuals(item: ActiveToastItem<TNode>, slotOrder: number): void {
         const fadeInMs = Math.min(160, item.durationMs * 0.25);
         const fadeOutStartMs = Math.max(fadeInMs, item.durationMs - 240);
         let alpha = 1;
@@ -193,7 +184,7 @@ export class ToastQueue<TNode extends RuntimeNode = RuntimeNode> implements Disp
         }
 
         const progress = Math.min(1, item.elapsedMs / item.durationMs);
-        const floatY = progress * this.floatDistance + item.slotOrder * this.stackSpacingY;
+        const floatY = progress * this.floatDistance + slotOrder * this.stackSpacingY;
         this.opts.host.setPosition(item.node, 0, floatY);
         this.opts.host.setOpacity(item.node, Math.round(alpha * 255));
     }

@@ -174,38 +174,14 @@ export class HotUpdateValidator {
         }
     }
 
-    private selectBundles(manifest: HotUpdateReleaseManifest, optional: readonly string[] = []) {
-        const byName = new Map(manifest.bundles.map((bundle) => [bundle.bundle, bundle]));
-        const selected = new Map<string, HotUpdateBundleEntry>();
-        const visiting = new Set<string>();
-        const visit = (name: string) => {
-            if (selected.has(name)) return;
-            const entry = byName.get(name);
-            forgeInvariant(
-                entry && !visiting.has(name),
-                'FORGE_HOTUPDATE_DEPENDENCY',
-                'Invalid bundle dependency: ' + name,
-            );
-            visiting.add(name);
-            for (const dep of entry.dependencies ?? []) visit(dep);
-            visiting.delete(name);
-            selected.set(name, entry);
-        };
-        for (const entry of manifest.bundles) if (entry.required) visit(entry.bundle);
-        for (const name of optional) visit(name);
-        return Array.from(selected.values());
-    }
-
     private checkInstalledRelease(releaseId: string): boolean {
         try {
             const raw = this.readText(this.manifestPath(releaseId));
             if (!raw) return false;
             const m = JSON.parse(raw) as HotUpdateReleaseManifest;
-            return (
-                m.releaseId === releaseId &&
-                this.validateManifest(m).ok &&
-                this.verifyReleaseIntegrity(m, this.selectBundles(m))
-            );
+            if (m.releaseId !== releaseId) return false;
+            const check = validateReleaseManifest(m, this.opts);
+            return check.ok && this.verifyReleaseIntegrity(m, check.bundles);
         } catch {
             return false;
         }
@@ -213,7 +189,8 @@ export class HotUpdateValidator {
 
     /** 检查签名、客户端版本、资源格式及分包依赖，返回检查结论。 */
     validateManifest(manifest: HotUpdateReleaseManifest) {
-        return validateReleaseManifest(manifest, this.opts);
+        const check = validateReleaseManifest(manifest, this.opts);
+        return check.ok ? { ok: true as const } : check;
     }
 
     private fileStagePath(releaseId: string, bundle: string, filePath: string): string {
@@ -244,7 +221,10 @@ export class HotUpdateValidator {
         manifest: HotUpdateReleaseManifest,
         extras: readonly string[] = [],
     ): Promise<HotUpdateApplyResult> {
-        const run = this.staging.then(() => this.stage(manifest, extras));
+        // 在外部输入边界固定一次快照，避免调用者在排队或下载期间改变已签名的内容。
+        const saved = JSON.stringify(manifest);
+        const requested = [...extras];
+        const run = this.staging.then(() => this.stage(JSON.parse(saved), requested));
         this.staging = run.catch(() => {});
         return run;
     }
@@ -253,7 +233,7 @@ export class HotUpdateValidator {
         manifest: HotUpdateReleaseManifest,
         extraOptionalBundles: readonly string[] = [],
     ): Promise<HotUpdateApplyResult> {
-        const check = this.validateManifest(manifest);
+        const check = validateReleaseManifest(manifest, this.opts, extraOptionalBundles);
         if (!check.ok) {
             return {
                 status:
@@ -269,19 +249,7 @@ export class HotUpdateValidator {
         }
 
         const pointer = this.readPointer();
-        let orderedBundles: HotUpdateBundleEntry[];
-        try {
-            orderedBundles = this.selectBundles(manifest, extraOptionalBundles);
-        } catch {
-            return {
-                status: 'failed',
-                activeReleaseId: pointer.activeReleaseId,
-                downloadedBundles: [],
-                reusedFiles: 0,
-                downloadedFiles: 0,
-                error: 'invalid-dependency',
-            };
-        }
+        const orderedBundles = check.bundles;
 
         if ([pointer.activeReleaseId, pointer.previousReleaseId].includes(manifest.releaseId)) {
             let installed: string | undefined;
@@ -291,7 +259,7 @@ export class HotUpdateValidator {
             } catch {
                 /* An unreadable manifest cannot authorize replacement. */
             }
-            if (installed !== canonicalizeManifestForSignature(manifest))
+            if (installed !== check.canonical)
                 return {
                     status: 'failed',
                     activeReleaseId: pointer.activeReleaseId,

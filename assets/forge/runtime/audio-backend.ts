@@ -1,4 +1,18 @@
 import type { AssetKey } from '../contracts';
+import { ForgeError } from '../core/errors';
+
+/** 按顺序尝试全部关闭操作。一个宿主声部出错也必须释放其余资源。 */
+export function disposeAudioResources(actions: readonly (() => void)[]): void {
+    const failures: unknown[] = [];
+    for (const action of actions) {
+        try {
+            action();
+        } catch (error) {
+            failures.push(error);
+        }
+    }
+    if (failures.length) throw new ForgeError('FORGE_AUDIO_DISPOSE_FAILED', 'Audio shutdown failed', { failures });
+}
 
 // 音频后端的统一播放接口。
 
@@ -28,7 +42,7 @@ export interface AudioBackendStartInput {
     readonly priority: number;
     /** 是否以暂停状态启动。 */
     readonly startPaused: boolean;
-    /** 自然播放结束时通知引擎回收本次持有。 */
+    /** 播放结束、后端失败或被抢占时通知引擎回收本次持有。 */
     readonly onEnded: () => void;
 }
 

@@ -18,7 +18,7 @@ import {
     CalendarClock,
     ForgeError,
     PersistStore,
-    Scope,
+    type Scope,
     TransactionalPersistStore,
     createMiniGameStorageBackend,
     acquireWebStorageWriter,
@@ -74,30 +74,16 @@ async function resolveStorageBackend(owner: Scope): Promise<StorageBackend> {
     if (BYTEDANCE && isMini(globals.tt)) return createMiniGameStorageBackend(globals.tt);
     if (sys.localStorage) return sys.localStorage;
 
-    const memory = new Map<string, string>();
-    return {
-        getItem: (key) => memory.get(key) ?? null,
-        setItem: (key, value) => {
-            memory.set(key, value);
-        },
-        removeItem: (key) => {
-            memory.delete(key);
-        },
-    };
+    // 钱包需要跨重启保留收据，无法持久化时直接进入启动失败提示。
+    throw new ForgeError('FORGE_STORAGE_WRITER_UNAVAILABLE', 'Persistent storage is unavailable on this device');
 }
 
-async function loadInstaller<C, R>(bundle: string, entry: string): Promise<FeatureBundleInstaller<C, R>> {
-    const loaded = await loadCocosCodeBundleEntry<unknown>(bundle, entry);
-    if (loaded && typeof loaded === 'function') {
-        const proto = (loaded as { prototype?: { install?: unknown } }).prototype;
-        if (typeof proto?.install === 'function') {
-            return new (loaded as new () => FeatureBundleInstaller<C, R>)();
-        }
+async function loadInstaller<C>(bundle: string, entry: string): Promise<FeatureBundleInstaller<C>> {
+    const Installer = await loadCocosCodeBundleEntry<new () => FeatureBundleInstaller<C>>(bundle, entry);
+    if (typeof Installer !== 'function' || typeof Installer.prototype?.install !== 'function') {
+        throw new ForgeError('FORGE_BUNDLE_INSTALLER_INVALID', `${bundle} entry ${entry} must implement install()`);
     }
-    if (loaded && typeof loaded === 'object' && typeof (loaded as { install?: unknown }).install === 'function') {
-        return loaded as FeatureBundleInstaller<C, R>;
-    }
-    throw new ForgeError('FORGE_BUNDLE_INSTALLER_INVALID', 'Loaded bundle entry does not implement install()');
+    return new Installer();
 }
 
 function drawWarmPill(node: Node, width: number, height: number): void {
@@ -121,7 +107,6 @@ export class GameRoot extends ForgeComponent {
 
     /** 在 Creator 中设为 0 启动大厅，设为正整数直接进入对应关卡。 */
     @property({ tooltip: 'Positive stage ID starts directly in battle' }) initialBattleStage = 0;
-    private appScope?: Scope;
     private windows?: UIManager<Node>;
     /** 取得已启动的窗口管理器，启动完成前或场景销毁后为 undefined。 */
     get uiManager() {
@@ -130,15 +115,18 @@ export class GameRoot extends ForgeComponent {
 
     /** 场景启动时建立应用作用域，等存档就绪再打开首个页面。 */
     protected start(): void {
-        const rootScope = new Scope('app');
-        this.appScope = rootScope;
+        const rootScope = this.scope.child('app');
         void resolveStorageBackend(rootScope)
             .then((backend) => {
                 if (!rootScope.disposed) this.startWithStorage(rootScope, backend);
             })
             .catch((error: unknown) => {
                 if (rootScope.disposed) return;
-                rootScope.dispose();
+                try {
+                    rootScope.dispose();
+                } catch (cleanupError) {
+                    console.error('[GameRoot] Startup cleanup failed', cleanupError);
+                }
                 console.error('[GameRoot] Cannot start game', error);
                 const root = this.uiRoot ?? this.node;
                 const holder = new Node('StartupNotice');
@@ -169,6 +157,9 @@ export class GameRoot extends ForgeComponent {
         const assets = rootScope.own(new AssetCache(createCocosAssetDriver()));
         const ui = rootScope.own(new UIManager<Node>({ rootNode: uiRoot, host, assets, clock }));
         this.windows = ui;
+        rootScope.onDispose(() => {
+            this.windows = undefined;
+        });
         const redDots = rootScope.own(new RedDotEngine<Node>(host));
         const persist = rootScope.own(
             new PersistStore(SAVE_PREFIX, storageBackend, {
@@ -229,7 +220,8 @@ export class GameRoot extends ForgeComponent {
         onCocosFrame('update', stepToasts, rootScope);
 
         const onHide = () => {
-            persist.flush();
+            const { failures } = persist.flush();
+            if (failures.length) console.error('[GameRoot] Unsaved preferences on hide', failures);
         };
         game.on(Game.EVENT_HIDE, onHide);
         rootScope.onDispose(() => game.off(Game.EVENT_HIDE, onHide));
@@ -245,15 +237,19 @@ export class GameRoot extends ForgeComponent {
         bindCocosAndroidBackKey(backRouter, rootScope);
 
         const storage = rootScope.own(TransactionalPersistStore.open(storageBackend, SAVE_PREFIX, persist));
-        const feature = <T, R>(label: string, load: () => Promise<T>, install: (loaded: T, scope: Scope) => R) => {
-            let installed: Promise<R> | undefined;
+        const feature = <C>(
+            label: string,
+            load: () => Promise<FeatureBundleInstaller<C>>,
+            context: (scope: Scope) => C,
+        ) => {
+            let installed: Promise<void> | undefined;
             return () => {
                 if (installed) return installed;
                 const scope = rootScope.child(label);
                 installed = load()
                     .then((loaded) => {
                         if (scope.disposed) throw new ForgeError('FORGE_SCOPE_DISPOSED', label);
-                        return install(loaded, scope);
+                        return loaded.install(context(scope));
                     })
                     .catch((error: unknown) => {
                         installed = undefined;
@@ -266,21 +262,20 @@ export class GameRoot extends ForgeComponent {
         const wallet = new WalletLedger(storage);
         const lobby = feature(
             'lobby.views',
-            () => loadInstaller<LobbyInstallContext<Node>, void>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),
-            (entry, scope) => entry.install({ scope, ui, assets, redDots, toasts, wallet, calendarClock }),
+            () => loadInstaller<LobbyInstallContext<Node>>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),
+            (scope) => ({ scope, ui, assets, redDots, toasts, wallet, calendarClock }),
         );
         const battle = feature(
             'battle.views',
-            () => loadInstaller<BattleInstallContext<Node>, void>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
-            (entry, scope) =>
-                entry.install({
-                    scope,
-                    ui,
-                    assets,
-                    toasts,
-                    clock,
-                    settleBattle: (reward) => wallet.settleBattle(reward),
-                }),
+            () => loadInstaller<BattleInstallContext<Node>>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
+            (scope) => ({
+                scope,
+                ui,
+                assets,
+                toasts,
+                clock,
+                settleBattle: (reward) => wallet.settleBattle(reward),
+            }),
         );
         rootScope.own(ui.registerBundleLoader('lobby.', lobby));
         rootScope.own(ui.registerBundleLoader('battle.', battle));
@@ -316,7 +311,7 @@ export class GameRoot extends ForgeComponent {
                 });
             });
         };
-        if (this.initialBattleStage <= 0) {
+        if (!Number.isSafeInteger(this.initialBattleStage) || this.initialBattleStage <= 0) {
             openLobby();
             return;
         }
@@ -327,19 +322,12 @@ export class GameRoot extends ForgeComponent {
                 { owner: rootScope },
             )
             .then((result) => {
-                if (rootScope.disposed || result.status === 'cancelled') return;
+                if (rootScope.disposed || (result.status === 'cancelled' && ui.stack.peek().pages.length)) return;
                 if (result.status === 'failed') {
                     console.error('[GameRoot] Battle unavailable', result.error);
                     toasts.show('关卡加载失败，正在返回大厅');
                 }
                 openLobby();
             });
-    }
-
-    /** 场景退出时释放应用作用域及其持有的服务。 */
-    protected override onDispose(): void {
-        this.appScope?.dispose();
-        this.appScope = undefined;
-        this.windows = undefined;
     }
 }

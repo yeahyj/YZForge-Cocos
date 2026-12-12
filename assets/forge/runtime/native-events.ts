@@ -1,4 +1,5 @@
 import type { BackRouteAction, ClockDriver, Disposable, ScopeContract, UIManagerContract } from '../contracts';
+import { ScopedListeners } from '../core/scope';
 import { forgeInvariant } from '../core/errors';
 
 // 系统返回键先检查拦截输入的覆盖层，再处理弹窗和非根页面，最后进入渠道退出确认。
@@ -108,7 +109,7 @@ export interface NativeOrderedEventBridgeOptions {
     readonly scheduleNextSafeFrame?: (cb: () => void) => () => void;
     /** 最多保留的去重记录数。 */
     readonly maxDedupHistory?: number;
-    /** 监听函数出错时接收异常及对应事件。 */
+    /** 每个监听函数出错时分别接收异常及对应事件。 */
     readonly onError?: (error: unknown, event: DeliveredNativeEvent) => void;
 }
 
@@ -125,10 +126,11 @@ interface QueuedNativeRecord {
 /** 暂存来自原生层的事件，回到前台后在安全帧有序派发。 */
 export class NativeOrderedEventBridge implements Disposable {
     private readonly queue: QueuedNativeRecord[] = [];
-    private readonly listeners = new Map<string, Set<(event: DeliveredNativeEvent) => void>>();
-    private readonly wildcardListeners = new Set<(event: DeliveredNativeEvent) => void>();
+    private queueHead = 0;
+    private readonly listeners = new Map<string, ScopedListeners<[DeliveredNativeEvent]>>();
     private readonly seenIds = new Set<string>();
     private readonly seenOrder: string[] = [];
+    private seenCursor = 0;
     private readonly maxDedupHistory: number;
     private readonly scheduleFrame: (cb: () => void) => () => void;
     private readonly detachClock: () => void;
@@ -141,7 +143,12 @@ export class NativeOrderedEventBridge implements Disposable {
 
     /** 传入时钟，可替换安全帧调度和错误处理。 */
     constructor(private readonly opts: NativeOrderedEventBridgeOptions) {
-        this.maxDedupHistory = Math.max(32, opts.maxDedupHistory ?? 256);
+        this.maxDedupHistory = opts.maxDedupHistory ?? 256;
+        forgeInvariant(
+            Number.isSafeInteger(this.maxDedupHistory) && this.maxDedupHistory > 0,
+            'FORGE_BRIDGE_HISTORY_INVALID',
+            'Native event history must be a positive integer',
+        );
         this.scheduleFrame =
             opts.scheduleNextSafeFrame ??
             ((cb) => {
@@ -150,8 +157,7 @@ export class NativeOrderedEventBridge implements Disposable {
             });
 
         this.detachClock = opts.clock.onStateChange(() => {
-            // As soon as app returns to foreground, arm safe-frame delivery for buffered JNI events!
-            if (!this.opts.clock.background && this.queue.length > 0) {
+            if (!this.opts.clock.background && this.pendingCount > 0) {
                 this.armSafeFrameFlush();
             }
         });
@@ -159,7 +165,7 @@ export class NativeOrderedEventBridge implements Disposable {
 
     /** 尚未交给监听方的事件数。 */
     get pendingCount(): number {
-        return this.queue.length;
+        return this.queue.length - this.queueHead;
     }
 
     /** 按事件类型注册监听，返回解绑函数，可绑定作用域。 */
@@ -171,73 +177,39 @@ export class NativeOrderedEventBridge implements Disposable {
         forgeInvariant(!this.disposed, 'FORGE_BRIDGE_DISPOSED', 'NativeOrderedEventBridge is disposed');
         if (owner?.disposed) return () => {};
 
-        const wrapped = handler as (event: DeliveredNativeEvent) => void;
-        let bucket: Set<(event: DeliveredNativeEvent) => void>;
-        if (type === '*') {
-            bucket = this.wildcardListeners;
-        } else {
-            let group = this.listeners.get(type);
-            if (!group) {
-                group = new Set();
-                this.listeners.set(type, group);
-            }
-            bucket = group;
+        let listeners = this.listeners.get(type);
+        if (!listeners) {
+            listeners = new ScopedListeners<[DeliveredNativeEvent]>(
+                () => this.listeners.delete(type),
+                (error, event) => this.opts.onError?.(error, event),
+            );
+            this.listeners.set(type, listeners);
         }
-        bucket.add(wrapped);
-
-        let removed = false;
-        let detachOwner = () => {};
-        const off = () => {
-            if (removed) return;
-            removed = true;
-            bucket.delete(wrapped);
-            if (type !== '*' && bucket.size === 0) {
-                this.listeners.delete(type);
-            }
-            detachOwner();
-        };
-        if (owner) {
-            detachOwner = owner.onDispose(off);
-        }
-        return off;
+        return listeners.subscribe(handler as (event: DeliveredNativeEvent) => void, owner);
     }
 
     /** 接收 JSON 文本或事件对象，返回是否成功加入待派发队列。 */
     postFromNative(rawInput: string | NativeBridgeEnvelope): boolean {
         if (this.disposed) return false;
-        let parsed: NativeBridgeEnvelope;
-        if (typeof rawInput === 'string') {
-            const obj = JSON.parse(rawInput) as Partial<NativeBridgeEnvelope>;
-            forgeInvariant(
-                Boolean(obj) && typeof obj.type === 'string' && obj.type.length > 0,
-                'FORGE_BRIDGE_PAYLOAD_INVALID',
-                'Native event JSON must contain a non-empty string "type"',
-            );
-            parsed = {
-                type: obj.type!,
-                payload: obj.payload,
-                eventId: obj.eventId,
-                nativeSeq: obj.nativeSeq,
-            };
-        } else {
-            forgeInvariant(
-                Boolean(rawInput) && typeof rawInput.type === 'string' && rawInput.type.length > 0,
-                'FORGE_BRIDGE_PAYLOAD_INVALID',
-                'Native event must contain a non-empty string "type"',
-            );
-            parsed = rawInput;
-        }
+        const parsed: NativeBridgeEnvelope = typeof rawInput === 'string' ? JSON.parse(rawInput) : rawInput;
+        forgeInvariant(
+            parsed &&
+                typeof parsed.type === 'string' &&
+                parsed.type.length > 0 &&
+                (parsed.eventId === undefined || typeof parsed.eventId === 'string') &&
+                (parsed.nativeSeq === undefined || Number.isSafeInteger(parsed.nativeSeq)),
+            'FORGE_BRIDGE_PAYLOAD_INVALID',
+            'Invalid native event type, event ID or sequence',
+        );
 
         if (parsed.eventId !== undefined) {
             if (this.seenIds.has(parsed.eventId)) {
                 return false;
             }
+            if (this.seenOrder.length === this.maxDedupHistory) this.seenIds.delete(this.seenOrder[this.seenCursor]);
             this.seenIds.add(parsed.eventId);
-            this.seenOrder.push(parsed.eventId);
-            while (this.seenOrder.length > this.maxDedupHistory) {
-                const oldest = this.seenOrder.shift()!;
-                this.seenIds.delete(oldest);
-            }
+            this.seenOrder[this.seenCursor] = parsed.eventId;
+            this.seenCursor = (this.seenCursor + 1) % this.maxDedupHistory;
         }
 
         const inBackground = this.opts.clock.background;
@@ -247,16 +219,12 @@ export class NativeOrderedEventBridge implements Disposable {
             receivedWhileBackground: inBackground,
         });
 
-        // CRITICAL RULE: ONLY wait for resume if currently in background!
-        // If already in foreground, schedule immediate next safe business frame!
-        if (!inBackground) {
-            this.armSafeFrameFlush();
-        }
+        if (!inBackground) this.armSafeFrameFlush();
         return true;
     }
 
     private armSafeFrameFlush(): void {
-        if (this.disposed || this.frameScheduled || this.opts.clock.background || this.queue.length === 0) {
+        if (this.disposed || this.flushing || this.frameScheduled || this.opts.clock.background || !this.pendingCount) {
             return;
         }
         this.frameScheduled = true;
@@ -273,9 +241,10 @@ export class NativeOrderedEventBridge implements Disposable {
         }
         this.flushing = true;
         try {
-            const frameCount = this.queue.length;
-            for (let i = 0; i < frameCount && !this.disposed && !this.opts.clock.background; i++) {
-                const item = this.queue.shift()!;
+            // 只派发本帧开始前已收到的事件，监听期间新增事件留给下一安全帧。
+            const end = this.queue.length;
+            while (this.queueHead < end && !this.disposed && !this.opts.clock.background) {
+                const item = this.queue[this.queueHead++];
                 const delivered: DeliveredNativeEvent = Object.freeze({
                     type: item.envelope.type,
                     payload: item.envelope.payload,
@@ -286,29 +255,18 @@ export class NativeOrderedEventBridge implements Disposable {
                     deliveredAtMs: this.opts.clock.monotonicMs(),
                 });
 
-                const typedGroup = this.listeners.get(delivered.type);
-                if (typedGroup) {
-                    for (const fn of Array.from(typedGroup)) {
-                        try {
-                            fn(delivered);
-                        } catch (err) {
-                            this.opts.onError?.(err, delivered);
-                        }
-                    }
-                }
-                for (const fn of Array.from(this.wildcardListeners)) {
-                    try {
-                        fn(delivered);
-                    } catch (err) {
-                        this.opts.onError?.(err, delivered);
-                    }
-                }
+                this.listeners.get(delivered.type)?.emit(delivered);
+                if (delivered.type !== '*') this.listeners.get('*')?.emit(delivered);
             }
         } finally {
             this.flushing = false;
-            if (!this.disposed && !this.opts.clock.background && this.queue.length > 0) {
-                this.armSafeFrameFlush();
+            if (this.queueHead === this.queue.length) {
+                this.queue.length = this.queueHead = 0;
+            } else if (this.queueHead * 2 >= this.queue.length) {
+                this.queue.splice(0, this.queueHead);
+                this.queueHead = 0;
             }
+            this.armSafeFrameFlush();
         }
     }
 
@@ -319,8 +277,9 @@ export class NativeOrderedEventBridge implements Disposable {
         this.detachClock();
         this.cancelFrame?.();
         this.cancelFrame = null;
-        this.queue.length = 0;
-        this.listeners.clear();
-        this.wildcardListeners.clear();
+        this.queue.length = this.queueHead = 0;
+        this.seenIds.clear();
+        this.seenOrder.length = 0;
+        for (const group of this.listeners.values()) group.clear();
     }
 }

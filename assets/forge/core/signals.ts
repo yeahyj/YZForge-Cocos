@@ -73,9 +73,9 @@ function flushEffects(): void {
                     `Reactive effect flush exceeded ${MAX_FLUSH_ITERATIONS} cascading waves (infinite signal write loop)`,
                 );
             }
-            const currentWave = queuedEffects.splice(0, queuedEffects.length);
-            for (let i = 0; i < currentWave.length; i++) {
-                const nextEffect = currentWave[i];
+            const end = queuedEffects.length;
+            for (let i = 0; i < end; i++) {
+                const nextEffect = queuedEffects[i];
                 nextEffect.queued = false;
                 if (!nextEffect.active || nextEffect.state === STATE_CLEAN) {
                     continue;
@@ -89,6 +89,8 @@ function flushEffects(): void {
                     }
                 }
             }
+            if (queuedEffects.length > end) queuedEffects.copyWithin(0, end);
+            queuedEffects.length -= end;
         }
     } finally {
         flushing = false;
@@ -277,9 +279,7 @@ class EffectNode implements ConsumerNode, EffectHandle {
     ) {
         assertSyncFunction(fn, 'effect');
         if (scope) {
-            this.unregisterFromScope = scope.onDispose(() => {
-                this.dispose();
-            });
+            this.unregisterFromScope = scope.onDispose(() => this.dispose());
         }
     }
     get active(): boolean {
@@ -313,21 +313,18 @@ class EffectNode implements ConsumerNode, EffectHandle {
     execute(): void {
         if (!this._active) return;
         this.runCleanups();
+        if (!this._active) return;
         this.running = true;
         this.state = STATE_CLEAN;
         const prev = beginTracking(this);
         const onCleanup: EffectCleanupRegistrar = <C = void>(cleanup: SyncFn<C>) => {
             assertSyncFunction(cleanup, 'effect onCleanup');
-            this.cleanups.push(() => {
-                assertSyncValue(cleanup(), 'effect onCleanup');
-            });
+            if (this._active) this.cleanups.push(cleanup);
+            else untracked(cleanup);
         };
         try {
             const ret = assertSyncValue(this.fn(onCleanup), 'effect');
-            if (typeof ret === 'function') {
-                assertSyncFunction(ret, 'effect return cleanup');
-                this.cleanups.push(ret as EffectCleanup);
-            }
+            if (typeof ret === 'function') onCleanup(ret as EffectCleanup);
         } finally {
             this.running = false;
             endTracking(this, prev);
@@ -339,12 +336,13 @@ class EffectNode implements ConsumerNode, EffectHandle {
 
     private runCleanups(): void {
         if (this.cleanups.length === 0) return;
-        const list = this.cleanups.splice(0, this.cleanups.length);
+        const list = this.cleanups;
+        this.cleanups = [];
         let firstError: unknown;
         let hasError = false;
         for (let i = list.length - 1; i >= 0; i--) {
             try {
-                assertSyncValue(list[i](), 'effect cleanup');
+                untracked(list[i]);
             } catch (error) {
                 if (!hasError) {
                     hasError = true;

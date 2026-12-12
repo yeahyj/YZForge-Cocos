@@ -298,7 +298,8 @@ describe('Forge Next Core Primitives & Luban Helpers', () => {
         cal.dispose();
     });
 
-    it('discards transaction drafts without notifying observers and isolates post-commit failures', () => {
+    it('discards transaction drafts without notifying observers and isolates post-commit failures', (t) => {
+        const errors = t.mock.method(console, 'error', () => {});
         const { backend } = createMemoryStorage();
         const tx = TransactionalPersistStore.open(backend, 'test:');
         const value = signal(0);
@@ -320,9 +321,13 @@ describe('Forge Next Core Primitives & Luban Helpers', () => {
         assert.deepEqual([value(), twice(), seen], [0, 0, []]);
         tx.transaction(() => value.set(2));
         assert.deepEqual([twice(), seen], [4, [2]]);
+        assert.equal(errors.mock.callCount(), 1);
+        assert.match(String(errors.mock.calls[0].arguments[1]), /subscriber/);
+        tx.dispose();
     });
 
-    it('serializes wallet commits across handles after a deferred journal replay', () => {
+    it('serializes wallet commits across handles after a deferred journal replay', (t) => {
+        const errors = t.mock.method(console, 'error', () => {});
         const { backend } = createMemoryStorage();
         let locked = true;
         const disk: StorageBackend = {
@@ -360,6 +365,8 @@ describe('Forge Next Core Primitives & Luban Helpers', () => {
         const fresh = open({ ...disk }).ledger;
         assert.equal(fresh.getState(), 30);
         assert.equal(fresh.getReceipt('20')?.status, 'committed');
+        assert.equal(errors.mock.callCount(), 1);
+        assert.match(String(errors.mock.calls[0].arguments[1]), /temporarily unavailable/);
     });
 
     it('keeps receipt identity and wallet recovery consistent across independent ledger names', () => {

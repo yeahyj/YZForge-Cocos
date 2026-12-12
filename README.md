@@ -2,31 +2,43 @@
 
 基于 **Cocos Creator 3.8.8**、**Forge Next** 与 **Luban 5.1.0** 提纯的零包袱标准新项目脚手架。
 
+## 找到要改的代码
+
+从项目根目录运行。下列只读命令返回 JSON，脚本可检查 `ok`、`summary` 和 `diagnostics`。用 `npm run --silent` 可去掉 npm 的命令回显。
+
+```bash
+npm run --silent forge -- --help
+npm run --silent forge -- explain
+npm run --silent forge -- explain lobby.shop-popup
+npm run --silent forge -- table
+npm run --silent forge -- table --name TbShopItems --key 1002
+```
+
+`explain` 从视图声明和实际注册关系提取入口、组件、绑定、预制体、配置表和测试。省略视图 ID 时列出所有视图。`table` 从注册工作簿读取表名、输入文件、索引和模式。[逐文件审查与性能对照](docs/framework-review.md) 记录了核心算法、生命周期、存档及工具的验证范围。
+
 ## 从一个商店按钮读懂框架
 
-在编辑器中打开 [LobbyShopPopup.ts](assets/code/lobby/shop/LobbyShopPopup.ts)，从 `onBind` 开始读。把鼠标放在 `bindClick`、`session.scope` 或 `vm.buyPack` 上可以看到中文用法，按 F12 可以跳到对应定义。
+| 想改的行为                   | 从哪里开始                                                                                                                                                                                                                                                                  |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 显示商品、更新按钮、响应点击 | [商店弹窗](assets/code/lobby/shop/LobbyShopPopup.ts) 的 `onBind` 依据商品样式借出卡片。[ShopGoodsCard](assets/code/lobby/shop/ShopGoodsCard.ts) 负责把展示数据写入组件。                                                                                                    |
+| 何时可买、显示哪个奖励       | [商店 ViewModel](assets/code/lobby/shop/LobbyShopViewModel.ts) 的 `itemView(id)` 返回该商品的只读信号，`buy(id, orderId?)` 提交操作并生成提示。                                                                                                                             |
+| 资格、扣款、发奖及重试       | [AccountStore](assets/code/lobby/account/AccountStore.ts) 的 `purchase(goods, orderSeq?)` 检查规则。[WalletLedger](assets/code/shared/wallet/WalletLedger.ts) 持有大厅和战斗共用的账本。需要跨视图重试时，首次提交前用 `reserveActionId()` 取得并保存编号，重试沿用该编号。 |
+| 预制体节点和配表             | [生成绑定](assets/code/lobby/shop/LobbyShopPopupBinding.ts) 标出模板和货架路径。编辑完成后运行 `npm run generate`。                                                                                                                                                         |
 
-| 想做的事                     | 从哪里开始                                                                                                                                                                                                              |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 改按钮显示什么、按下去做什么 | [商店弹窗](assets/code/lobby/shop/LobbyShopPopup.ts) 的 `onBind` 负责按钮监听和界面刷新。文件末尾的 `ShopPopup` 声明打开弹窗时要加载的预制体和配置表。                                                                  |
-| 改何时能买、显示哪个报价     | [商店 ViewModel](assets/code/lobby/shop/LobbyShopViewModel.ts) 的 `canBuyPack` 和 `packButtonCaption` 根据账户及表数据计算。界面用 `effect` 读取它们，余额变化后自动刷新。                                              |
-| 改实际扣款、发奖或重试规则   | [AccountStore](assets/code/lobby/account/AccountStore.ts) 的 `buy` 接受订单号和商品行，返回兑换结果。重试同一次购买要沿用原订单号。[WalletLedger](assets/code/shared/wallet/WalletLedger.ts) 持有大厅和战斗共用的账本。 |
-| 找到按钮对应的预制体节点     | [商店绑定类](assets/code/lobby/shop/LobbyShopPopupBinding.ts) 的每个属性都注明节点路径。调整预制体后运行 `npm run generate` 即可更新。                                                                                  |
-
-例如，下面这段可以写在商店弹窗的 `onBind` 中。`vm` 是该次打开创建的 ViewModel，`toasts` 来自传入的依赖。
+下面是商品循环里的核心逻辑。完整的异常提示和图标租约处理见 [LobbyShopPopup.ts](assets/code/lobby/shop/LobbyShopPopup.ts)。
 
 ```ts
+const itemSig = vm.itemView(item.id);
 effect(() => {
-    this.btnBuyPack.interactable = vm.canBuyPack();
+    card.applyPresentation(itemSig());
 }, session.scope);
 
-this.bindClick(this.btnBuyPack, () => {
-    const result = vm.buyPack();
-    toasts.show(result.toast);
+this.bindClick(card.btnAction, () => {
+    toasts.show(vm.buy(item.id).toast);
 });
 ```
 
-`vm.canBuyPack()` 会登记响应式依赖，账户余额变化时重新计算按钮状态。关闭这一轮弹窗时，`session.scope` 结束，订阅和按钮监听随之解除。完整示例还处理了存档异常。[查看商店弹窗实现](assets/code/lobby/shop/LobbyShopPopup.ts)
+关闭时，交互订阅和按钮监听随 `session.scope` 结束。卡片节点与图标由 `session.visualScope` 持有到退场完成。下次打开同一弹窗时，节点可以复用，监听重新绑定。
 
 ## 目录拓扑
 
@@ -54,7 +66,10 @@ tests/                            # 纯 Node 秒级单元测试 (框架原语 + 
 ## 快速上手命令
 
 ```bash
-# 0. 若新机器未装 .NET 8 Runtime，一键自动准备便携 .NET 8 + Luban 5.1.0
+# 0. 使用 Node ^22.13.0 或 >=24，先在 Creator 3.8.8 打开工程一次，生成 temp 中的声明
+npm ci
+
+# 准备便携 .NET 8 与 Luban 5.1.0
 npm run luban:setup
 
 # 1. 运行 Luban 导表 (config-tables/*.xlsx -> cfg/schema.ts + 分包 config/*.json) 并生成 Prefab 强类型绑定 (*Binding.ts)
@@ -71,11 +86,14 @@ npm run verify
 
 # 5. 打开 Creator 的 Bootstrap 场景并启用浏览器预览，验证帧调度、遮罩命中、冷加载返回与果园结算
 npm run test:preview
+
+# 6. 运行会校验输出的性能基准，查看各场景耗时中位数和存档读写量
+npm run bench
 ```
 
 ## 验收发布包
 
-微信、抖音的发布配置分别位于 `project-settings/release/wechat-release.json` 和 `project-settings/release/douyin-release.json`。两个配置启用 Creator 3.8.8 的模块裁剪（`experimentalEraseModules`），按启动层实际导入的入口保留渠道能力。Creator 命令行可直接使用配置，例如在项目根目录运行 `CocosCreator --project . --build "configPath=project-settings/release/wechat-release.json"`。在编辑器手动创建构建任务时可开启相同选项。
+微信、抖音的发布配置分别位于 `project-settings/release/wechat-release.json` 和 `project-settings/release/douyin-release.json`。两份发布配置均显式使用横屏，与 1920×1080 的设计分辨率一致。两个配置启用 Creator 3.8.8 的模块裁剪（`experimentalEraseModules`），按启动层实际导入的入口保留渠道能力。Creator 命令行可直接使用配置，例如在项目根目录运行 `CocosCreator --project . --build "configPath=project-settings/release/wechat-release.json"`。在编辑器手动创建构建任务时可开启相同选项。
 
 Creator 构建微信、抖音小游戏时会自动检查 `game.json`、分包里的业务脚本与资源清单、预载列表和实际字节数。预算超限会使本次构建失败。Creator 进程需能找到项目要求版本的 Node，可用 `FORGE_NODE` 指定其可执行文件。
 
@@ -95,8 +113,8 @@ Android 同时支持 AAB，iOS 同时支持已生成的 `.app` 目录。原生�
 日常调数值直接编辑 `config-tables/` 下的 Excel。模板中每个文件放一张业务表，页签用「商店商品」「果园作物」这样的名称。代码与命令使用注册清单的 `full_name`，例如 `TbShopItems`。已登记的单工作表、单主键 map 表支持按主键查询和预览字段修改。
 
 ```bash
-npm run forge -- table --name TbShopItems --key gem_pouch
-npm run forge -- table --name TbShopItems --key gem_pouch --set costGold --value 35
+npm run forge -- table --name TbShopItems --key 1002
+npm run forge -- table --name TbShopItems --key 1002 --set sort --value 25
 ```
 
 第二条命令返回前后值，并在源表副本上执行完整 Luban `--strict`。以连字符开头的值使用等号传入，例如 `--value=-5`。加上 `--write` 才会在校验成功后替换源工作簿，随后运行 `npm run generate` 更新生成物。数据类型错误会指向源工作簿和出错单元格。含公式的工作簿可按主键查询，修改时用 Excel 重算并保存公式结果。
@@ -118,6 +136,12 @@ npm run forge -- table --name TbShopItems --key gem_pouch --set costGold --value
    - `npm run forge -- explain lobby.shop-popup` 列出页面的注册入口、Prefab、配表、绑定和测试。添加页面声明后，打开 Creator 并执行 `npm run forge -- ui-scaffold <viewId>` 可创建根 Prefab 和相邻绑定。重复执行会保留已有 Prefab 的 UUID 与人工布局。`npm run forge -- check --fix` 可补齐缺失的 import-map 映射，并更新绑定。
    - 视图用 `this.bindClick(button, handler)` 绑定按钮，当前会话负责输入锁与监听回收。跨视图重试购买或结算时复用发起动作时分配的订单号或局号。
    - `ForgeView.onViewTick` 在引擎更新后、布局前运行。需要自行订阅时，从 `@forge/runtime/cocos-bridge` 使用 `onCocosFrame(phase, callback, scope)` 或单次的 `onceCocosFrame(phase, callback)`。阶段依次是 `beforeUpdate`、`update`、`layout` 和 `afterDraw`，两个函数都返回取消订阅的回调。
+
+### 接入约束
+
+- 每个 `PersistKey` 的 ID 与版本唯一确定一种数据结构。不要复用账本 ID 或 `receipt/`、`receipt.` 前缀。账本 JSON 快照只读，`applyState` 必须返回新的状态对象。事务成功后才通知观察者。
+- 写前日志使用 v2。损坏或不兼容的待重放日志会保留现场并阻止打开，当前版本不执行旧日志迁移。缺少持久化能力时启动失败。支付恢复只读取带账本与收款人归属的票据。
+- `GameSdk` 使用命名参数。虚拟列表在视口变化时复用已测量的行高。若行高函数依赖外部宽度，宽度改变后重新调用 `setItems`。
 
 ### 结算与渠道接入
 

@@ -19,6 +19,10 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, pref
 
 | Task                                                                                         | Command                                                                                                   |
 | :------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| Discover CLI commands and supported flags as JSON                                            | `npm run --silent forge -- --help`                                                                        |
+| List live view registrations with owner, bindings, resources and tests                       | `npm run --silent forge -- explain`                                                                       |
+| List registered Luban tables, files and primary keys                                         | `npm run --silent forge -- table`                                                                         |
+| Compare checked Node workloads and storage I/O                                               | `npm run bench`                                                                                           |
 | One-time setup of Luban 5.1.0 + portable .NET 8 (if missing)                                 | `npm run luban:setup` (`npm run forge -- luban-setup`)                                                    |
 | Compile game tables (`config-tables/` → `schema.ts` + bundle JSONs) + generate `*Binding.ts` | `npm run generate`                                                                                        |
 | Compile Luban tables only                                                                    | `npm run forge -- config` (alias: `npm run forge -- luban`)                                               |

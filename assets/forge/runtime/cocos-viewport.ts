@@ -14,16 +14,19 @@ interface PlatformViewport {
     /** 解除方向变化监听。 */
     offDeviceOrientationChange?(fn: () => void): void;
 }
-const frozenRoots = new WeakMap<Node, Set<() => void>>();
+const frozenRoots = new WeakMap<Node, { holds: number; waiters: Set<() => void> }>();
 
 /** 在过渡作用域结束前暂缓根节点下的视口重排，避免动画和布局同时修改面板。 */
 export function holdTransitionLayout(root: Node, scope: ScopeContract): void {
-    const waiters = new Set<() => void>();
-    frozenRoots.set(root, waiters);
+    if (scope.disposed) return;
+    const pending = frozenRoots.get(root) ?? { holds: 0, waiters: new Set<() => void>() };
+    pending.holds++;
+    frozenRoots.set(root, pending);
     scope.onDispose(() => {
-        if (frozenRoots.get(root) === waiters) frozenRoots.delete(root);
-        for (const notify of waiters) notify();
-        waiters.clear();
+        if (--pending.holds) return;
+        frozenRoots.delete(root);
+        for (const notify of pending.waiters) notify();
+        pending.waiters.clear();
     });
 }
 
@@ -39,7 +42,7 @@ export function watchCocosViewport(
         held?.delete(invalidate);
         held = undefined;
         for (let parent = container; parent; parent = parent.parent ?? undefined) {
-            const pending = frozenRoots.get(parent);
+            const pending = frozenRoots.get(parent)?.waiters;
             if (pending) {
                 held = pending;
                 pending.add(invalidate);

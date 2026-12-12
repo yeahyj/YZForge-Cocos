@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { encodeUuid } from '../tools/forge/asset-metadata.mjs';
+import { auditForgeProject } from '../tools/forge/bundle-audit.mjs';
 import { runForgeCli } from '../tools/forge/cli.mjs';
 import { auditGameBindings } from '../tools/forge/game-bindings.mjs';
 
@@ -131,6 +132,30 @@ test('generates a missing sibling from Prefab UUIDs, typed prefixes and actual c
     assert.equal(await f.read(output + '.meta'), meta);
 });
 
+test('rejects two ccclass decorators on one declaration in both architecture and binding checks', async (t) => {
+    const f = await fixture(t);
+    await f.write(
+        'import-map.json',
+        JSON.stringify({ imports: { '@forge/runtime/cocos-bridge': './assets/forge/runtime/cocos-bridge.ts' } }),
+    );
+    assert.deepEqual((await f.bind()).diagnostics, []);
+    assert.deepEqual((await auditForgeProject(f.root)).diagnostics, []);
+    const original = await f.read(output);
+    await f.write(
+        screen,
+        f.source.replace('@ccclass(', "const {ccclass: mark} = _decorator;\n@mark('Other')\n@ccclass("),
+    );
+    f.panel._children.push(node('node_added'));
+    await f.save();
+    const code = 'FORGE_MULTIPLE_CCCLASS_IN_FILE';
+    assert.deepEqual(
+        (await auditForgeProject(f.root)).diagnostics.map((d) => [d.code, d.file, d.line]),
+        [[code, screen, 5]],
+    );
+    assert.ok((await f.bind()).diagnostics.some((d) => d.code === code && d.file === screen));
+    assert.equal(await f.read(output), original);
+});
+
 test('reports ambiguous names, types and paths before replacing a working binding', async (t) => {
     const f = await fixture(t);
     await f.bind();
@@ -201,6 +226,14 @@ test('indexes aliased view declarations and diagnoses duplicate, missing or wron
     const report = await explain();
     assert.deepEqual(report.diagnostics, []);
     assert.equal(report.summary.view?.entry, app);
+    await f.write('assets/boot/GameRoot.ts', "loadInstaller('code-lobby','test.MisspelledEntry');");
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION'));
+    await f.write('assets/boot/GameRoot.ts', "loadInstaller('code-lobby','test.LobbyModuleEntry');");
+    await f.write(screen, definition.replace('extends UI {}', 'extends UI { onBind = async () => {}; }'));
+    assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_BIND_ASYNC'));
+    await f.write(screen, definition + '\nclass Other { async onBind(){} }');
+    assert.deepEqual((await explain()).diagnostics, []);
+    await f.write(screen, definition);
     await f.write(app, boot('Local,Local'));
     assert.ok((await explain()).diagnostics.some((d) => d.code === 'FORGE_VIEW_REGISTRATION' && d.line));
     await f.write(app, boot(''));
@@ -233,6 +266,26 @@ test('indexes aliased view declarations and diagnoses duplicate, missing or wron
             statement,
         );
     }
+});
+
+test('diagnoses dangling optional references and duplicate script UUIDs without changing the binding', async (t) => {
+    const f = await fixture(t);
+    await f.bind();
+    const original = await f.read(output);
+    f.view.forgeContent = { __id__: 900 };
+    await f.save();
+    assert.ok(
+        (await f.bind()).diagnostics.some(
+            (d) => d.code === 'FORGE_PREFAB_ROLE_INVALID' && d.message.includes('forgeContent'),
+        ),
+    );
+    await f.write('assets/code/lobby/left/Badge.ts.meta', await f.read('assets/code/lobby/right/Badge.ts.meta'));
+    assert.ok(
+        (await f.bind()).diagnostics.some(
+            (d) => d.code === 'FORGE_BINDING_SCRIPT_META' && d.message.includes('Duplicate script UUID'),
+        ),
+    );
+    assert.equal(await f.read(output), original);
 });
 
 test('bootstraps from ForgeView, validates the base connection and preserves authored targets', async (t) => {

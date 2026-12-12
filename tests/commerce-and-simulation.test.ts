@@ -438,3 +438,38 @@ it('evicts least recently used routes, including unreachable pairs', () => {
     const uncached = new WaypointGraph(points, 0);
     assert.notEqual(uncached.route(0, 2), uncached.route(0, 2));
 });
+
+it('keeps unknown verification decisions pending until the server confirms a valid grant', async () => {
+    const journal = createJournal('verify:');
+    const store = journal.openLedger({
+        ledgerId: 'wallet',
+        initialState: () => 0,
+        validateState: (v): v is number => typeof v === 'number',
+    });
+    let valid = false,
+        finished = 0;
+    const machine = new IapRecoveryMachine<number, number>({
+        store,
+        recipientId: 'player',
+        channel: 'test',
+        driver: {
+            presentCashier: (use) => use(async () => ({ status: 'paid', channelToken: 'token' })),
+            queryUnfinishedTransactions: async () => [],
+            async finishTransaction() {
+                finished++;
+            },
+        },
+        verifyWithServer: async () =>
+            valid
+                ? { status: 'valid', recipientId: 'player' }
+                : JSON.parse('{"status":"processing","recipientId":"player"}'),
+        applyGrant: (balance, amount) => balance + amount,
+        buildFallbackPayload: () => 5,
+    });
+    assert.equal((await machine.purchase('order', 'coin', 5)).status, 'pending-recovery');
+    assert.deepEqual([store.getState(), finished], [0, 0]);
+    valid = true;
+    assert.equal(await machine.recoverPendingOrders(), 1);
+    assert.deepEqual([store.getState(), finished], [5, 1]);
+    journal.dispose();
+});

@@ -13,7 +13,7 @@ import { parseLubanTable, unwrapLubanJson } from '../core/luban';
  * @example
  * ```ts
  * const items = await acquireLubanTable(assets, LobbyAssets.shopItemsTable, TbShopItems, scope);
- * const pack = items.get('gem_pouch'); // 找不到时返回 undefined
+ * const pack = items.get(1002); // 找不到时返回 undefined
  * const allItems = items.getDataList(); // 按表中顺序遍历
  * ```
  */
@@ -24,7 +24,12 @@ export async function acquireLubanTable<TTable>(
     owner: ScopeContract,
 ): Promise<TTable> {
     const lease = await assets.acquire(key, owner);
-    return parseLubanTable(TableCtor, lease.asset, key.id);
+    try {
+        return parseLubanTable(TableCtor, lease.asset, key.id);
+    } catch (error) {
+        lease.release();
+        throw error;
+    }
 }
 
 /** 并行取得一组表并创建生成的 Tables 容器，自动绑定跨表引用。映射的键要与 Luban 生成的加载文件名一致，资源归 owner 所有。 */
@@ -35,24 +40,30 @@ export async function acquireLubanTables<TTables>(
     owner: ScopeContract,
 ): Promise<TTables> {
     const entries = Object.entries(keysByFile);
-    const loaded = new Map<string, unknown[]>();
-    await Promise.all(
-        entries.map(async ([file, key]) => {
-            const lease = await assets.acquire(key, owner);
-            loaded.set(file, unwrapLubanJson(lease.asset, key.id));
-        }),
-    );
-    return new TablesCtor((file: string) => {
-        const rows = loaded.get(file);
-        if (!rows) {
-            throw new ForgeError(
-                'FORGE_LUBAN_TABLE_UNREGISTERED',
-                `Missing AssetKey mapping for Luban file "${file}"`,
-                {
-                    file,
-                },
-            );
-        }
-        return rows;
-    });
+    const batch = owner.child('luban-tables');
+    try {
+        const loaded = new Map<string, unknown[]>();
+        await Promise.all(
+            entries.map(async ([file, key]) => {
+                const lease = await assets.acquire(key, batch);
+                loaded.set(file, unwrapLubanJson(lease.asset, key.id));
+            }),
+        );
+        return new TablesCtor((file: string) => {
+            const rows = loaded.get(file);
+            if (!rows) {
+                throw new ForgeError(
+                    'FORGE_LUBAN_TABLE_UNREGISTERED',
+                    `Missing AssetKey mapping for Luban file "${file}"`,
+                    {
+                        file,
+                    },
+                );
+            }
+            return rows;
+        });
+    } catch (error) {
+        batch.dispose();
+        throw error;
+    }
 }

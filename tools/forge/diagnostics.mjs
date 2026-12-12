@@ -2,6 +2,7 @@ import { relative } from 'node:path';
 
 export const toPosixPath = (filePath) => String(filePath).replaceAll('\\', '/');
 
+/** @returns {{ code: string, severity: string, message: string, file?: string, line?: number, column?: number, assetPath?: string, hint?: string }} */
 export function createDiagnostic(code, message, options = {}) {
     const { root, severity = 'error', file, line, column, assetPath, hint } = options;
     const item = {

@@ -1,10 +1,11 @@
 import { LobbyAssets, LobbyShopPopupKey, resolveShopIconAsset } from '@code/shared/contracts/lobby-contract';
 import type { LobbyViewContext } from '../LobbyModuleEntry';
-import { assignScopedSpriteFrame, watchCocosViewport } from '@forge/runtime/cocos-bridge';
+import { NodePool } from '@forge/runtime';
+import { assignScopedSpriteFrame, createCocosNodeHost, watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePopup } from '@forge/runtime/cocos-views';
-import { _decorator, Color, Graphics, instantiate, isValid, Layout, view, type Node } from 'cc';
+import { _decorator, Color, Graphics, isValid, Layout, view, type Node } from 'cc';
 import type { AssetCacheContract, ViewSessionHandle } from '@forge/contracts';
-import { effect } from '@forge/core';
+import { effect, forgeInvariant } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
 import { ShopCardStyle, ShopShelf, TbShopItems } from '@code/shared/contracts/cfg/schema';
 import type { AccountStore } from '../account/AccountStore';
@@ -13,6 +14,7 @@ import { LobbyShopViewModel } from './LobbyShopViewModel';
 import { ShopGoodsCard } from './ShopGoodsCard';
 
 const { ccclass } = _decorator;
+const cardHost = createCocosNodeHost();
 
 /** 商店挂载时所需的数据，由弹窗声明的 prepare 填齐。 */
 export interface LobbyShopDeps {
@@ -33,6 +35,8 @@ export interface LobbyShopDeps {
  */
 @ccclass('lobby.LobbyShopPopup')
 export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopDeps> {
+    private readonly cardPools = new Map<ShopCardStyle, NodePool<Node>>();
+
     /** 启用框架内置的弹窗缩放淡入淡出。 */
     protected override enableDefaultPopupTransition = true;
 
@@ -64,37 +68,36 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
             this.lblDiamonds.string = vm.diamondsText();
         }, session.scope);
 
-        const spawned: Node[] = [];
-        session.scope.onDispose(() => {
-            for (const node of spawned) {
-                if (isValid(node, true)) {
-                    node.removeFromParent();
-                    node.destroy();
-                }
-            }
-            spawned.length = 0;
-        });
-
+        // 点击和订阅随交互结束。卡片及其贴图保留到退场动画播完，再归还到该弹窗的模板池。
+        const { visualScope } = session;
+        const iconDisplay = visualScope.child('shop-icons');
         for (const item of vm.items) {
-            const template = this.resolveTemplate(item.cardStyle);
-            const shelf = this.resolveShelf(item.shelf);
-            const cardNode = instantiate(template);
+            let pool = this.cardPools.get(item.cardStyle);
+            if (!pool) {
+                const template = this.resolveTemplate(item.cardStyle);
+                pool = this.scope.own(new NodePool(cardHost, () => cardHost.cloneNode(template)));
+                this.cardPools.set(item.cardStyle, pool);
+            }
+            const cardNode = pool.acquire(visualScope);
             cardNode.name = `card_goods_${item.id}`;
-            cardNode.active = true;
-            shelf.addChild(cardNode);
-            spawned.push(cardNode);
+            this.resolveShelf(item.shelf).addChild(cardNode);
 
             const card = cardNode.getComponent(ShopGoodsCard);
-            if (!card) continue;
+            forgeInvariant(
+                card?.btnAction,
+                'SHOP_CARD_BINDING_MISSING',
+                `Missing ShopGoodsCard or btnAction on ${this.resolveTemplate(item.cardStyle).name}`,
+            );
+            card.btnAction.node.name = `btn_goods_${item.id}`;
 
             if (card.sprIcon) {
                 const iconTarget = card.sprIcon;
                 const iconKey = resolveShopIconAsset(item.iconKey);
                 void assets
-                    .acquire(iconKey, session.scope)
+                    .acquire(iconKey, visualScope)
                     .then((lease) => {
-                        if (!session.scope.disposed && isValid(iconTarget, true)) {
-                            assignScopedSpriteFrame(session.scope, iconTarget, lease.asset);
+                        if (!visualScope.disposed && isValid(iconTarget, true)) {
+                            assignScopedSpriteFrame(iconDisplay, iconTarget, lease.asset);
                         }
                     })
                     .catch((error: unknown) => {
@@ -107,16 +110,14 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
                 card.applyPresentation(itemSig());
             }, session.scope);
 
-            if (card.btnAction) {
-                this.bindClick(card.btnAction, () => {
-                    try {
-                        toasts.show(vm.buy(item.id).toast);
-                    } catch (error) {
-                        console.error('[Shop] Cannot save exchange', error);
-                        toasts.show('本次操作暂未确认，请检查存档后重试');
-                    }
-                });
-            }
+            this.bindClick(card.btnAction, () => {
+                try {
+                    toasts.show(vm.buy(item.id).toast);
+                } catch (error) {
+                    console.error('[Shop] Cannot save exchange', error);
+                    toasts.show('本次操作暂未确认，请检查存档后重试');
+                }
+            });
         }
 
         // 触发一次货架 Layout 排版，保证首帧展示对齐
@@ -159,7 +160,7 @@ export const ShopPopup = definePopup({
     key: LobbyShopPopupKey,
     prefab: LobbyAssets.shopPrefab,
     component: LobbyShopPopup,
-    tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
+    tests: ['tests/starter-slices.test.ts', 'tests/slice-reactivity.test.ts', 'tools/forge/preview-smoke.mjs'],
     cache: 'keepOne',
     tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems] },
     prepare({ account, assets, toasts }: LobbyViewContext, _params, tables) {

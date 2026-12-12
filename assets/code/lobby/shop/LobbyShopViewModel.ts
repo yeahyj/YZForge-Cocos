@@ -5,6 +5,7 @@ import {
     LimitCycle,
     PayCurrency,
     PayFree,
+    RuleFirstBonus,
     ShopCardStyle,
     ShopShelf,
     type ShopItem,
@@ -55,9 +56,6 @@ export class LobbyShopViewModel {
     readonly goldText: ReadonlySignal<string>;
     /** 当前钻石文本。 */
     readonly diamondsText: ReadonlySignal<string>;
-    /** 钱包总览文字。 */
-    readonly summaryText: ReadonlySignal<string>;
-
     private readonly itemSignals = new Map<number, ReadonlySignal<ShopItemPresentation>>();
 
     /** 传入账户与商店配置表，完全由表数据驱动所有商品的展示与购买。 */
@@ -68,23 +66,26 @@ export class LobbyShopViewModel {
         this.items = [...shopTable.getDataList()].sort((a, b) => a.sort - b.sort || a.id - b.id);
         this.goldText = computed(() => String(this.account.gold()));
         this.diamondsText = computed(() => String(this.account.diamonds()));
-        this.summaryText = computed(
-            () => `当前余额 — 金币: ${this.account.gold()}  |  钻石: ${this.account.diamonds()}`,
-        );
-
-        for (const item of this.items) {
-            this.itemSignals.set(
-                item.id,
-                computed(() => this.presentItem(item)),
-            );
-        }
     }
 
-    /** 取得指定商品 ID 的响应式展示信号。 */
+    /** 按需订阅商品。只有可见状态、奖励或限购进度变化时才重新排版卡片。 */
     itemView(goodsId: number): ReadonlySignal<ShopItemPresentation> {
-        const sig = this.itemSignals.get(goodsId);
-        forgeInvariant(sig, 'FORGE_CONFIG_NOT_FOUND', `Unknown shop goods id ${goodsId}`);
-        return sig;
+        const cached = this.itemSignals.get(goodsId);
+        if (cached) return cached;
+        const item = this.shopTable.get(goodsId);
+        forgeInvariant(item, 'FORGE_CONFIG_NOT_FOUND', `Unknown shop goods id ${goodsId}`);
+        const eligibility = computed(() => this.account.inspectGoods(item), {
+            // 同一张商品表的售价和规则固定，余额差额只在购买失败的提示中使用。
+            equals: (a, b) =>
+                a.status === b.status &&
+                a.lockedByGoodsId === b.lockedByGoodsId &&
+                a.limit?.used === b.limit?.used &&
+                a.bonusMultiplier === b.bonusMultiplier,
+        });
+        const hasBonus = item.rules.some((rule) => rule instanceof RuleFirstBonus && rule.multiplier > 1);
+        const presentation = computed(() => this.presentItem(item, eligibility(), hasBonus));
+        this.itemSignals.set(goodsId, presentation);
+        return presentation;
     }
 
     /** 检查当前商店是否仍有可领取的免费商品。 */
@@ -131,15 +132,20 @@ export class LobbyShopViewModel {
         }
     }
 
-    private presentItem(item: ShopItem): ShopItemPresentation {
-        const info = this.account.inspectGoods(item);
+    private presentItem(item: ShopItem, info: GoodsInspection, hasBonus: boolean): ShopItemPresentation {
         const rewardText = formatReward(info.effectiveReward.currency, info.effectiveReward.amount);
         const isFree = item.payment instanceof PayFree;
+        const bonusClaimed = hasBonus && !info.isFirstBonusActive && info.status !== 'pending-recovery';
+        let subtitle = item.subtitle;
+        if (hasBonus) {
+            if (info.isFirstBonusActive) subtitle = `首次兑换立享 ×${info.bonusMultiplier} 奖励`;
+            else subtitle = bonusClaimed ? '当前按常规数量兑换' : '首购状态待核对';
+        }
 
         let badgeText = item.badge;
         if (info.isFirstBonusActive) {
             badgeText = `首购 ×${info.bonusMultiplier}`;
-        } else if (item.badge === '首购双倍') {
+        } else if (hasBonus && item.badge.startsWith('首购')) {
             badgeText = '精选热卖';
         }
 
@@ -150,13 +156,13 @@ export class LobbyShopViewModel {
             const prevTitle = this.shopTable.get(info.lockedByGoodsId)?.title ?? `商品 #${info.lockedByGoodsId}`;
             hintText = `先兑换「${prevTitle}」即可解锁`;
         } else if (info.isFirstBonusActive) {
-            hintText = `首次兑换双倍特惠（常规 ${formatReward(item.reward.currency, item.reward.amount)}）`;
+            hintText = `首次兑换 ×${info.bonusMultiplier}（常规 ${formatReward(item.reward.currency, item.reward.amount)}）`;
         } else if (info.limit) {
             const remaining = Math.max(0, info.limit.max - info.limit.used);
             const scopeName = info.limit.cycle === LimitCycle.DAILY ? '今日' : '终身';
             hintText = remaining > 0 ? `${scopeName}剩余 ${remaining}/${info.limit.max} 次` : `${scopeName}次数已领完`;
-        } else if (item.badge === '首购双倍') {
-            hintText = '已享首购双倍 · 现按常规价不限次兑换';
+        } else if (bonusClaimed) {
+            hintText = '首购奖励已领取';
         }
 
         let actionLabel: string;
@@ -200,7 +206,7 @@ export class LobbyShopViewModel {
             cardStyle: item.cardStyle,
             iconKey: item.iconKey,
             title: item.title,
-            subtitle: item.subtitle,
+            subtitle,
             badgeText,
             rewardText,
             hintText,

@@ -52,16 +52,29 @@ const ActionSequenceKey: PersistKey<number> = {
     validate: isNonNegInt,
 };
 
+// 小游戏缺键查询可能需要枚举宿主存储，限制一次同步购买的归档探测次数。
+const MAX_ORDER_PROBES = 4;
+
 const pendingBattles: PersistKey<readonly BattleReward[]> = {
     id: 'battle.pending-rewards',
     version: 1,
     defaultValue: () => [],
-    validate: (rows): rows is readonly BattleReward[] =>
-        Array.isArray(rows) &&
-        rows.every(
-            (row) =>
-                row != null && isNonNegInt(row.runId) && isNonNegInt(row.earnedGold) && isNonNegInt(row.harvestedFruit),
-        ),
+    validate: (rows): rows is readonly BattleReward[] => {
+        if (!Array.isArray(rows)) return false;
+        const runs = new Set<number>();
+        for (const row of rows) {
+            if (
+                !isNonNegInt(row?.runId) ||
+                runs.has(row.runId) ||
+                !isNonNegInt(row.earnedGold) ||
+                row.earnedGold === 0 ||
+                !isNonNegInt(row.harvestedFruit)
+            )
+                return false;
+            runs.add(row.runId);
+        }
+        return true;
+    },
 };
 
 function battleOrder(runId: number, earnedGold: number) {
@@ -107,12 +120,51 @@ export class WalletLedger {
         throw new ForgeError(code, key.id);
     }
 
-    /** 持久化递增编号，供新局和新订单使用。编号存档损坏时抛错。 */
+    /** 新局和手动预留订单共用编号。跳过已有收据和待核对局号，编号损坏或无法安全预留时抛错。 */
     reserveActionId(): number {
+        const id = this.reserveSequence();
+        forgeInvariant(id !== undefined, 'FORGE_ACTION_ID_UNAVAILABLE', 'Cannot reserve a fresh action ID');
+        return id;
+    }
+
+    /** 为新订单选取未使用的编号。收据待确认或归档不可靠时留给核单流程处理。 */
+    reserveOrderId(prefix: string): string | undefined {
+        const id = this.reserveSequence(prefix);
+        return id === undefined ? undefined : prefix + id;
+    }
+
+    private reserveSequence(orderPrefix?: string): number | undefined {
         return this.journal.transaction(() => {
-            const next = this.readRequired(ActionSequenceKey) + 1;
-            this.journal.set(ActionSequenceKey, next);
-            return next;
+            let cursor = this.readRequired(ActionSequenceKey);
+            // 自动购买只核对本渠道。通用预留还可能用于开局，不能重用已结算或待核对的局号。
+            const shared = orderPrefix === undefined;
+            const pending = shared ? this.listPendingBattles() : undefined;
+            for (let probe = 0; probe < MAX_ORDER_PROBES; probe++) {
+                // 先检查紧邻的编号。若已占用，用账本序号跳过密集历史，显式编号仍需单独核实。
+                cursor += probe === 0 ? 1 : Math.max(1, this.receipts.lastSeq);
+                if (pending?.some((reward) => reward.runId === cursor)) continue;
+                try {
+                    const receipt = this.receipts.getReceipt((orderPrefix ?? 'shop.order:') + cursor);
+                    if (!shared && receipt?.status === 'pending') return undefined;
+                    if (receipt || (shared && this.receipts.getReceipt('battle:' + cursor))) continue;
+                } catch (error) {
+                    if (
+                        error instanceof ForgeError &&
+                        (error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS' ||
+                            error.code === 'FORGE_STORAGE_CORRUPT' ||
+                            error.code === 'FORGE_STORAGE_INCOMPATIBLE')
+                    ) {
+                        if (shared) continue;
+                        return undefined;
+                    }
+                    throw error;
+                }
+                this.journal.set(ActionSequenceKey, cursor);
+                return cursor;
+            }
+            // 本批候选均已确认占用，下一次从最后一个已核实的编号继续。
+            this.journal.set(ActionSequenceKey, cursor);
+            return undefined;
         });
     }
 

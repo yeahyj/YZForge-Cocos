@@ -1,4 +1,5 @@
 import { forgeInvariant } from '../../core/errors';
+import { IndexedMinHeap } from './work-queue';
 
 /** 玩法寻路使用的有向路点，以坐标间直线距离计算边的成本。 */
 export interface Waypoint {
@@ -10,6 +11,14 @@ export interface Waypoint {
     readonly y: number;
     /** 从本点可抵达的相邻路点编号，顺序影响等长路径的选择。 */
     readonly adjacent: readonly number[];
+}
+
+interface Visit<T> {
+    readonly point: Readonly<T>;
+    readonly order: number;
+    distance: number;
+    parent?: Visit<T>;
+    heapIndex: number;
 }
 
 /** 从配置路点构建有向图并查找距离最短的路线。 */
@@ -53,8 +62,6 @@ export class WaypointGraph<T extends Waypoint> {
     }
     /** 返回含起终点的最短路点序列。不可达时返回 undefined。 */
     route(from: number, to: number): readonly Readonly<T>[] | undefined {
-        this.point(from);
-        this.point(to);
         const key = from + '/' + to;
         if (this.routes.has(key)) {
             const cached = this.routes.get(key);
@@ -62,38 +69,38 @@ export class WaypointGraph<T extends Waypoint> {
             this.routes.set(key, cached);
             return cached;
         }
-        const frontier = new Map([[from, 0]]);
-        const distances = new Map(frontier);
-        const parents = new Map<number, number>();
-        while (frontier.size) {
-            let nearest = from;
-            let minimum = Infinity;
-            for (const [id, distance] of frontier) {
-                if (distance < minimum) {
-                    nearest = id;
-                    minimum = distance;
-                }
-            }
-            if (nearest === to) {
-                const path = [this.point(to)];
-                for (let id = to; id !== from;) {
-                    id = parents.get(id)!;
-                    path.push(this.point(id));
-                }
+        const start: Visit<T> = { point: this.point(from), distance: 0, order: 0, heapIndex: -1 };
+        this.point(to);
+        // 同距时保持首次发现顺序，降低距离时原地调整堆位置。
+        const frontier = new IndexedMinHeap<Visit<T>>((a, b) => a.distance - b.distance || a.order - b.order);
+        const visits = new Map([[from, start]]);
+        frontier.push(start);
+        for (;;) {
+            const current = frontier.peek();
+            if (!current) return this.remember(key, undefined);
+            if (current.point.id === to) {
+                const path: Readonly<T>[] = [];
+                for (let step: Visit<T> | undefined = current; step; step = step.parent) path.push(step.point);
                 return this.remember(key, Object.freeze(path.reverse()));
             }
-            frontier.delete(nearest);
-            const node = this.point(nearest);
+            frontier.remove(current);
+            const node = current.point;
             for (const id of node.adjacent) {
-                const next = this.point(id);
-                const candidate = minimum + Math.hypot(next.x - node.x, next.y - node.y);
-                if (candidate >= (distances.get(id) ?? Infinity)) continue;
-                distances.set(id, candidate);
-                parents.set(id, nearest);
-                frontier.set(id, candidate);
+                const point = this.nodes.get(id)!;
+                const distance = current.distance + Math.hypot(point.x - node.x, point.y - node.y);
+                const known = visits.get(id);
+                if (distance >= (known?.distance ?? Infinity)) continue;
+                if (known) {
+                    known.distance = distance;
+                    known.parent = current;
+                    frontier.rise(known);
+                } else {
+                    const next = { point, distance, order: visits.size, parent: current, heapIndex: -1 };
+                    visits.set(id, next);
+                    frontier.push(next);
+                }
             }
         }
-        return this.remember(key, undefined);
     }
 
     private remember(key: string, path: readonly Readonly<T>[] | undefined) {

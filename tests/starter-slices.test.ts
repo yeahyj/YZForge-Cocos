@@ -255,7 +255,7 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
 
         const result1 = stage1.settle();
         assert.deepEqual([result1.harvestedFruit, result1.earnedGold, account.gold()], [3, 30, 80]);
-        assert.equal(homeVm.walletSummary(), '金币: 80   钻石: 0');
+        assert.deepEqual([homeVm.goldText(), homeVm.diamondsText()], ['80', '0']);
         assert.equal(stage1.settle(), result1);
 
         homeVm.selectStage(2);
@@ -271,7 +271,7 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
 
         const reopened = new LobbyHomeViewModel(new AccountStore(TransactionalPersistStore.open(disk, 'test:')));
         assert.equal(account.settleBattleReward(result1.runId, result1.earnedGold), false);
-        assert.equal(reopened.walletSummary(), '金币: 140   钻石: 0');
+        assert.deepEqual([reopened.goldText(), reopened.diamondsText()], ['140', '0']);
         assert.notEqual(reopened.startBattle(1).runId, result2.runId);
     });
 

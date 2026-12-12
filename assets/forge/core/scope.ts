@@ -1,4 +1,4 @@
-import type { Disposable, ScopeContract, ScopeSnapshot, SyncFn } from '../contracts';
+import type { Disposable, ScopeContract, ScopeSnapshot, SyncDisposable, SyncFn } from './contracts-lifecycle';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 
 let nextScopeId = 0;
@@ -12,7 +12,7 @@ export class Scope implements ScopeContract {
 
     private _disposed = false;
     private parent: Scope | null = null;
-    private readonly children: Scope[] = [];
+    private readonly children = new Set<Scope>();
     private readonly cleanups = new Set<() => void>();
     private readonly inFlight = new Set<Promise<void>>();
 
@@ -45,7 +45,7 @@ export class Scope implements ScopeContract {
         this.assertActive('child');
         const sub = new Scope(`${this.label}/${label}`);
         sub.parent = this;
-        this.children.push(sub);
+        this.children.add(sub);
         return sub;
     }
 
@@ -62,16 +62,15 @@ export class Scope implements ScopeContract {
         };
     }
 
-    /** 托管实现 dispose 的对象，返回原对象，便于边创建边登记。 */
-    own<D extends Disposable>(resource: D): D {
+    /** 托管只会同步释放的对象，返回原对象。 */
+    own<D extends Disposable>(resource: SyncDisposable<D>): D {
         forgeInvariant(
             resource !== null && typeof resource === 'object' && typeof resource.dispose === 'function',
             'FORGE_INVALID_DISPOSABLE',
             'Scope.own requires an object with a synchronous dispose() method',
         );
-        this.onDispose(() => {
-            resource.dispose();
-        });
+        assertSyncFunction(resource.dispose, 'Scope.own');
+        this.onDispose(() => resource.dispose());
         return resource;
     }
 
@@ -84,17 +83,17 @@ export class Scope implements ScopeContract {
             if (detached || this._disposed) return;
             assertSyncValue(handler(event), 'Scope.listen handler');
         });
-        const unregister = this.onDispose(() => {
-            if (detached) return;
-            detached = true;
-            rawOff();
-        });
-        return () => {
+        let unregister = () => {};
+        const detach = () => {
             if (detached) return;
             detached = true;
             unregister();
-            rawOff();
+            assertSyncValue(rawOff(), 'Scope.listen detach');
         };
+        // 订阅器可以立即回放当前值，首个回调可能已关闭本作用域。
+        if (this._disposed) detach();
+        else unregister = this.onDispose(detach);
+        return detach;
     }
 
     /** 仍存活时同步执行 mutation 并返回 true，已经销毁时返回 false。 */
@@ -107,26 +106,19 @@ export class Scope implements ScopeContract {
         return true;
     }
 
-    private collectAncestors(out: Scope[]): void {
-        out.push(this);
-        if (this.parent !== null) {
-            this.parent.collectAncestors(out);
-        }
-    }
-
     /** 跟踪已启动的 Promise 直至底层任务结束。成功结果若到达得太晚，先交给 onLateResolve 回收，再以 FORGE_SCOPE_DISPOSED 拒绝。底层失败会传回原异常。 */
     guardAsync<T>(task: Promise<T>, onLateResolve?: (value: T) => void, label = 'async-task'): Promise<T> {
-        // Track settlement up the ancestor chain so parent.whenSettled() observes child in-flight work
-        // even after synchronous child removal during dispose().
-        const trackers: Scope[] = [];
-        this.collectAncestors(trackers);
+        // 即使子作用域同步脱离父级，父级仍须等在途任务回收完毕。
+        const trackers: Scope[] = [this];
 
         let settleBarrier!: () => void;
         const barrier = new Promise<void>((resolve) => {
             settleBarrier = resolve;
         });
-        for (let i = 0; i < trackers.length; i++) {
-            trackers[i].inFlight.add(barrier);
+        this.inFlight.add(barrier);
+        for (let owner = this.parent; owner; owner = owner.parent) {
+            trackers.push(owner);
+            owner.inFlight.add(barrier);
         }
         const clearBarrier = () => {
             for (let i = 0; i < trackers.length; i++) {
@@ -139,7 +131,10 @@ export class Scope implements ScopeContract {
             void task.then(
                 (val) => {
                     try {
-                        onLateResolve?.(val);
+                        assertSyncValue(onLateResolve?.(val), 'Scope.guardAsync onLateResolve');
+                    } catch (error) {
+                        // 调用方先前已收到拒绝，迟到的回收异常只能单独上报。
+                        console.error(`[Forge] Late cleanup failed for "${this.label}/${label}"`, error);
                     } finally {
                         clearBarrier();
                     }
@@ -160,7 +155,7 @@ export class Scope implements ScopeContract {
             (value) => {
                 if (this._disposed) {
                     try {
-                        onLateResolve?.(value);
+                        assertSyncValue(onLateResolve?.(value), 'Scope.guardAsync onLateResolve');
                     } finally {
                         clearBarrier();
                     }
@@ -190,9 +185,7 @@ export class Scope implements ScopeContract {
     private markSubtreeDisposed(): void {
         if (this._disposed) return;
         this._disposed = true;
-        for (let i = 0; i < this.children.length; i++) {
-            this.children[i].markSubtreeDisposed();
-        }
+        for (const child of this.children) child.markSubtreeDisposed();
     }
 
     /** 同步释放子树及已登记的清理。需要等异步任务收尾时再调用 whenSettled。 */
@@ -201,10 +194,7 @@ export class Scope implements ScopeContract {
             return;
         }
         if (this.parent) {
-            const idx = this.parent.children.indexOf(this);
-            if (idx >= 0) {
-                this.parent.children.splice(idx, 1);
-            }
+            this.parent.children.delete(this);
             this.parent = null;
         }
 
@@ -222,7 +212,8 @@ export class Scope implements ScopeContract {
     }
 
     private disposeInternal(failures: unknown[]): void {
-        const snapshotChildren = this.children.splice(0, this.children.length);
+        const snapshotChildren = Array.from(this.children);
+        this.children.clear();
         for (let i = snapshotChildren.length - 1; i >= 0; i--) {
             const child = snapshotChildren[i];
             child.parent = null;
@@ -248,7 +239,7 @@ export class Scope implements ScopeContract {
             disposed: this._disposed,
             cleanupCount: this.cleanups.size,
             inFlightCount: this.inFlightCount,
-            children: Object.freeze(this.children.map((child) => child.inspect())),
+            children: Object.freeze(Array.from(this.children, (child) => child.inspect())),
         });
     }
 }
@@ -269,4 +260,65 @@ export class Scope implements ScopeContract {
  */
 export function createScope(label = 'root'): Scope {
     return new Scope(label);
+}
+
+/** 同步通知集合。订阅方和发布方均可解除登记，单个回调失败后继续通知其余存活的订阅方。 */
+export class ScopedListeners<Args extends unknown[]> {
+    private readonly entries = new Set<{
+        scope?: ScopeContract;
+        callback: (...args: Args) => void;
+        detach: () => void;
+    }>();
+
+    /** 最后一个订阅解除时执行 onEmpty。指定 onError 时逐个报告监听异常。 */
+    constructor(
+        private readonly onEmpty?: () => void,
+        private readonly onError?: (error: unknown, ...args: Args) => void,
+    ) {}
+
+    /** 当前仍在登记的回调数量。 */
+    get size(): number {
+        return this.entries.size;
+    }
+
+    /** 登记同步监听，可通过返回值提前解绑。 */
+    subscribe(callback: (...args: Args) => void, scope?: ScopeContract): () => void {
+        assertSyncFunction(callback, 'scoped listener');
+        const detach = () => {
+            if (!this.entries.delete(entry)) return;
+            unregister?.();
+            if (!this.entries.size) this.onEmpty?.();
+        };
+        const entry = { scope, callback, detach };
+        const unregister = scope?.onDispose(detach);
+        this.entries.add(entry);
+        return detach;
+    }
+
+    /** 仅通知本轮开始前已登记且仍然有效的订阅。没有错误处理器时最后抛出首个异常。 */
+    emit(...args: Args): void {
+        let failure: { error: unknown } | undefined;
+        for (const entry of Array.from(this.entries)) {
+            if (entry.scope?.disposed || !this.entries.has(entry)) continue;
+            try {
+                assertSyncValue(entry.callback(...args), 'scoped listener');
+            } catch (error) {
+                if (!this.onError) {
+                    failure ??= { error };
+                    continue;
+                }
+                try {
+                    assertSyncValue(this.onError(error, ...args), 'scoped listener error handler');
+                } catch (reportError) {
+                    console.error('[Forge] Listener error reporting failed', reportError);
+                }
+            }
+        }
+        if (failure) throw failure.error;
+    }
+
+    /** 解除所有登记，包括挂在外部 Scope 上的清理。 */
+    clear(): void {
+        for (const entry of this.entries) entry.detach();
+    }
 }

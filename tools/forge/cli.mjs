@@ -1,22 +1,11 @@
 #!/usr/bin/env node
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, extname, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { generateBundleAssetKeys } from './asset-keys.mjs';
-import {
-    CHANNEL_BUDGET_PROFILES,
-    auditBuildOutput,
-    auditForgeProject,
-    readForgeProjectConfig,
-} from './bundle-audit.mjs';
+import { CHANNEL_BUDGET_PROFILES, auditBuildOutput } from './build-output-audit.mjs';
+import { readForgeProjectConfig } from './project-files.mjs';
 import { createCliReport, createDiagnostic, toPosixPath } from './diagnostics.mjs';
-import { formatWithPrettier } from './format.mjs';
-import { auditGameBindings } from './game-bindings.mjs';
-import { compileLuban, setupLubanToolchain } from './luban.mjs';
-import { createSourceWorkspace, mirrorMissingAliases } from './module-resolution.mjs';
-import { auditSourceLimits } from './source-limits.mjs';
-import { compileViewBindings } from './view-bindings.mjs';
 
 const stringOption = { type: 'string' };
 const switchOption = { type: 'boolean' };
@@ -47,12 +36,43 @@ const commandOptions = {
         stdout: switchOption,
     },
 };
-const allOptions = Object.assign({}, ...Object.values(commandOptions));
+const allOptions = Object.assign({ help: switchOption }, ...Object.values(commandOptions));
+
+const usage = {
+    check: '检查架构、分包、表和绑定。--fix 补全映射并更新绑定',
+    explain: '列出全部视图。传入 viewId 查看入口、脚本、绑定、Prefab、表和测试',
+    'ui-scaffold': '传入 viewId，在 Creator 中创建根 Prefab 和绑定',
+    config: '生成 Luban 表和类型。--check 只校验',
+    luban: 'config 的别名',
+    'luban-setup': '准备 Luban 和 .NET 8',
+    table: '列出工作簿。--name <表名> --key <主键> 查询，--set <字段> --value <值> 预览，--write 保存',
+    audit: '检查分包、依赖和源码大小',
+    'bundle-report': '查看源码或构建产物的分包报告',
+    'release-check': '传入 --channel 和 --buildDir 验收成品包',
+    bind: '生成预制体绑定。--check 只校验',
+    'asset-keys': '传入 --bundleDir 和 --bundle 生成资源键，--stdout 查看源码，--out 写入文件',
+};
+
+function helpReport(command) {
+    const names = command ? [command] : Object.keys(commandOptions);
+    const commands = Object.fromEntries(
+        names.map((name) => [
+            name,
+            {
+                description: usage[name],
+                options: Object.fromEntries(
+                    Object.entries(commandOptions[name]).map(([flag, spec]) => ['--' + flag, spec.type]),
+                ),
+            },
+        ]),
+    );
+    return createCliReport('help', [], { commands, channels: Object.keys(CHANNEL_BUDGET_PROFILES) });
+}
 
 function validateSafeCodeOutPath(outPath, inputPath, root) {
     const normOut = toPosixPath(resolve(outPath));
     const normInput = inputPath ? toPosixPath(resolve(inputPath)) : null;
-    const normRoot = toPosixPath(resolve(root));
+    const local = toPosixPath(relative(root, outPath));
     const ext = extname(normOut).toLowerCase();
 
     if (normInput && normOut === normInput) {
@@ -76,10 +96,10 @@ function validateSafeCodeOutPath(outPath, inputPath, root) {
             { root, file: outPath },
         );
     }
-    if (normOut.startsWith(`${normRoot}/project-settings/`) || normOut.startsWith(`${normRoot}/settings/`)) {
+    if (isAbsolute(local) || /^(?:\.\.|project-settings|settings)\//i.test(local)) {
         return createDiagnostic(
             'FORGE_CLI_UNSAFE_OUT_PATH',
-            `Refusing to write generated code inside protected settings directory "${outPath}"`,
+            `Expected a project file outside protected settings directories, got "${outPath}"`,
             { root, file: outPath },
         );
     }
@@ -106,9 +126,17 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             ),
         ]);
     }
+    if (flags.help) return helpReport(parsed.positionals[0]);
     const invalidFlag = Object.keys(flags).find((key) => !Object.hasOwn(commandOptions[command], key));
-    if (invalidFlag || (['explain', 'ui-scaffold'].includes(command) ? extra.length !== 1 : extra.length)) {
-        const unexpected = invalidFlag ? '--' + invalidFlag : extra[0];
+    if (
+        invalidFlag ||
+        (command === 'ui-scaffold' ? extra.length !== 1 : extra.length > (command === 'explain' ? 1 : 0))
+    ) {
+        const unexpected = invalidFlag ? '--' + invalidFlag : extra.at(-1);
+        if (!unexpected)
+            return createCliReport(command, [
+                createDiagnostic('FORGE_CLI_ARGS', 'Expected a viewId.', { hint: 'npm run forge -- explain' }),
+            ]);
         return createCliReport(command, [
             createDiagnostic('FORGE_CLI_ARGS', `Unexpected argument "${unexpected}" for ${command}.`),
         ]);
@@ -142,6 +170,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     const project = await readForgeProjectConfig(root);
 
     if (command === 'luban-setup') {
+        const { setupLubanToolchain } = await import('./luban.mjs');
         const info = await setupLubanToolchain(root);
         return createCliReport('luban-setup', [], {
             dotnetBin: toPosixPath(info.dotnetBin),
@@ -150,6 +179,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
 
     if (command === 'config' || command === 'luban') {
+        const { compileLuban } = await import('./luban.mjs');
         const luban = await compileLuban(root, project.luban, { write: !flags.check });
         return createCliReport(command, luban.diagnostics, {
             tables: luban.metrics,
@@ -162,6 +192,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
 
     if (command === 'audit') {
+        const { auditForgeProject } = await import('./bundle-audit.mjs');
         const result = await auditForgeProject(root, auditOptions);
         return createCliReport('audit', result.diagnostics, {
             checkedRoot: root,
@@ -187,6 +218,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             });
             return createCliReport(command, report.diagnostics, report);
         }
+        const { auditForgeProject } = await import('./bundle-audit.mjs');
         const result = await auditForgeProject(root, auditOptions);
         return createCliReport('bundle-report', result.diagnostics, {
             channel: result.channel,
@@ -200,14 +232,23 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
 
     if (command === 'explain') {
+        const { auditGameBindings } = await import('./game-bindings.mjs');
         const result = await auditGameBindings(root, project.gameBindings, undefined, project.layout);
+        const views = [...result.declarations.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
+        if (!extra.length) return createCliReport(command, result.diagnostics, { views });
         const view = result.declarations.get(extra[0]);
         const issues = [...result.diagnostics];
-        if (!view) issues.push(createDiagnostic('FORGE_VIEW_UNKNOWN', 'Unknown view ' + extra[0]));
+        if (!view)
+            issues.push(
+                createDiagnostic('FORGE_VIEW_UNKNOWN', 'Unknown view ' + extra[0], {
+                    hint: 'Available views: ' + views.map((view) => view.id).join(', '),
+                }),
+            );
         return createCliReport(command, issues, { view });
     }
 
     if (command === 'bind') {
+        const { compileViewBindings } = await import('./view-bindings.mjs');
         const result = await compileViewBindings(root, project.gameBindings, { write: !flags.check });
         return createCliReport(command, result.diagnostics, result.summary);
     }
@@ -232,7 +273,16 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
                 return createCliReport('asset-keys', [unsafeDiag]);
             }
         }
-        const generated = await generateBundleAssetKeys(bundleDir, bundleNameArg, constName);
+        const { generateBundleAssetKeys } = await import('./asset-keys.mjs');
+        const { formatWithPrettier } = await import('./format.mjs');
+        let generated;
+        try {
+            generated = await generateBundleAssetKeys(bundleDir, bundleNameArg, constName);
+        } catch (error) {
+            return createCliReport(command, [
+                createDiagnostic(error.code ?? 'FORGE_ASSET_KEYS_FAILED', error.message, { root, file: bundleDir }),
+            ]);
+        }
         const formattedSource = await formatWithPrettier(generated.source, outPath ?? resolve(root, `${constName}.ts`));
         if (outPath) {
             await mkdir(dirname(outPath), { recursive: true });
@@ -248,25 +298,38 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
 
     if (command === 'check') {
+        const { auditForgeProject } = await import('./bundle-audit.mjs');
+        const { createSourceWorkspace, mirrorMissingAliases } = await import('./module-resolution.mjs');
+        const { compileViewBindings } = await import('./view-bindings.mjs');
+        const { compileLuban } = await import('./luban.mjs');
+        const { auditGameBindings } = await import('./game-bindings.mjs');
+        const { auditSourceLimits } = await import('./source-limits.mjs');
         if (flags.fix) {
             await mirrorMissingAliases(root);
-            await compileViewBindings(root, project.gameBindings, { write: true });
+            const fixed = await compileViewBindings(root, project.gameBindings, { write: true });
+            if (fixed.diagnostics.some((issue) => issue.severity === 'error'))
+                return createCliReport(command, fixed.diagnostics, fixed.summary);
         }
         const workspace = createSourceWorkspace();
         const diagnostics = [];
-        const result = await auditForgeProject(root, { ...auditOptions, workspace });
-        diagnostics.push(...result.diagnostics);
 
         const plugin = project.extension
             ? await import(pathToFileURL(resolve(root, project.extension)).href)
             : undefined;
-        const [luban, ui, limits, extra] = await Promise.all([
+        const [result, luban, ui, limits, extra] = await Promise.all([
+            auditForgeProject(root, { ...auditOptions, workspace }),
             compileLuban(root, project.luban, { write: false }),
             auditGameBindings(root, project.gameBindings, workspace, project.layout),
             auditSourceLimits(root, workspace),
             plugin?.check?.(root),
         ]);
-        diagnostics.push(...luban.diagnostics, ...ui.diagnostics, ...limits, ...(extra?.diagnostics ?? []));
+        diagnostics.push(
+            ...result.diagnostics,
+            ...luban.diagnostics,
+            ...ui.diagnostics,
+            ...limits,
+            ...(extra?.diagnostics ?? []),
+        );
         return createCliReport('check', diagnostics, {
             ...extra?.summary,
             auditOk: result.ok,

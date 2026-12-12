@@ -2,7 +2,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { resolve, relative, basename } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { decodeUuid } from './asset-metadata.mjs';
-import { FEATURE_BUNDLE_DOMAINS, walkFiles, computeDirectoryBytes, readForgeProjectConfig } from './project-files.mjs';
+import { FEATURE_BUNDLE_DOMAINS, walkFiles, readForgeProjectConfig } from './project-files.mjs';
 
 const BUNDLE_CONFIG_NAME = /^config(?:\.[\w-]+)?\.json$/;
 
@@ -68,7 +68,11 @@ export async function auditBuildOutput(buildDir, options = {}) {
             }),
         ],
     });
-    if (!Object.hasOwn(CHANNEL_BUDGET_PROFILES, channel)) return invalid('Unknown release channel: ' + channel);
+    if (!Object.hasOwn(CHANNEL_BUDGET_PROFILES, channel)) {
+        return invalid('Unknown release channel: ' + channel);
+    }
+    if (Object.keys(budgetOverrides).some((key) => !Object.hasOwn(baseBudget, key) || key === 'channel'))
+        return invalid('Unknown build budget override.');
     if (Object.values(budgetOverrides).some((limit) => !Number.isSafeInteger(limit) || limit < 0))
         return invalid('Build budgets must be nonnegative byte counts.');
     if (typeof buildDir !== 'string' || !buildDir.trim()) return invalid('Expected a build directory path.');
@@ -126,7 +130,28 @@ export async function auditBuildOutput(buildDir, options = {}) {
         }
     }
 
-    const subpackageAbsPrefixes = subpackageRoots.map((r) => toPosixPath(resolve(buildDir, r)) + '/');
+    // 同一份文件清单用于主包、分包、引擎、共享块、远程包和脚本归属，避免反复遍历产物。
+    const files = await walkFiles(buildDir);
+    const subBytes = new Map(subpackageRoots.map((path) => [path, 0]));
+    const ownerOf = (path) => subpackageRoots.find((name) => path.startsWith(name + '/'));
+    let mainBytes = 0,
+        remoteBytes = 0,
+        sharedChunksBytes = 0,
+        engineBytes = 0;
+    for (let start = 0; start < files.length; start += 32) {
+        const batch = files.slice(start, start + 32).filter((file) => !file.endsWith('.meta'));
+        const stats = await Promise.all(batch.map((file) => stat(file)));
+        for (const [i, file] of batch.entries()) {
+            const path = toPosixPath(relative(buildDir, file));
+            const bytes = stats[i].size;
+            const sub = ownerOf(path);
+            if (sub) subBytes.set(sub, subBytes.get(sub) + bytes);
+            else if (path.startsWith('remote/')) remoteBytes += bytes;
+            else mainBytes += bytes;
+            if (path.startsWith('src/chunks/')) sharedChunksBytes += bytes;
+            if (path.startsWith('cocos-js/')) engineBytes += bytes;
+        }
+    }
     const subpackageMetrics = [];
     let subpackagesTotalBytes = 0;
 
@@ -134,7 +159,7 @@ export async function auditBuildOutput(buildDir, options = {}) {
         const absSub = resolve(buildDir, relRoot);
         if (!toPosixPath(absSub).startsWith(toPosixPath(resolve(buildDir)) + '/'))
             return invalid('Invalid subpackage root: ' + relRoot);
-        const bytes = await computeDirectoryBytes(absSub);
+        const bytes = subBytes.get(relRoot);
         if (!bytes) return invalid('Missing or empty subpackage: ' + relRoot);
         subpackagesTotalBytes += bytes;
         subpackageMetrics.push({ root: relRoot, bytes });
@@ -148,16 +173,6 @@ export async function auditBuildOutput(buildDir, options = {}) {
             );
         }
     }
-
-    const remotePrefix = toPosixPath(resolve(buildDir, 'remote')) + '/';
-    const remoteBytes = await computeDirectoryBytes(resolve(buildDir, 'remote'));
-    const mainBytes = await computeDirectoryBytes(buildDir, (file) => {
-        const norm = toPosixPath(file);
-        return norm.startsWith(remotePrefix) || subpackageAbsPrefixes.some((prefix) => norm.startsWith(prefix));
-    });
-
-    const sharedChunksBytes = await computeDirectoryBytes(resolve(buildDir, 'src/chunks'));
-    const engineBytes = await computeDirectoryBytes(resolve(buildDir, 'cocos-js'));
 
     const totalBytes = mainBytes + subpackagesTotalBytes;
 
@@ -211,9 +226,10 @@ export async function auditBuildOutput(buildDir, options = {}) {
             if (uuid) featureScripts.set(uuid, { bundle, source: toPosixPath(relative(root, meta)).slice(0, -5) });
         }
     }
-    for (const file of await walkFiles(buildDir, '.js')) {
+    for (const file of files) {
+        if (!file.endsWith('.js')) continue;
         const relFile = toPosixPath(relative(buildDir, file));
-        const sub = subpackageRoots.find((name) => relFile.startsWith(name + '/'));
+        const sub = ownerOf(relFile);
         const content = await readFile(file, 'utf8');
         for (const match of content.matchAll(/\b_RF\.push\(\s*\{\s*\}\s*,\s*["']([^"']+)["']/g)) {
             const uuid = decodeUuid(match[1]);
@@ -244,9 +260,12 @@ export async function auditBuildOutput(buildDir, options = {}) {
         }
     }
     if (excluded.size) {
-        for (const file of await walkFiles(buildDir, '.json')) {
+        for (const file of files) {
             if (!BUNDLE_CONFIG_NAME.test(basename(file))) continue;
-            const manifest = JSON.parse(await readFile(file, 'utf8'));
+            const manifest = await readFile(file, 'utf8')
+                .then(JSON.parse)
+                .catch(() => null);
+            if (!manifest || !Array.isArray(manifest.uuids ?? [])) return invalid('Invalid bundle config: ' + file);
             for (const id of manifest.uuids ?? []) {
                 const uuid = typeof id === 'string' ? decodeUuid(id.split('@')[0]) : undefined;
                 if (excluded.has(uuid))
@@ -273,19 +292,21 @@ export async function auditBuildOutput(buildDir, options = {}) {
         if (error.code !== 'ENOENT') throw error;
         return [];
     });
-    const settingsPath = resolve(
-        buildDir,
-        'src',
-        settingsFiles.find((name) => /^settings(?:\.[\w-]+)?\.json$/.test(name)) ?? 'settings.json',
-    );
+    const settings = settingsFiles.filter((name) => /^settings(?:\.[\w-]+)?\.json$/.test(name));
+    if (settings.length > 1) return invalid('Multiple Creator startup settings files in src/.');
+    const settingsPath = resolve(buildDir, 'src', settings[0] ?? 'settings.json');
     let preloadedBundles;
-    try {
-        const settings = JSON.parse(await readFile(settingsPath, 'utf8'));
-        preloadedBundles = (settings.assets?.preloadBundles ?? []).map((entry) =>
-            typeof entry === 'string' ? entry : entry.bundle,
-        );
-    } catch (error) {
-        if (error.code !== 'ENOENT') throw error;
+    if (settings.length) {
+        try {
+            const startup = JSON.parse(await readFile(settingsPath, 'utf8'));
+            const entries = startup.assets?.preloadBundles ?? [];
+            if (!Array.isArray(entries)) return invalid('Expected an array in assets.preloadBundles.');
+            preloadedBundles = entries.map((entry) => (typeof entry === 'string' ? entry : entry?.bundle));
+            if (preloadedBundles.some((bundle) => typeof bundle !== 'string' || !bundle))
+                return invalid('Invalid entry in assets.preloadBundles.');
+        } catch (error) {
+            return invalid('Cannot read ' + settingsPath + ': ' + error.message);
+        }
     }
 
     const expectedPreloads = layout?.preloadBundles;

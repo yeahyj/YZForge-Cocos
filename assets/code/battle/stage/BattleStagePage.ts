@@ -36,6 +36,7 @@ export interface BattleStageDeps {
 @ccclass('battle.BattleStagePage')
 export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, BattleStageResult, BattleStageDeps> {
     private advanceSimulation?: () => void;
+    private glowOpacity: UIOpacity | null = null;
     private isRipeNow = false;
     private animTime = 0;
     private harvestBounce = 0;
@@ -81,50 +82,67 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         applyViewportLayout();
         watchCocosViewport(session.scope, applyViewportLayout, this.node, false);
 
-        let growingFrame: SpriteFrame | null = null;
-        let ripeFrame: SpriteFrame | null = null;
+        const { visualScope } = session;
+        // 子作用域先恢复原图，父作用域随后释放两个可能异步到达的租约。
+        const treeDisplay = visualScope.child('tree-display');
+        const tree = this.sprTree;
+        let growingFrame: SpriteFrame | undefined;
+        let ripeFrame: SpriteFrame | undefined;
         const applyTreeFrame = (ripe: boolean) => {
             const frame = ripe ? ripeFrame : growingFrame;
-            if (frame && isValid(this.sprTree, true)) {
-                assignScopedSpriteFrame(session.scope, this.sprTree, frame);
+            if (frame && isValid(tree, true) && tree.spriteFrame !== frame) {
+                assignScopedSpriteFrame(treeDisplay, tree, frame);
             }
         };
-
-        void Promise.all([
-            assets.acquire(BattleAssets.treeGrowing, session.scope),
-            assets.acquire(resolveRipeTreeAsset(vm.crop.spriteKey), session.scope),
-        ])
-            .then(([growLease, ripeLease]) => {
-                if (session.scope.disposed) return;
-                growingFrame = growLease.asset;
-                ripeFrame = ripeLease.asset;
-                applyTreeFrame(vm.canHarvest());
-            })
-            .catch((error: unknown) => {
-                if (!session.scope.disposed) console.error('[Battle] Failed loading tree sprites', error);
-            });
+        // 两个形态独立加载，任一贴图慢或失败都不会阻塞另一个形态。
+        const loadTreeFrame = async (ripe: boolean) => {
+            const key = ripe ? resolveRipeTreeAsset(vm.crop.spriteKey) : BattleAssets.treeGrowing;
+            try {
+                const lease = assets.acquireSync(key, visualScope) ?? (await assets.acquire(key, visualScope));
+                if (visualScope.disposed) return;
+                if (ripe) ripeFrame = lease.asset;
+                else growingFrame = lease.asset;
+                if (ripe === vm.canHarvest()) applyTreeFrame(ripe);
+            } catch (error) {
+                if (!visualScope.disposed) console.error('[Battle] Failed loading tree sprite', key.id, error);
+            }
+        };
+        void loadTreeFrame(false);
+        void loadTreeFrame(true);
 
         this.advanceSimulation = () => vm.advanceTo(elapsed());
         session.scope.onDispose(() => {
             this.advanceSimulation = undefined;
+            this.glowOpacity = null;
             this.isRipeNow = false;
         });
 
         const harvestOpacity = this.btnHarvest.node.getComponent(UIOpacity);
-        const glowOpacity = this.nodeRipeGlow.getComponent(UIOpacity);
+        this.glowOpacity = this.nodeRipeGlow.getComponent(UIOpacity);
+
+        // 高频进度只触碰进度条，百分比标签、果篮和树形态各自按变化刷新。
+        effect(() => {
+            this.progressGrowth.progress = vm.progressRatio();
+        }, session.scope);
+        effect(() => {
+            this.lblProgress.string = vm.progressCaption();
+        }, session.scope);
+        effect(() => {
+            this.lblBasket.string = vm.basketCountText();
+            this.lblEstGold.string = vm.estimatedGoldText();
+        }, session.scope);
 
         effect(() => {
             const ripe = vm.canHarvest();
             this.isRipeNow = ripe;
             this.lblStatus.string = vm.statusText();
-            this.lblBasket.string = vm.basketCountText();
-            this.lblEstGold.string = vm.estimatedGoldText();
             this.lblHarvest.string = vm.harvestButtonCaption();
-            this.lblProgress.string = vm.progressCaption();
-            this.progressGrowth.progress = vm.progressRatio();
             this.btnHarvest.interactable = ripe;
             if (harvestOpacity) harvestOpacity.opacity = ripe ? 255 : 168;
-            if (!ripe && glowOpacity) glowOpacity.opacity = 0;
+            if (!ripe) {
+                if (this.glowOpacity) this.glowOpacity.opacity = 0;
+                tree.node.setScale(1, 1, 1);
+            }
             applyTreeFrame(ripe);
         }, session.scope);
 
@@ -154,9 +172,8 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         this.advanceSimulation?.();
         this.animTime += dt;
 
-        const glowOpacity = this.nodeRipeGlow.getComponent(UIOpacity);
         if (this.isRipeNow) {
-            if (glowOpacity) glowOpacity.opacity = Math.round(165 + 55 * Math.sin(this.animTime * 3.6));
+            if (this.glowOpacity) this.glowOpacity.opacity = Math.round(165 + 55 * Math.sin(this.animTime * 3.6));
             const glowScale = 1 + 0.05 * Math.sin(this.animTime * 2.8);
             this.nodeRipeGlow.setScale(glowScale, glowScale, 1);
         }
@@ -168,8 +185,6 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         } else if (this.isRipeNow) {
             const breath = 1 + 0.025 * Math.sin(this.animTime * 4.2);
             this.sprTree.node.setScale(breath, breath, 1);
-        } else {
-            this.sprTree.node.setScale(1, 1, 1);
         }
     }
 }
@@ -179,7 +194,7 @@ export const StagePage = definePage({
     key: BattleStagePageKey,
     prefab: BattleAssets.stagePrefab,
     component: BattleStagePage,
-    tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
+    tests: ['tests/starter-slices.test.ts', 'tests/slice-reactivity.test.ts', 'tools/forge/preview-smoke.mjs'],
     cache: 'none',
     tables: { cropsTable: [BattleAssets.cropsTable, TbCrops] },
     prepare({ clock, assets, toasts, settleBattle }: BattleInstallContext<Node>, _params, tables) {

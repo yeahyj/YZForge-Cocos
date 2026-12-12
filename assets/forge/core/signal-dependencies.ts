@@ -29,6 +29,8 @@ export interface ConsumerNode {
     lastDep: DepLink | null;
     /** 下一条可在本轮读取中复用的旧依赖。 */
     nextDepToReuse: DepLink | null;
+    /** 宽依赖在首次建立时创建索引，顺序不变时直接复用链表。 */
+    depIndex?: Map<ProducerNode, DepLink>;
     /** 当前依赖收集轮次编号。 */
     trackingPass: number;
     /** 接收上游状态变化并安排检查。 */
@@ -62,8 +64,24 @@ export let activeConsumer: ConsumerNode | null = null;
 
 let globalPassCounter = 0;
 
+// 小型计算只维护链表。宽依赖首次建立或大幅重排时，避免为每次读取扫描整条链表。
+function lookupLink(consumer: ConsumerNode, producer: ProducerNode): DepLink | undefined {
+    if (consumer.depIndex) return consumer.depIndex.get(producer);
+    let count = 0;
+    for (let link = consumer.firstDep; link; link = link.nextDep) {
+        if (link.producer === producer) return link;
+        count++;
+    }
+    if (count >= 8) {
+        const index = new Map<ProducerNode, DepLink>();
+        for (let link = consumer.firstDep; link; link = link.nextDep) index.set(link.producer, link);
+        consumer.depIndex = index;
+    }
+}
+
 /** 记录一次实际依赖读取，尽可能复用上一轮已存在的连接。 */
 export function linkProducerToConsumer(producer: ProducerNode, consumer: ConsumerNode): void {
+    if (consumer.kind === 'effect' && !consumer.trackingSubscribers) return;
     const reuse = consumer.nextDepToReuse;
     if (reuse !== null && reuse.producer === producer) {
         reuse.pass = consumer.trackingPass;
@@ -72,20 +90,15 @@ export function linkProducerToConsumer(producer: ProducerNode, consumer: Consume
         return;
     }
 
-    // Check if producer was already linked earlier in this pass or later in old list
-    for (let cursor = consumer.firstDep; cursor !== null; cursor = cursor.nextDep) {
-        if (cursor.producer === producer) {
-            if (cursor.pass === consumer.trackingPass) {
-                cursor.seenVersion = producer.version;
-                return;
-            }
-            // Detach from current position and move before `reuse` (or tail) to keep order
-            unlinkDepFromConsumerList(consumer, cursor);
-            insertDepBefore(consumer, cursor, reuse);
-            cursor.pass = consumer.trackingPass;
-            cursor.seenVersion = producer.version;
-            return;
+    const existing = lookupLink(consumer, producer);
+    if (existing) {
+        if (existing.pass !== consumer.trackingPass) {
+            unlinkDepFromConsumerList(consumer, existing);
+            insertDepBefore(consumer, existing, reuse);
+            existing.pass = consumer.trackingPass;
         }
+        existing.seenVersion = producer.version;
+        return;
     }
 
     const link: DepLink = {
@@ -100,6 +113,7 @@ export function linkProducerToConsumer(producer: ProducerNode, consumer: Consume
         subscribed: false,
     };
 
+    consumer.depIndex?.set(producer, link);
     if (consumer.trackingSubscribers) subscribeToProducer(link);
     insertDepBefore(consumer, link, reuse);
 }
@@ -188,16 +202,16 @@ export function beginTracking(consumer: ConsumerNode): ConsumerNode | null {
 /** 移除这一轮未读到的旧依赖，并恢复上一次追踪上下文。 */
 export function endTracking(consumer: ConsumerNode, prev: ConsumerNode | null): void {
     activeConsumer = prev;
-    // Prune any upstream dependencies not visited in this pass (conditional branch cleanup!)
-    let cursor = consumer.firstDep;
+    // 本轮所有读过的依赖都已移到复用游标之前，只需删除剩余的后缀。
+    let cursor = consumer.nextDepToReuse;
     while (cursor !== null) {
         const next = cursor.nextDep;
-        if (cursor.pass !== consumer.trackingPass) {
-            unlinkSubFromProducer(cursor);
-            unlinkDepFromConsumerList(consumer, cursor);
-        }
+        consumer.depIndex?.delete(cursor.producer);
+        unlinkSubFromProducer(cursor);
+        unlinkDepFromConsumerList(consumer, cursor);
         cursor = next;
     }
+    if (consumer.depIndex && consumer.depIndex.size < 4) consumer.depIndex = undefined;
     consumer.nextDepToReuse = null;
 }
 
@@ -213,6 +227,7 @@ export function clearAllDeps(consumer: ConsumerNode): void {
     }
     consumer.firstDep = null;
     consumer.lastDep = null;
+    consumer.depIndex = undefined;
     consumer.nextDepToReuse = null;
 }
 

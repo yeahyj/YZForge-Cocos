@@ -121,3 +121,35 @@ test('audits packaged Android and iOS layouts and rejects an incomplete native e
         'FORGE_NATIVE_BUNDLE_MISSING',
     );
 });
+
+test('counts local, remote and shared bytes once and rejects ambiguous startup settings', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'forge-budget-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const output = join(root, 'game');
+    for (const dir of ['remote', 'src/chunks', 'sub/app']) await mkdir(join(output, dir), { recursive: true });
+    const game = JSON.stringify({ subpackages: [{ root: 'sub/app' }] });
+    await writeFile(join(output, 'game.json'), game);
+    await writeFile(join(output, 'game.js'), 'run()');
+    await writeFile(join(output, 'src/chunks/index.js'), 'code');
+    await writeFile(join(output, 'remote/data'), 'remote');
+    await writeFile(join(output, 'sub/app/data'), 'sub');
+    const report = await auditBuildOutput(output, { root });
+    assert.ok('mainBytes' in report);
+    assert.deepEqual(
+        [
+            report.mainBytes,
+            report.subpackagesTotalBytes,
+            report.sharedChunksBytes,
+            report.remoteBytes,
+            report.totalBytes,
+        ],
+        [game.length + 9, 3, 4, 6, game.length + 12],
+    );
+    await writeFile(join(output, 'src/settings.json'), startup);
+    await writeFile(join(output, 'src/settings.abc.json'), startup);
+    assert.equal((await auditBuildOutput(output, { root })).diagnostics[0].code, 'FORGE_BUILD_DIR_INVALID');
+    const apk = join(root, 'bad.apk');
+    await writeFile(apk, zipSync({ 'assets/src/settings.json': strToU8('{"assets":{"preloadBundles":[null]}}') }));
+    const invalid = await auditBuildOutput(apk, { root, channel: 'android-apk' });
+    assert.ok(invalid.diagnostics.some((d: { code: string }) => d.code === 'FORGE_NATIVE_PACKAGE_INVALID'));
+});

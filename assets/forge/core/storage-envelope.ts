@@ -74,6 +74,11 @@ export interface EnvelopeV1 {
 
 /** 验证业务值和 JSON 往返结果，连同版本、序号与校验信息编码为磁盘文本。 */
 export function encodeEnvelope<T>(key: PersistKey<T>, value: T, seq: number): string {
+    forgeInvariant(
+        Number.isSafeInteger(key.version) && key.version > 0 && Number.isSafeInteger(seq) && seq >= 0,
+        'FORGE_STORAGE_INVALID',
+        `Invalid version or sequence for key "${key.id}"`,
+    );
     forgeInvariant(key.validate(value), 'FORGE_STORAGE_INVALID', `Invalid value for key "${key.id}"`);
     const payload = JSON.stringify(value);
     forgeInvariant(typeof payload === 'string', 'FORGE_STORAGE_INVALID', `Unserializable value for key "${key.id}"`);
@@ -95,42 +100,48 @@ export function encodeEnvelope<T>(key: PersistKey<T>, value: T, seq: number): st
     return JSON.stringify(env);
 }
 
-/** 验证存档封装、版本和校验值，必要时执行迁移，返回业务值、序号及迁移标记。 */
-export function decodeEnvelope<T>(key: PersistKey<T>, raw: string): { value: T; seq: number; migrated: boolean } {
+/** 只解析并验证封装。日志重放无业务类型信息，仍须与普通存档共用同一条校验路径。 */
+export function parseEnvelope(raw: string, id: string): EnvelopeV1 {
     let parsed: unknown;
     try {
         parsed = JSON.parse(raw);
     } catch (error) {
-        throw new ForgeError('FORGE_STORAGE_CORRUPT', `Corrupt JSON in "${key.id}"`, { error });
+        throw new ForgeError('FORGE_STORAGE_CORRUPT', `Corrupt JSON in "${id}"`, { error });
     }
     forgeInvariant(
         parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed),
         'FORGE_STORAGE_CORRUPT',
-        `Malformed envelope in "${key.id}"`,
+        `Malformed envelope in "${id}"`,
     );
     const env = parsed as Partial<EnvelopeV1>;
-    forgeInvariant(env.format === 'forge-save-v1', 'FORGE_STORAGE_CORRUPT', `Unknown envelope format in "${key.id}"`);
+    forgeInvariant(env.format === 'forge-save-v1', 'FORGE_STORAGE_CORRUPT', `Unknown envelope format in "${id}"`);
     forgeInvariant(
         typeof env.version === 'number' && Number.isSafeInteger(env.version) && env.version > 0,
         'FORGE_STORAGE_CORRUPT',
-        `Invalid envelope version in "${key.id}"`,
+        `Invalid envelope version in "${id}"`,
     );
     forgeInvariant(
         typeof env.seq === 'number' && Number.isSafeInteger(env.seq) && env.seq >= 0,
         'FORGE_STORAGE_CORRUPT',
-        `Invalid envelope sequence in "${key.id}"`,
+        `Invalid envelope sequence in "${id}"`,
     );
     forgeInvariant(
         typeof env.payload === 'string' && typeof env.checksum === 'string',
         'FORGE_STORAGE_CORRUPT',
-        `Missing payload or checksum in "${key.id}"`,
+        `Missing payload or checksum in "${id}"`,
     );
     const expectedChecksum = computeChecksum(`${env.version}:${env.seq}:${env.payload}`);
     forgeInvariant(
         env.checksum === expectedChecksum,
         'FORGE_STORAGE_CHECKSUM_MISMATCH',
-        `Checksum mismatch in "${key.id}"`,
+        `Checksum mismatch in "${id}"`,
     );
+    return env as EnvelopeV1;
+}
+
+/** 验证存档封装、版本和校验值，必要时执行迁移，返回业务值、序号及迁移标记。 */
+export function decodeEnvelope<T>(key: PersistKey<T>, raw: string): { value: T; seq: number; migrated: boolean } {
+    const env = parseEnvelope(raw, key.id);
     forgeInvariant(
         env.version <= key.version,
         'FORGE_STORAGE_INCOMPATIBLE',
@@ -157,6 +168,16 @@ export function hasReadValue<T>(res: PersistReadResult<T>): res is {
     return res.status !== 'corrupted' && res.status !== 'incompatible';
 }
 
+/** 账本保留当前归档和历史歧义查询的键空间。 */
+export function isReceiptArchiveId(id: string): boolean {
+    return id.startsWith('receipt/') || id.startsWith('receipt.');
+}
+
+/** 普通存档和账本本体不能占用收据归档的物理键。 */
+export function assertBusinessKey(id: string): void {
+    forgeInvariant(typeof id === 'string' && !isReceiptArchiveId(id), 'FORGE_STORAGE_KEY_INVALID', id);
+}
+
 /** 由命名空间前缀和业务键生成主槽及备份槽的物理路径。 */
 export function slotPaths(prefix: string, keyId: string): { primary: string; backup: string } {
     forgeInvariant(
@@ -170,12 +191,12 @@ export function slotPaths(prefix: string, keyId: string): { primary: string; bac
     };
 }
 
-/** 读取一份带版本和校验的主备存档，返回读取、迁移、备份恢复或异常状态，供需要区分恢复情况的调用方使用。 */
-export function readDualSlot<T>(
+/** 读取已有主备槽，缺键返回 undefined。供没有默认值的归档使用，避免预查后再读盘。 */
+export function readStoredSlot<T>(
     backend: Pick<StorageBackend, 'getItem'>,
     prefix: string,
     key: PersistKey<T>,
-): PersistReadResult<T> {
+): PersistReadResult<T> | undefined {
     const paths = slotPaths(prefix, key.id);
     const rawPrimary = backend.getItem(paths.primary);
     if (rawPrimary !== null) {
@@ -213,7 +234,17 @@ export function readDualSlot<T>(
     if (rawPrimary !== null || rawBackup !== null) {
         return Object.freeze({ status: 'corrupted' });
     }
+    return undefined;
+}
 
+/** 读取一份带版本和校验的主备存档，只有两个槽都缺失时才采用默认值。 */
+export function readDualSlot<T>(
+    backend: Pick<StorageBackend, 'getItem'>,
+    prefix: string,
+    key: PersistKey<T>,
+): PersistReadResult<T> {
+    const stored = readStoredSlot(backend, prefix, key);
+    if (stored) return stored;
     const fallback = key.defaultValue();
     forgeInvariant(key.validate(fallback), 'FORGE_STORAGE_INVALID', `defaultValue() invalid for "${key.id}"`);
     return Object.freeze({
@@ -221,6 +252,17 @@ export function readDualSlot<T>(
         value: fallback,
         seq: 0,
     });
+}
+
+function validSlot<T>(key: PersistKey<T>, raw: string | null): string | null {
+    if (raw === null) return null;
+    try {
+        decodeEnvelope(key, raw);
+        return raw;
+    } catch (error) {
+        if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') throw error;
+        return null;
+    }
 }
 
 /** 按给定序号和键定义写入双槽存档，保留可用的上一份数据供恢复。 */
@@ -234,39 +276,18 @@ export function writeDualSlot<T>(
     const paths = slotPaths(prefix, key.id);
     const encoded = encodeEnvelope(key, value, nextSeq);
 
-    // Protect against overwriting future-version saves and inspect existing valid snapshots
     const rawPrimary = backend.getItem(paths.primary);
-    let validPreviousPrimary: string | null = null;
-    if (rawPrimary !== null) {
-        try {
-            decodeEnvelope(key, rawPrimary);
-            validPreviousPrimary = rawPrimary;
-        } catch (error) {
-            if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') {
-                throw error;
-            }
-        }
-    }
-
+    const validPreviousPrimary = validSlot(key, rawPrimary);
     const rawBackup = backend.getItem(paths.backup);
-    let validPreviousBackup: string | null = null;
-    if (rawBackup !== null) {
-        try {
-            decodeEnvelope(key, rawBackup);
-            validPreviousBackup = rawBackup;
-        } catch (error) {
-            if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') {
-                throw error;
-            }
-        }
-    }
+    // 事务主备槽通常完全相同。仅对不同的数据做第二次解析，仍拒绝覆盖任何较高版本。
+    const validPreviousBackup = rawBackup === rawPrimary ? validPreviousPrimary : validSlot(key, rawBackup);
 
     let stagedInitialBackup = false;
     try {
         if (validPreviousPrimary !== null) {
             // Preserve previous valid primary in @backup/ BEFORE mutating primary;
             // if primary write subsequently fails, both slots still resolve to `validPreviousPrimary`!
-            backend.setItem(paths.backup, validPreviousPrimary);
+            if (rawBackup !== validPreviousPrimary) backend.setItem(paths.backup, validPreviousPrimary);
             backend.setItem(paths.primary, encoded);
         } else if (validPreviousBackup !== null) {
             // Primary was damaged while @backup/ held the last valid snapshot; keep @backup/ intact and write primary!

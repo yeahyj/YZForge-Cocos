@@ -4,10 +4,41 @@ import ts from 'typescript';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { auditEagerImports } from './module-cycles.mjs';
 import { FEATURE_BUNDLE_DOMAINS, walkFiles, computeDirectoryBytes, readForgeProjectConfig } from './project-files.mjs';
-import { createSourceWorkspace, readProjectAliases } from './module-resolution.mjs';
+import { ccclassDecorators, createSourceWorkspace, readProjectAliases } from './module-resolution.mjs';
 import { auditBuildOutput } from './build-output-audit.mjs';
 export { readForgeProjectConfig } from './project-files.mjs';
 export { CHANNEL_BUDGET_PROFILES, auditBuildOutput } from './build-output-audit.mjs';
+
+// Reverse breadth-first search keeps one shortest static path per importer, even in cycles.
+function indexFeaturePaths(importsByFile, featureDomains) {
+    const incoming = new Map(),
+        next = new Map();
+    for (const [file, edges] of importsByFile) {
+        for (const edge of edges) {
+            if (edge.typeOnly || edge.dynamic) continue;
+            if (featureDomains.has(edge.targetDomain)) {
+                next.set(file, edge);
+                break;
+            }
+            if (!edge.target) continue;
+            const sources = incoming.get(edge.target) ?? [];
+            sources.push({ file, edge });
+            incoming.set(edge.target, sources);
+        }
+    }
+    for (const target of next.keys()) {
+        for (const { file, edge } of incoming.get(target) ?? []) if (!next.has(file)) next.set(file, edge);
+    }
+    return (edge) => {
+        if (edge.dynamic) return;
+        const path = [];
+        while (edge) {
+            path.push(edge.spec);
+            if (featureDomains.has(edge.targetDomain)) return path.join(' -> ');
+            edge = next.get(edge.target);
+        }
+    };
+}
 
 /**
  * Checks core purity, business bundle boundaries, import maps and delivery budgets.
@@ -19,7 +50,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     const channel = options.channel ?? projectCfg.channel ?? 'wechat';
     const budgetOverrides = { ...projectCfg.budgetOverrides, ...options.budgetOverrides };
 
-    const { tsconfigPath, importMap } = await readProjectAliases(root, diagnostics);
+    const { tsconfig, importMap } = await readProjectAliases(root, diagnostics);
     // 2. Coarse-grained code bundle physical check under assets/code/
     const codeRoot = resolve(root, 'assets/code');
     const layout = projectCfg.layout;
@@ -36,13 +67,49 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                 if (error.code !== 'ENOENT') throw error;
                 return {};
             }));
-    for (const [path, name] of Object.entries({ ...layout?.features, ...layout?.resourceBundles })) {
-        const directory = resolve(root, path);
-        const meta = await readFile(directory + '.meta', 'utf8')
-            .then(JSON.parse)
-            .catch((error) => {
-                if (error.code !== 'ENOENT') throw error;
-            });
+    const configured = new Map(
+        Object.entries({ ...layout?.features, ...layout?.resourceBundles }).map(([path, name]) => [
+            resolve(root, path),
+            name,
+        ]),
+    );
+    const assetsRoot = resolve(root, 'assets');
+    const directories = [];
+    const scripts = await walkFiles(assetsRoot, '.ts', directories);
+    for (const directory of new Set([...configured.keys(), ...directories])) {
+        const path = toPosixPath(relative(root, directory));
+        const file = directory + '.meta';
+        let meta;
+        try {
+            meta = JSON.parse(await readFile(file, 'utf8'));
+        } catch (error) {
+            if (error.code !== 'ENOENT') {
+                diagnostics.push(createDiagnostic('FORGE_BUNDLE_META_INVALID', error.message, { root, file }));
+                continue;
+            }
+        }
+        const name = configured.get(directory);
+        if (!name) {
+            const domain = toPosixPath(relative(codeRoot, directory));
+            if (!layout && featureDomains.has(domain)) {
+                if (meta && meta.userData?.isBundle !== true)
+                    diagnostics.push(
+                        createDiagnostic('FORGE_COARSE_BUNDLE_MISSING', 'Expected physical code bundle ' + path, {
+                            root,
+                            file,
+                        }),
+                    );
+            } else if (meta?.userData?.isBundle === true) {
+                diagnostics.push(
+                    createDiagnostic('FORGE_MICRO_BUNDLE_FORBIDDEN', 'Unexpected Asset Bundle ' + path, {
+                        root,
+                        file,
+                        hint: 'Only coarse feature and resource roots declared in forge.config.json may be bundles.',
+                    }),
+                );
+            }
+            continue;
+        }
         if (
             meta?.userData?.isBundle !== true ||
             meta.userData.bundleName !== name ||
@@ -91,46 +158,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         }
     }
 
-    for (const metaPath of await walkFiles(codeRoot, '.meta')) {
-        const relMeta = toPosixPath(relative(codeRoot, metaPath));
-        const segments = relMeta.split('/');
-        const depth = segments.length;
-        const metaJson = JSON.parse(await readFile(metaPath, 'utf8'));
-        if (depth === 1 && metaJson?.importer === 'directory') {
-            const domainName = relMeta.slice(0, -'.meta'.length);
-            if (featureDomains.has(domainName) && metaJson?.userData?.isBundle !== true) {
-                diagnostics.push(
-                    createDiagnostic(
-                        'FORGE_COARSE_BUNDLE_MISSING',
-                        `Coarse feature domain "assets/code/${domainName}" must be configured as a physical Cocos Code Bundle (isBundle: true)`,
-                        {
-                            root,
-                            file: metaPath,
-                            hint: `Configure assets/code/${domainName} as a Cocos Asset Bundle (e.g. bundleName: "forge-${domainName}-code", bundleConfigID: "forge-code").`,
-                        },
-                    ),
-                );
-            }
-        } else if (depth >= 2 && metaJson?.userData?.isBundle === true) {
-            diagnostics.push(
-                createDiagnostic(
-                    'FORGE_MICRO_BUNDLE_FORBIDDEN',
-                    `Vertical slice "${relMeta.slice(0, -5)}" must NOT be configured as an independent Cocos Asset Bundle`,
-                    {
-                        root,
-                        file: metaPath,
-                        hint: 'Only coarse domain roots (e.g. code/lobby, code/battle) may be code bundles; slices stay plain folders.',
-                    },
-                ),
-            );
-        }
-    }
-
-    const parsedTs = ts.parseJsonConfigFileContent(
-        ts.readConfigFile(tsconfigPath, ts.sys.readFile).config ?? {},
-        ts.sys,
-        root,
-    );
+    const parsedTs = ts.parseJsonConfigFileContent(tsconfig, ts.sys, root);
     const moduleCache = ts.createModuleResolutionCache(root, (name) => name, parsedTs.options);
     const resolveTarget = (containingFile, spec) => {
         const res = ts.resolveModuleName(spec, containingFile, parsedTs.options, ts.sys, moduleCache);
@@ -142,24 +170,35 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     const forgeRuntimeDir = forgeDir + 'runtime/';
     const kitsDir = forgeDir + 'kits/';
     const forgeContractsFile = forgeDir + 'contracts.ts';
-    const forgeIndexFile = forgeDir + 'index.ts';
     const sharedCodeDir = toPosixPath(resolve(root, 'assets/code/shared')) + '/';
     const bootRoot = resolve(root, layout?.boot ?? 'assets/boot');
     const bootCodeDir = toPosixPath(bootRoot) + '/';
 
+    // Resolve each edge once, then reuse it for direct boundaries, cycles and transitive purity.
     const importsByFile = new Map();
-    // Core and contracts are engine-free. The runtime must never depend on business code.
-    for (const file of await walkFiles(resolve(root, 'assets/forge'), '.ts')) {
+    const codeDomainPrefix = toPosixPath(codeRoot) + '/';
+    for (const file of scripts) {
         const norm = toPosixPath(file);
         const text = await workspace.text(file);
-        const edges = workspace.imports(file, text);
+        const edges = workspace.imports(file, text).map((edge) => {
+            const target = resolveTarget(file, edge.spec);
+            // Prefer resolved paths: an alias may point outside its apparent feature.
+            const targetDomain = target?.startsWith(codeDomainPrefix)
+                ? target.slice(codeDomainPrefix.length).split('/')[0]
+                : edge.spec.startsWith('@code/')
+                  ? edge.spec.split('/')[1]
+                  : undefined;
+            return { ...edge, target, targetDomain };
+        });
         importsByFile.set(norm, edges);
-
-        const isCoreOrContract = norm.startsWith(forgeCoreDir) || norm === forgeContractsFile;
-        const isKit = norm.startsWith(kitsDir);
+    }
+    const featurePath = indexFeaturePaths(importsByFile, featureDomains);
+    for (const [file, edges] of importsByFile) {
+        const isCoreOrContract = file.startsWith(forgeCoreDir) || file === forgeContractsFile;
+        const isKit = file.startsWith(kitsDir);
         if (isCoreOrContract || isKit) {
             for (const edge of edges) {
-                const target = resolveTarget(file, edge.spec);
+                const { target } = edge;
                 const forbidden =
                     edge.spec === 'cc' ||
                     edge.spec.startsWith('cc/') ||
@@ -188,9 +227,9 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
             continue;
         }
 
-        if (norm.startsWith(forgeRuntimeDir) || norm === forgeIndexFile) {
+        if (file.startsWith(forgeDir)) {
             for (const edge of edges) {
-                const target = resolveTarget(file, edge.spec);
+                const { target } = edge;
                 if (
                     edge.spec.startsWith('@code/') ||
                     (target?.startsWith(toPosixPath(resolve(root, 'assets')) + '/') && !target.startsWith(forgeDir))
@@ -204,30 +243,14 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                     );
                 }
             }
+            continue;
         }
-    }
-
-    const codeDomainPrefix = toPosixPath(codeRoot) + '/';
-    const businessFiles = [...(await walkFiles(codeRoot, '.ts')), ...(await walkFiles(bootRoot, '.ts'))];
-    for (const file of businessFiles) {
-        const norm = toPosixPath(file);
-        const relFromCode = norm.slice(codeDomainPrefix.length);
-        const ownerDomain = norm.startsWith(codeDomainPrefix) ? relFromCode.split('/')[0] : undefined;
-        const text = await workspace.text(file);
-        const edges = workspace.imports(file, text);
-        importsByFile.set(norm, edges);
-
+        const ownerDomain = file.startsWith(codeDomainPrefix)
+            ? file.slice(codeDomainPrefix.length).split('/')[0]
+            : undefined;
         for (const edge of edges) {
-            const target = resolveTarget(file, edge.spec);
-
-            // 4b. Cross-Bundle Reference Isolation (`lobby` <-> `battle`)
+            const { targetDomain } = edge;
             if (featureDomains.has(ownerDomain)) {
-                let targetDomain = null;
-                if (edge.spec.startsWith('@code/')) {
-                    targetDomain = edge.spec.slice('@code/'.length).split('/')[0];
-                } else if (target !== null && target.startsWith(codeDomainPrefix)) {
-                    targetDomain = target.slice(codeDomainPrefix.length).split('/')[0];
-                }
                 if (targetDomain && featureDomains.has(targetDomain) && targetDomain !== ownerDomain) {
                     diagnostics.push(
                         createDiagnostic(
@@ -244,21 +267,17 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                     );
                 }
             }
-        }
-
-        if (norm.startsWith(sharedCodeDir)) {
-            for (const edge of edges) {
-                if (edge.typeOnly) continue;
-                const target = resolveTarget(file, edge.spec);
-                const pullsFeatureImpl =
-                    (norm.startsWith(sharedCodeDir + 'contracts/') &&
-                        (edge.spec === 'cc' || edge.spec.startsWith('cc/'))) ||
-                    (target !== null && target.includes('/assets/code/') && !target.startsWith(sharedCodeDir));
-                if (pullsFeatureImpl) {
+            if (edge.typeOnly) continue;
+            if (file.startsWith(sharedCodeDir)) {
+                const path = featurePath(edge);
+                const engine =
+                    file.startsWith(sharedCodeDir + 'contracts/') &&
+                    (edge.spec === 'cc' || edge.spec.startsWith('cc/'));
+                if (engine || path) {
                     diagnostics.push(
                         createDiagnostic(
                             'FORGE_CONTRACT_VALUE_IMPORT',
-                            `Shared contract "${toPosixPath(relative(root, file))}" value-imports "${edge.spec}", which would pull feature code into main chunks`,
+                            `Shared contract "${toPosixPath(relative(root, file))}" value-imports "${path ?? edge.spec}" into main chunks`,
                             {
                                 root,
                                 file,
@@ -269,34 +288,22 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                         ),
                     );
                 }
-            }
-        }
-
-        if (norm.startsWith(bootCodeDir)) {
-            for (const edge of edges) {
-                if (edge.typeOnly) continue;
-                const target = resolveTarget(file, edge.spec);
-                const pullsFeatureBundle =
-                    (edge.spec.startsWith('@code/') && featureDomains.has(edge.spec.split('/')[1])) ||
-                    (target !== null &&
-                        target.includes('/assets/code/') &&
-                        !target.startsWith(sharedCodeDir) &&
-                        !target.startsWith(bootCodeDir));
-                if (pullsFeatureBundle) {
-                    diagnostics.push(
-                        createDiagnostic(
-                            'FORGE_BOOT_IMPORTS_FEATURE_BUNDLE',
-                            `Boot script "${toPosixPath(relative(root, file))}" imports feature bundle "${edge.spec}", pulling subpackage code into main bundle`,
-                            {
-                                root,
-                                file,
-                                line: edge.line,
-                                column: edge.column,
-                                hint: 'Import only @code/shared/contracts/* in boot/ and load feature bundles lazily via UIManager.registerBundleLoader.',
-                            },
-                        ),
-                    );
-                }
+            } else if (file.startsWith(bootCodeDir)) {
+                const path = featurePath(edge);
+                if (!path) continue;
+                diagnostics.push(
+                    createDiagnostic(
+                        'FORGE_BOOT_IMPORTS_FEATURE_BUNDLE',
+                        `Boot script "${toPosixPath(relative(root, file))}" imports feature bundle "${path}", pulling subpackage code into main bundle`,
+                        {
+                            root,
+                            file,
+                            line: edge.line,
+                            column: edge.column,
+                            hint: 'Import only @code/shared/contracts/* in boot/ and load feature bundles lazily via UIManager.registerBundleLoader.',
+                        },
+                    ),
+                );
             }
         }
     }
@@ -325,7 +332,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
             );
     }
 
-    diagnostics.push(...auditEagerImports(root, importsByFile, resolveTarget));
+    diagnostics.push(...auditEagerImports(root, importsByFile));
 
     for (const file of importsByFile.keys()) {
         if (!file.startsWith(codeDomainPrefix) || !/(?:ViewModel|Store|Session)\.ts$/.test(file)) continue;
@@ -334,7 +341,7 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
             if (visited.has(current)) return;
             visited.add(current);
             for (const edge of importsByFile.get(current) ?? []) {
-                const target = resolveTarget(current, edge.spec);
+                const { target } = edge;
                 if (
                     edge.spec === 'cc' ||
                     edge.spec.startsWith('cc/') ||
@@ -360,74 +367,51 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     }
 
     // 6. Cocos Creator 3.8 ESM import-map `.ts` extension & 1-Component-per-file checks
-    const forgeAndCodeFiles = [...(await walkFiles(resolve(root, 'assets/forge'), '.ts')), ...businessFiles];
-    for (const file of forgeAndCodeFiles) {
+    for (const file of scripts) {
         const text = await workspace.text(file);
         const sf = workspace.tree(file, text);
-        let ccclassCount = 0;
-        const countDecorators = (node) => {
-            if (ts.isDecorator(node)) {
-                const expr = node.expression;
-                if (
-                    (ts.isCallExpression(expr) &&
-                        ts.isIdentifier(expr.expression) &&
-                        expr.expression.text === 'ccclass') ||
-                    (ts.isIdentifier(expr) && expr.text === 'ccclass')
-                ) {
-                    ccclassCount++;
-                }
-            }
-            ts.forEachChild(node, countDecorators);
-        };
-        countDecorators(sf);
-        if (ccclassCount > 1) {
+        const decorators = ccclassDecorators(sf);
+        if (decorators.length > 1) {
+            const pos = sf.getLineAndCharacterOfPosition(decorators[1].getStart(sf));
             diagnostics.push(
                 createDiagnostic(
                     'FORGE_MULTIPLE_CCCLASS_IN_FILE',
-                    `Cocos Creator 3.8 allows at most one @ccclass Component per script (found ${ccclassCount})`,
+                    `Expected at most one @ccclass decorator per script (found ${decorators.length})`,
                     {
                         root,
                         file,
-                        hint: 'Split each @ccclass Component subclass into its own .ts script file.',
+                        line: pos.line + 1,
+                        column: pos.character + 1,
+                        hint:
+                            decorators[0].parent === decorators[1].parent
+                                ? 'Remove the duplicate @ccclass decorator from this class.'
+                                : 'Split each @ccclass Component subclass into its own .ts script file.',
                     },
                 ),
             );
         }
 
-        for (const edge of workspace.imports(file, text)) {
-            if (!edge.spec.startsWith('@')) continue;
-            const exactMapped = importMap[edge.spec];
-            if (typeof exactMapped === 'string') {
-                if (!/\.(?:[cm]?js|tsx?)$/i.test(exactMapped)) {
-                    diagnostics.push(
-                        createDiagnostic(
-                            'FORGE_IMPORT_MAP_EXTENSION_REQUIRED',
-                            `import-map.json target "${exactMapped}" for "${edge.spec}" must end with an explicit .ts/.js extension for Cocos 3.8 SystemJS`,
-                            { root, file, line: edge.line, column: edge.column },
-                        ),
-                    );
-                }
-                continue;
-            }
-            if (!edge.typeOnly && !/\.(?:[cm]?js|tsx?)$/i.test(edge.spec)) {
-                diagnostics.push(
-                    createDiagnostic(
-                        'FORGE_IMPORT_MAP_EXTENSION_REQUIRED',
-                        `Alias sub-path "${edge.spec}" uses directory mapping without a .ts extension; register an exact .ts entry in import-map.json for Cocos 3.8 ESM`,
-                        {
-                            root,
-                            file,
-                            line: edge.line,
-                            column: edge.column,
-                            hint: `Add "${edge.spec}" -> "./assets/...ts" to both import-map.json and tsconfig.json.`,
-                        },
-                    ),
-                );
-            }
+        for (const edge of importsByFile.get(toPosixPath(file))) {
+            if (edge.typeOnly || !edge.spec.startsWith('@')) continue;
+            const mapped = importMap[edge.spec] ?? edge.spec;
+            if (typeof mapped === 'string' && mapped.endsWith('.ts')) continue;
+            diagnostics.push(
+                createDiagnostic(
+                    'FORGE_IMPORT_MAP_EXTENSION_REQUIRED',
+                    `Alias "${edge.spec}" must resolve to an explicit .ts target for Cocos 3.8 SystemJS`,
+                    {
+                        root,
+                        file,
+                        line: edge.line,
+                        column: edge.column,
+                        hint: `Add "${edge.spec}" -> "./assets/...ts" to both import-map.json and tsconfig.json.`,
+                    },
+                ),
+            );
         }
     }
 
-    // 6. Inspect live Cocos Creator 3.8 packer-driver resolution maps when present on disk
+    // Inspect live Cocos Creator 3.8 packer-driver resolution maps when present on disk
     for (const targetName of ['editor', 'preview']) {
         const resMapPath = resolve(
             root,

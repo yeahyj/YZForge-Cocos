@@ -164,6 +164,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
                         cleanups[i]();
                     }
                     if (err !== undefined) {
+                        this.close();
                         reject(err);
                     } else {
                         resolve();
@@ -200,6 +201,7 @@ export class CutoutFocusController<TNode extends RuntimeNode = RuntimeNode> impl
             w.finish(new ForgeError('FORGE_GUIDE_TARGET_LOST', `Guide target lost: ${w.target.key}`));
             return;
         }
+        if (w.focused) return;
         w.elapsedMs += dtMs;
         const progress = w.durationMs > 0 ? Math.min(1, w.elapsedMs / w.durationMs) : 1;
         this.currentFrame = interpolateFocusFrame(w.from, w.goal, progress);

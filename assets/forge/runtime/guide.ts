@@ -144,7 +144,7 @@ export class GuideRunner {
             'Guide requires non-empty id, positive integer version, and at least one step',
         );
 
-        const steps = definition.steps.map((s) => ({ ...s }));
+        const steps = definition.steps.slice();
         const seenIds = new Set<string>();
         for (let i = 0; i < steps.length; i++) {
             const step = steps[i];
@@ -180,7 +180,7 @@ export class GuideRunner {
         );
 
         const guideScope = owner.child(`guide:${definition.id}`);
-        let stepInterrupted = false;
+        let timeoutError: ForgeError | undefined;
         let stopMode: 'cancelled' | 'skipped' | undefined;
         let state: 'running' | 'draining' | 'ended' = 'running';
         let currentStepId: string | undefined;
@@ -203,48 +203,51 @@ export class GuideRunner {
                     const step = steps[stepIndex];
                     currentStepId = step.id;
                     const stepScope = guideScope.child(`step:${step.id}`);
-                    let timedOut = false;
-
+                    let interrupt!: () => void;
+                    const interrupted = new Promise<void>((resolve) => {
+                        interrupt = resolve;
+                    });
+                    const detach = guideScope.onDispose(interrupt);
+                    // 步骤返回后可能仍有作用域托管的异步工作。整个收尾过程同样受超时与跳过控制。
                     const cancelDeadline = foregroundDeadline(
                         this.opts.clock,
                         step.timeoutMs ?? 30000,
                         () => {
-                            timedOut = true;
-                            stepInterrupted = true;
-                            if (!stepScope.disposed) {
+                            interrupt();
+                            // 同一轮时钟通知仍可能调用步骤监听，必须同步注销。
+                            let details;
+                            try {
                                 stepScope.dispose();
+                            } catch (cleanupError) {
+                                details = { cleanupError };
                             }
+                            timeoutError = new ForgeError(
+                                'FORGE_GUIDE_TIMEOUT',
+                                `Guide step timed out: ${step.id}`,
+                                details,
+                            );
                         },
-                        stepScope,
+                        guideScope,
                     );
-
-                    const interrupted = new Promise<void>((resolve) => stepScope.onDispose(resolve));
                     try {
-                        if (!stepScope.disposed)
-                            await Promise.race([interrupted, step.run({ stepId: step.id, scope: stepScope })]);
-                        if (timedOut && !guideScope.disposed) {
-                            throw new ForgeError('FORGE_GUIDE_TIMEOUT', `Guide step timed out: ${step.id}`);
-                        }
-                        if (guideScope.disposed) {
-                            break;
+                        try {
+                            if (!timeoutError && !stepScope.disposed)
+                                await Promise.race([interrupted, step.run({ stepId: step.id, scope: stepScope })]);
+                        } finally {
+                            state = 'draining';
+                            stepScope.dispose();
+                            if (!timeoutError && !guideScope.disposed)
+                                await Promise.race([interrupted, stepScope.whenSettled()]);
                         }
                     } catch (err) {
-                        if (timedOut && !guideScope.disposed) {
-                            throw new ForgeError('FORGE_GUIDE_TIMEOUT', `Guide step timed out: ${step.id}`);
-                        }
-                        if (guideScope.disposed && err instanceof ForgeError && err.code === 'FORGE_SCOPE_DISPOSED') {
+                        if (guideScope.disposed && err instanceof ForgeError && err.code === 'FORGE_SCOPE_DISPOSED')
                             break;
-                        }
                         throw err;
                     } finally {
                         cancelDeadline();
-                        state = 'draining';
-                        if (!stepScope.disposed) {
-                            stepScope.dispose();
-                        }
-                        if (!timedOut && !guideScope.disposed) await stepScope.whenSettled();
+                        detach();
                     }
-
+                    if (timeoutError && !guideScope.disposed) throw timeoutError;
                     if (guideScope.disposed) {
                         break;
                     }
@@ -272,7 +275,7 @@ export class GuideRunner {
                     if (!guideScope.disposed) {
                         guideScope.dispose();
                     }
-                    if (!stopMode && !owner.disposed && !stepInterrupted) await guideScope.whenSettled();
+                    if (!stopMode && !owner.disposed && !timeoutError) await guideScope.whenSettled();
                 } finally {
                     state = 'ended';
                     if (this.active === handle) {

@@ -3,8 +3,9 @@ import ts from 'typescript';
 import { createDiagnostic } from './diagnostics.mjs';
 import { createSourceWorkspace } from './module-resolution.mjs';
 import { compileViewBindings } from './view-bindings.mjs';
+import { indexViewDeclarations } from './view-declarations.mjs';
 
-function auditAuthoredAccess(root, file, tree) {
+function auditAuthoredAccess(root, file, tree, checker) {
     const diagnostics = [];
     const engineNamespaces = new Set();
     const report = (name) => {
@@ -21,33 +22,36 @@ function auditAuthoredAccess(root, file, tree) {
         if (!ts.isImportDeclaration(declaration) || declaration.moduleSpecifier.text !== 'cc') continue;
         const bindings = declaration.importClause?.namedBindings;
         if (!bindings) continue;
-        if (ts.isNamespaceImport(bindings)) engineNamespaces.add(bindings.name.text);
+        if (ts.isNamespaceImport(bindings)) engineNamespaces.add(checker.getSymbolAtLocation(bindings.name));
         else
             for (const imported of bindings.elements) {
                 if ((imported.propertyName ?? imported.name).text === 'find') report(imported.name);
             }
     }
     const methods = new Set(['getChildByName', 'getChildByPath', 'resolveBoundNode', 'resolveBoundComponent']);
-    function visit(node) {
-        const callee = ts.isCallExpression(node) ? node.expression : undefined;
-        const name =
-            callee &&
-            (ts.isPropertyAccessExpression(callee) ? callee.name : ts.isIdentifier(callee) ? callee : undefined);
-        if (name && methods.has(name.text)) report(name);
+    function checkMember(name, receiver) {
         if (
-            ts.isPropertyAccessExpression(node) &&
-            node.name.text === 'find' &&
-            ts.isIdentifier(node.expression) &&
-            engineNamespaces.has(node.expression.text)
+            methods.has(name.text) ||
+            (name.text === 'find' &&
+                receiver &&
+                ts.isIdentifier(receiver) &&
+                engineNamespaces.has(checker.getSymbolAtLocation(receiver)))
         )
-            report(node.name);
+            report(name);
+    }
+    function visit(node) {
+        if (ts.isPropertyAccessExpression(node)) checkMember(node.name, node.expression);
+        else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression))
+            checkMember(node.argumentExpression, node.expression);
+        else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent))
+            checkMember(node.propertyName ?? node.name, node.parent.parent.initializer);
+        else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && methods.has(node.expression.text))
+            report(node.expression);
         ts.forEachChild(node, visit);
     }
     visit(tree);
     return diagnostics;
 }
-
-import { indexViewDeclarations } from './view-declarations.mjs';
 
 export async function auditGameBindings(root, config, workspace = createSourceWorkspace(), layout) {
     const { diagnostics, views, components, summary, metrics } = await compileViewBindings(root, config, { workspace });
@@ -63,7 +67,7 @@ export async function auditGameBindings(root, config, workspace = createSourceWo
             if (targets.has(path)) continue;
             const file = resolve(root, path),
                 source = await workspace.text(file);
-            diagnostics.push(...auditAuthoredAccess(root, file, workspace.tree(file, source)));
+            diagnostics.push(...auditAuthoredAccess(root, file, workspace.tree(file, source), components.checker));
             const script = components.byFile.get(path),
                 view = views.get(path);
             if (view && (script.base !== view.className || script.baseFile !== resolve(root, view.target)))

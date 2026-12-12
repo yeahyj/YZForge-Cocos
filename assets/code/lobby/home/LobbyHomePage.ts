@@ -1,7 +1,7 @@
 import type { LobbyViewContext } from '../LobbyModuleEntry';
 import { watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePage } from '@forge/runtime/cocos-views';
-import { _decorator, Color, Sprite, view, type Node } from 'cc';
+import { _decorator, Color, Sprite, view, type Button, type Node } from 'cc';
 import type { RedDotEngineContract, UIManagerContract, ViewSessionHandle } from '@forge/contracts';
 import { computed, effect } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
@@ -85,6 +85,9 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
         effect(() => {
             this.lblGold.string = vm.goldText();
             this.lblDiamonds.string = vm.diamondsText();
+        }, session.scope);
+
+        effect(() => {
             this.lblPlay.string = vm.playCaption();
             this.lblStageHint.string = vm.stageHint();
 
@@ -99,13 +102,28 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
             }
         }, session.scope);
 
-        this.bindClick(this.btnShop, () => {
-            void ui.open(LobbyShopPopupKey, undefined, { owner: session.scope }).then((result) => {
-                if (result.status === 'failed' && !session.scope.disposed) toasts.show('商店加载失败，请重试');
+        // 准备分包期间窗口尚未挂载，重复点击不能再开一层商店或额外预留局号。
+        let navigating = false;
+        const bindNavigation = (button: Button, open: () => Promise<void>) => {
+            this.bindClick(button, () => {
+                if (navigating) return;
+                navigating = true;
+                void open()
+                    .catch((error: unknown) => {
+                        console.error('[Lobby] Navigation failed', error);
+                        if (!session.scope.disposed) toasts.show('页面打开失败，请重试');
+                    })
+                    .finally(() => {
+                        navigating = false;
+                    });
             });
+        };
+        bindNavigation(this.btnShop, async () => {
+            const result = await ui.open(LobbyShopPopupKey, undefined, { owner: session.scope });
+            if (result.status === 'failed' && !session.scope.disposed) toasts.show('商店加载失败，请重试');
         });
 
-        this.bindClick(this.btnPlay, () => {
+        bindNavigation(this.btnPlay, async () => {
             let stage: BattleStageParams;
             try {
                 stage = vm.startBattle();
@@ -114,16 +132,13 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
                 toasts.show('暂时无法分配局号，请检查存档后重试');
                 return;
             }
-            void ui.open(BattleStagePageKey, stage).then((result) => {
-                if (session.scope.disposed) return;
-                if (result.status === 'completed' && result.value.settlement === 'credited') {
-                    toasts.show(
-                        `果园丰收 ${result.value.harvestedFruit} 颗果实，获得 +${result.value.earnedGold} 金币！`,
-                    );
-                } else if (result.status === 'failed') {
-                    toasts.show('果园加载失败，请重试');
-                }
-            });
+            const result = await ui.open(BattleStagePageKey, stage, { owner: session.scope });
+            if (session.scope.disposed) return;
+            if (result.status === 'completed' && result.value.settlement === 'credited') {
+                toasts.show(`果园丰收 ${result.value.harvestedFruit} 颗果实，获得 +${result.value.earnedGold} 金币！`);
+            } else if (result.status === 'failed') {
+                toasts.show('果园加载失败，请重试');
+            }
         });
     }
 }
@@ -133,7 +148,7 @@ export const HomePage = definePage({
     key: LobbyHomePageKey,
     prefab: LobbyAssets.homePrefab,
     component: LobbyHomePage,
-    tests: ['tests/starter-slices.test.ts', 'tools/forge/preview-smoke.mjs'],
+    tests: ['tests/starter-slices.test.ts', 'tests/slice-reactivity.test.ts', 'tools/forge/preview-smoke.mjs'],
     cache: 'keepOne',
     tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems] },
     prepare({ account, ui, redDots, toasts }: LobbyViewContext, _params, tables) {

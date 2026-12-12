@@ -1,4 +1,4 @@
-import { forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors';
 import type { VirtualItemKey, VirtualListLayoutConfig } from '../contracts';
 /** 已填充默认值并完成验证的列表布局，供后续几何计算直接读取。 */
 interface NormalizedLayout<T> {
@@ -31,9 +31,13 @@ export function normalizeLayout<T>(cfg: VirtualListLayoutConfig<T>): NormalizedL
     const columns = cfg.columns ?? 1;
     const overscanRows = cfg.overscanRows ?? 1;
     forgeInvariant(Number.isInteger(columns) && columns >= 1, 'FORGE_VIRTUAL_LIST_LAYOUT', 'columns must be >= 1');
-    forgeInvariant(cfg.itemWidth > 0, 'FORGE_VIRTUAL_LIST_LAYOUT', 'itemWidth must be > 0');
     forgeInvariant(
-        typeof cfg.itemHeight === 'function' || cfg.itemHeight > 0,
+        Number.isFinite(cfg.itemWidth) && cfg.itemWidth > 0,
+        'FORGE_VIRTUAL_LIST_LAYOUT',
+        'itemWidth must be > 0',
+    );
+    forgeInvariant(
+        typeof cfg.itemHeight === 'function' || (Number.isFinite(cfg.itemHeight) && cfg.itemHeight > 0),
         'FORGE_VIRTUAL_LIST_LAYOUT',
         'itemHeight must be > 0 or a sizing function',
     );
@@ -41,6 +45,15 @@ export function normalizeLayout<T>(cfg: VirtualListLayoutConfig<T>): NormalizedL
         Number.isInteger(overscanRows) && overscanRows >= 0,
         'FORGE_VIRTUAL_LIST_LAYOUT',
         'overscanRows must be an integer >= 0',
+    );
+    forgeInvariant(
+        [cfg.spacingX, cfg.spacingY, cfg.paddingTop, cfg.paddingLeft, cfg.paddingBottom, cfg.paddingRight].every(
+            (n) => n === undefined || Number.isFinite(n),
+        ) &&
+            cfg.itemWidth + (cfg.spacingX ?? 0) > 0 &&
+            (typeof cfg.itemHeight === 'function' || cfg.itemHeight + (cfg.spacingY ?? 0) > 0),
+        'FORGE_VIRTUAL_LIST_LAYOUT',
+        'Spacing and padding must be finite and row steps must be positive',
     );
     return {
         direction: cfg.direction ?? 'vertical',
@@ -57,139 +70,158 @@ export function normalizeLayout<T>(cfg: VirtualListLayoutConfig<T>): NormalizedL
     };
 }
 
-/** 根据列表尺寸配置维护行偏移，支持从滚动位置定位可视行及局部更新行高。 */
+/** 固定尺寸用公式直接定位。变高列表用线段树，纵向存行高和，横向存各列总高度的最大值。 */
 export class VirtualListGeometry<T> {
-    /** 各行在主轴上的起始偏移。 */
-    rowOffsets = new Float64Array(0);
-    private rowExtents = new Float64Array(0);
-    private itemHeights = new Float64Array(0);
-    private crossOffsets = new Float64Array(0);
+    /** 主轴上的行数，横向列表中为列数。 */
+    rowCount = 0;
     /** 内容沿滚动主轴的总长度。 */
     contentExtent = 0;
     /** 内容沿垂直于滚动方向的总跨度。 */
     crossExtent = 0;
+
     private readonly horizontal: boolean;
+    private readonly startPad: number;
+    private readonly spacing: number;
+    private readonly fixedMain: number;
+    private itemHeights = new Float64Array(0);
+    private crossOffsets = new Float64Array(0);
+    private tree = new Float64Array(0);
+    private leaf = 1;
+
     /** 使用已校验的方向、列数及单元尺寸建立布局计算器。 */
     constructor(private readonly layout: NormalizedLayout<T>) {
         this.horizontal = layout.direction === 'horizontal';
+        this.startPad = this.horizontal ? layout.paddingLeft : layout.paddingTop;
+        this.spacing = this.horizontal ? layout.spacingX : layout.spacingY;
+        this.fixedMain = this.horizontal
+            ? layout.itemWidth
+            : typeof layout.itemHeight === 'number'
+              ? layout.itemHeight
+              : 0;
     }
-    /** 数据整体替换时重新测量全部记录及行偏移。 */
-    rebuild(items: readonly T[]): void {
-        const rowCount = Math.ceil(items.length / this.layout.columns);
-        this.rowOffsets = new Float64Array(rowCount);
-        this.rowExtents = new Float64Array(rowCount);
-        const height = this.layout.itemHeight;
-        const variable = typeof height === 'function';
-        this.itemHeights = new Float64Array(variable ? items.length : 0);
-        this.crossOffsets = new Float64Array(variable && this.horizontal ? items.length : 0);
-        const startPad = this.horizontal ? this.layout.paddingLeft : this.layout.paddingTop;
-        const endPad = this.horizontal ? this.layout.paddingRight : this.layout.paddingBottom;
-        const mainSpacing = this.horizontal ? this.layout.spacingX : this.layout.spacingY;
-        const crossStart = this.horizontal ? this.layout.paddingTop : this.layout.paddingLeft;
-        const crossEnd = this.horizontal ? this.layout.paddingBottom : this.layout.paddingRight;
-        const crossSpacing = this.horizontal ? this.layout.spacingY : this.layout.spacingX;
 
-        let cursor = startPad;
-        this.crossExtent = crossStart + crossEnd;
-        for (let r = 0; r < rowCount; r++) {
-            this.rowOffsets[r] = cursor;
-            let maxRowExtent = 0;
-            let across = crossStart;
-            const baseIdx = r * this.layout.columns;
-            const endCol = Math.min(items.length, baseIdx + this.layout.columns);
-            for (let idx = baseIdx; idx < endCol; idx++) {
-                const h = variable ? height(items[idx], idx) : height;
-                if (variable) {
-                    this.itemHeights[idx] = h;
-                    if (this.horizontal) this.crossOffsets[idx] = across;
-                }
-                maxRowExtent = Math.max(maxRowExtent, this.horizontal ? this.layout.itemWidth : h);
-                across += (this.horizontal ? h : this.layout.itemWidth) + crossSpacing;
-            }
-            this.crossExtent = Math.max(this.crossExtent, across - crossSpacing + crossEnd);
-            this.rowExtents[r] = maxRowExtent;
-            cursor += maxRowExtent + (r + 1 < rowCount ? mainSpacing : 0);
+    /** 只在整体替换数据时测量各项。调整视口无需重新测量。 */
+    rebuild(items: readonly T[]): void {
+        const {
+            columns,
+            itemWidth,
+            itemHeight,
+            paddingTop,
+            paddingLeft,
+            paddingRight,
+            paddingBottom,
+            spacingX,
+            spacingY,
+        } = this.layout;
+        const rows = (this.rowCount = Math.ceil(items.length / columns));
+        const across = Math.min(columns, items.length);
+        const widthCount = this.horizontal ? rows : across;
+        const width = paddingLeft + paddingRight + widthCount * itemWidth + Math.max(0, widthCount - 1) * spacingX;
+        if (this.horizontal) this.contentExtent = width;
+        else this.crossExtent = width;
+        if (typeof itemHeight === 'number') {
+            const heightCount = this.horizontal ? across : rows;
+            const height =
+                paddingTop + paddingBottom + heightCount * itemHeight + Math.max(0, heightCount - 1) * spacingY;
+            if (this.horizontal) this.crossExtent = height;
+            else this.contentExtent = height;
+            return;
         }
-        this.contentExtent = rowCount === 0 ? startPad + endPad : cursor + endPad;
+
+        this.leaf = 1;
+        while (this.leaf < rows) this.leaf *= 2;
+        this.tree = new Float64Array(this.leaf * 2);
+        this.itemHeights = new Float64Array(items.length);
+        if (this.horizontal) this.crossOffsets = new Float64Array(items.length);
+        for (let i = 0; i < items.length; i++)
+            this.itemHeights[i] = checkedHeight(itemHeight(items[i], i), i, spacingY);
+        for (let r = 0; r < rows; r++) this.tree[this.leaf + r] = this.measureRow(r);
+        for (let i = this.leaf - 1; i > 0; i--) this.combine(i);
+        this.syncHeight();
     }
-    /** 根据新数据重算指定项高度，返回几何尺寸是否发生变化。 */
+
+    private measureRow(row: number): number {
+        const { columns, paddingTop, spacingY } = this.layout;
+        const start = row * columns;
+        const end = Math.min(this.itemHeights.length, start + columns);
+        let height = 0;
+        for (let i = start; i < end; i++) {
+            if (this.horizontal) {
+                this.crossOffsets[i] = paddingTop + height;
+                height += this.itemHeights[i] + (i + 1 < end ? spacingY : 0);
+            } else height = Math.max(height, this.itemHeights[i]);
+        }
+        // 纵向每个叶子含行尾间距，便于按累计距离查找可见范围。
+        return this.horizontal ? height : height + spacingY;
+    }
+
+    private combine(i: number): void {
+        const a = this.tree[i * 2],
+            b = this.tree[i * 2 + 1];
+        this.tree[i] = this.horizontal ? Math.max(a, b) : a + b;
+    }
+
+    private syncHeight(): void {
+        const height = this.layout.paddingTop + this.tree[1] + this.layout.paddingBottom;
+        if (this.horizontal) this.crossExtent = height;
+        else this.contentExtent = height - (this.rowCount ? this.spacing : 0);
+    }
+
+    /** 只重算当前行及其到根的路径，无需搬移后续所有行的偏移。 */
     updateHeight(index: number, item: T): boolean {
         const measure = this.layout.itemHeight;
         if (typeof measure !== 'function') return false;
-        const height = measure(item, index);
-        const previous = this.itemHeights[index];
-        if (previous === height) return false;
+        const height = checkedHeight(measure(item, index), index, this.layout.spacingY);
+        if (height === this.itemHeights[index]) return false;
         this.itemHeights[index] = height;
         const row = Math.floor(index / this.layout.columns);
-        const end = Math.min(this.itemHeights.length, (row + 1) * this.layout.columns);
-        if (this.horizontal) {
-            const delta = height - previous;
-            for (let i = index + 1; i < end; i++) this.crossOffsets[i] += delta;
-            const edge = (i: number) => this.crossOffsets[i] + this.itemHeights[i] + this.layout.paddingBottom;
-            const extent = edge(end - 1);
-            if (extent >= this.crossExtent) this.crossExtent = extent;
-            else if (extent - delta >= this.crossExtent) {
-                this.crossExtent = this.layout.paddingTop + this.layout.paddingBottom;
-                for (let r = 0; r < this.rowOffsets.length; r++)
-                    this.crossExtent = Math.max(
-                        this.crossExtent,
-                        edge(Math.min((r + 1) * this.layout.columns, this.itemHeights.length) - 1),
-                    );
-            }
-        } else {
-            let maxHeight = 0;
-            for (let i = row * this.layout.columns; i < end; i++) maxHeight = Math.max(maxHeight, this.itemHeights[i]);
-            const delta = maxHeight - this.rowExtents[row];
-            if (delta) {
-                this.rowExtents[row] = maxHeight;
-                for (let i = row + 1; i < this.rowOffsets.length; i++) this.rowOffsets[i] += delta;
-                this.contentExtent += delta;
-            }
-        }
+        const leaf = this.leaf + row;
+        this.tree[leaf] = this.measureRow(row);
+        for (let i = leaf >> 1; i > 0; i >>= 1) this.combine(i);
+        this.syncHeight();
         return true;
     }
-    /** 查找起始滚动偏移所对应的第一行。 */
-    firstVisibleRow(offset: number): number {
-        const rowCount = this.rowOffsets.length;
-        if (rowCount === 0) return 0;
-        let lo = 0;
-        let hi = rowCount - 1;
-        let ans = rowCount - 1;
-        while (lo <= hi) {
-            const mid = (lo + hi) >>> 1;
-            if (this.rowOffsets[mid] + this.rowExtents[mid] >= offset) {
-                ans = mid;
-                hi = mid - 1;
-            } else {
-                lo = mid + 1;
+
+    private rowStart(row: number): number {
+        if (this.fixedMain) return this.startPad + row * (this.fixedMain + this.spacing);
+        let start = this.startPad;
+        for (let i = this.leaf + row; i > 1; i >>= 1) if (i & 1) start += this.tree[i - 1];
+        return start;
+    }
+
+    // 查找完全落在给定距离前的行数。首行保留与视口上沿相接的行，尾行包含与下沿相接的行。
+    private locate(distance: number, inclusive: boolean): number {
+        if (this.fixedMain) {
+            const rows = distance / (this.fixedMain + this.spacing);
+            return Math.max(0, Math.min(this.rowCount - 1, inclusive ? Math.floor(rows) : Math.ceil(rows) - 1));
+        }
+        let i = 1;
+        while (i < this.leaf) {
+            i *= 2;
+            const left = this.tree[i];
+            if (inclusive ? left <= distance : left < distance) {
+                distance -= left;
+                i++;
             }
         }
-        return ans;
+        return Math.min(this.rowCount - 1, i - this.leaf);
+    }
+
+    /** 查找起始滚动偏移所对应的第一行。 */
+    firstVisibleRow(offset: number): number {
+        return this.rowCount ? this.locate(offset - this.startPad + this.spacing, false) : 0;
     }
 
     /** 从指定起始行查找给定末端偏移覆盖的最后一行。 */
     lastVisibleRow(endOffset: number, startRow: number): number {
-        const rowCount = this.rowOffsets.length;
-        if (rowCount === 0) return -1;
-        let lo = startRow;
-        let hi = rowCount - 1;
-        let ans = startRow;
-        while (lo <= hi) {
-            const mid = (lo + hi) >>> 1;
-            if (this.rowOffsets[mid] <= endOffset) {
-                ans = mid;
-                lo = mid + 1;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        return ans;
+        return this.rowCount ? Math.max(startRow, this.locate(endOffset - this.startPad, true)) : -1;
     }
+
     /** 求指定数据项的位置及物理尺寸。 */
     itemRect(itemIndex: number) {
         const row = Math.floor(itemIndex / this.layout.columns);
         const col = itemIndex % this.layout.columns;
-        const main = this.rowOffsets[row];
+        const main = this.rowStart(row);
         const width = this.layout.itemWidth;
         const height =
             typeof this.layout.itemHeight === 'number' ? this.layout.itemHeight : this.itemHeights[itemIndex];
@@ -197,22 +229,19 @@ export class VirtualListGeometry<T> {
         const top = this.crossOffsets[itemIndex] ?? this.layout.paddingTop + col * (height + this.layout.spacingY);
         return { x, y: -(this.horizontal ? top : main), width, height };
     }
+
     /** 按起点、居中或终点对齐计算定位此项的滚动偏移。 */
     alignedOffset(index: number, viewportMain: number, align: 'start' | 'center' | 'end'): number {
-        const row = Math.floor(index / this.layout.columns);
-        const rowStart = this.rowOffsets[row];
-        const rowH =
-            this.horizontal || typeof this.layout.itemHeight === 'number'
-                ? this.rowExtents[row]
-                : this.itemHeights[index];
-        let targetOffset = rowStart;
-        if (align === 'center') {
-            targetOffset = rowStart - (viewportMain - rowH) / 2;
-        } else if (align === 'end') {
-            targetOffset = rowStart - (viewportMain - rowH);
-        }
-        return targetOffset;
+        const start = this.rowStart(Math.floor(index / this.layout.columns));
+        const gap = viewportMain - (this.fixedMain || this.itemHeights[index]);
+        return start - (align === 'center' ? gap / 2 : align === 'end' ? gap : 0);
     }
+}
+
+function checkedHeight(value: number, index: number, spacing: number): number {
+    if (!Number.isFinite(value) || value <= 0 || value + spacing <= 0)
+        throw new ForgeError('FORGE_VIRTUAL_LIST_LAYOUT', 'Invalid height at index ' + index);
+    return value;
 }
 
 /** 按当前数据顺序提取稳定键并检查重复，用于列表局部复用。 */
@@ -224,11 +253,8 @@ export function indexVirtualItems<T>(
     const seen = new Set<VirtualItemKey>();
     for (let i = 0; i < nextItems.length; i++) {
         const k = source.keyOf(nextItems[i], i);
-        forgeInvariant(
-            !seen.has(k),
-            'FORGE_VIRTUAL_LIST_DUPLICATE_KEY',
-            `Duplicate item key "${String(k)}" at index ${i}`,
-        );
+        if (seen.has(k))
+            throw new ForgeError('FORGE_VIRTUAL_LIST_DUPLICATE_KEY', `Duplicate item key "${String(k)}" at index ${i}`);
         seen.add(k);
         nextKeys[i] = k;
     }

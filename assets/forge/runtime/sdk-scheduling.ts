@@ -1,56 +1,134 @@
 import type { ScopeContract } from '../contracts';
-
-import { SdkError } from './sdk-contracts';
+import { ForgeError } from '../core/errors';
+import { createOperationController, type HttpAbortSignal } from './http';
+import { SdkError, type BannerHandle } from './sdk-contracts';
 import { scopeDisposedError } from './sdk-lifecycle';
 import type { ChannelSdkSession } from './channel-sdk-session';
 
-/** 通知已登记的适配器停止，等待全部响应后返回失败数。 */
-export function stopAdapters(sdk: ChannelSdkSession): Promise<number> {
-    if (sdk.stoppingPromise) return sdk.stoppingPromise;
-    const calls = [...sdk.adapters].reverse().map((adapter) => {
+/** 进入宿主前复核授权。等待加载时撤销授权或退出页面都必须中断展示。 */
+export function beginVideo<T>(
+    sdk: ChannelSdkSession,
+    play: (signal: HttpAbortSignal) => Promise<T>,
+    parent?: HttpAbortSignal,
+) {
+    const controller = createOperationController();
+    const detach = parent?.onAbort(controller.abort);
+    const privacy = sdk.privacy;
+    const unsubscribe = privacy?.status.subscribe(() => {
+        if (!privacy.consented) controller.abort(new ForgeError('FORGE_PRIVACY_BLOCKED', '广告授权已撤销'));
+    }, sdk.owner);
+    const request = Promise.resolve().then(async () => {
         try {
-            return Promise.resolve(adapter.stop?.());
-        } catch (err) {
-            return Promise.reject(err);
+            controller.signal.throwIfAborted();
+            privacy?.assertConsented('sdk.ads.video');
+            const result = await play(controller.signal);
+            controller.signal.throwIfAborted();
+            return result;
+        } finally {
+            unsubscribe?.();
+            detach?.();
+            controller.dispose();
         }
     });
-    sdk.stoppingPromise = Promise.allSettled(calls).then(
-        (results) => results.filter((r) => r.status === 'rejected').length,
-    );
-    return sdk.stoppingPromise;
+    return { request, abort: controller.abort };
 }
 
-/** 等待尚在宿主侧执行的异步操作全部完成。 */
-export async function waitPhysicalIdle(sdk: ChannelSdkSession): Promise<void> {
-    while (sdk.inFlightPhysical.size > 0) {
-        await Promise.allSettled(Array.from(sdk.inFlightPhysical));
+/** 由会话和挂载方共同拥有横幅。任一方结束都立即停止刷新并追踪宿主清理。 */
+export class SessionBanners {
+    private readonly mounted = new Set<{ refresh(): void; dispose(): Promise<void> }>();
+    private readonly cleaning = new Set<Promise<void>>();
+    private cleanupFailures = 0;
+    private detachPrivacy?: () => void;
+    constructor(private readonly sdk: ChannelSdkSession) {}
+
+    mount(placement: string, owner: ScopeContract): BannerHandle {
+        const sdk = this.sdk;
+        assertActiveScope(owner);
+        assertActiveScope(sdk.owner);
+        if (sdk.operations.phase !== 'ready') throw new SdkError('SDK_NOT_READY', 'SDK 尚未就绪');
+        sdk.privacy?.assertConsented('sdk.ads.banner');
+        if (!sdk.adapter.banner) throw unsupported('Banner');
+        const id = adUnitId(sdk, placement);
+        const native = sdk.adapter.banner(id);
+        let top: number | null = null;
+        let cleanup: Promise<void> | undefined;
+        let detach = () => {};
+        const entry = {
+            refresh: () =>
+                native.setBottomSpace(sdk.visible && !sdk.videoBusy && sdk.privacy?.consented !== false ? top : null),
+            dispose: () => {
+                if (cleanup) return cleanup;
+                this.mounted.delete(entry);
+                if (!this.mounted.size) {
+                    this.detachPrivacy?.();
+                    this.detachPrivacy = undefined;
+                }
+                detach();
+                cleanup = Promise.resolve().then(() => native.dispose());
+                this.cleaning.add(cleanup);
+                const done = () => {
+                    this.cleaning.delete(cleanup!);
+                };
+                void cleanup.then(done, () => {
+                    this.cleanupFailures++;
+                    done();
+                });
+                // dispose 会在微任务中执行，先撤掉本帧已经排队的展示。
+                if (top !== null) {
+                    try {
+                        native.setBottomSpace(null);
+                    } catch (error) {
+                        console.error('[Forge] Banner hide failed', error);
+                    }
+                }
+                return cleanup;
+            },
+        };
+        if (owner.disposed || sdk.owner.disposed || sdk.operations.isClosed) {
+            void entry.dispose();
+            throw scopeDisposedError(owner);
+        }
+        this.mounted.add(entry);
+        detach = owner.onDispose(() => {
+            void entry.dispose();
+        });
+        // 宿主在收到可用区域时才创建和展示广告。撤销授权时同步清空区域，阻止排队中的展示。
+        this.detachPrivacy ??= sdk.privacy?.status.subscribe(() => this.refresh(), sdk.owner);
+        return {
+            setBottomSpace: (value) => {
+                if (cleanup) return;
+                top = value !== null && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+                entry.refresh();
+            },
+            dispose: entry.dispose,
+        };
+    }
+
+    /** 全屏占用或前后台切换时重算可见性，坏掉的宿主横幅不应阻断全屏流程。 */
+    refresh(): void {
+        for (const entry of this.mounted) {
+            try {
+                entry.refresh();
+            } catch (error) {
+                void entry.dispose();
+                console.error('[Forge] Banner refresh failed', error);
+            }
+        }
+    }
+
+    async close(): Promise<number> {
+        for (const entry of this.mounted) void entry.dispose();
+        await Promise.allSettled(this.cleaning);
+        return this.cleanupFailures;
     }
 }
 
-/** 跟踪底层 Promise 的实际结束，并将等待关系登记到会话作用域。 */
-export function trackPhysical<T>(sdk: ChannelSdkSession, promise: Promise<T>, label: string): Promise<T> {
-    const barrier = promise.then(
-        () => undefined,
-        () => undefined,
-    );
-    sdk.inFlightPhysical.add(barrier);
-    void barrier.finally(() => {
-        sdk.inFlightPhysical.delete(barrier);
-    });
-    void sdk.owner.guardAsync(barrier, undefined, label).catch(() => {});
-    return promise;
-}
-
-/** 解除当前会话的前台与后台订阅。 */
-export function clearListeners(sdk: ChannelSdkSession): void {
-    for (const sub of [...Array.from(sdk.showListeners), ...Array.from(sdk.hideListeners)]) {
-        sub.remove();
-    }
-}
-
-/** 根据全屏占用和前后台状态重算各已挂载横幅的显示。 */
-export function refreshBanners(sdk: ChannelSdkSession): void {
-    for (const banner of sdk.banners) banner.refresh();
+/** 只允许配置显式声明的广告位。 */
+export function adUnitId(sdk: ChannelSdkSession, placement: string): string {
+    const ads = sdk.config.sdk.ads;
+    if (!Object.prototype.hasOwnProperty.call(ads, placement) || !ads[placement])
+        throw new SdkError('SDK_NOT_CONFIGURED', '广告位未配置：' + placement);
+    return ads[placement];
 }
 
 /** 为当前渠道缺失的能力生成含功能名的结构化错误。 */

@@ -137,7 +137,8 @@ export class NodePool<TNode extends RuntimeNode = RuntimeNode> implements Dispos
     private readonly nextFrame: () => Promise<void>;
     private readonly detachLowMemory: (() => void) | null = null;
     private warmupAbortScope: Scope | null = null;
-    private readonly detachOwners = new Map<TNode, () => void>();
+    /** 每次借出有独立的解绑函数，旧 Scope 的销毁快照不能收回新租约。 */
+    private readonly borrowed = new WeakMap<TNode, (() => void) | undefined>();
     private totalCreated = 0;
     private disposed = false;
 
@@ -189,39 +190,42 @@ export class NodePool<TNode extends RuntimeNode = RuntimeNode> implements Dispos
             node = this.factory();
             this.totalCreated++;
         }
-        this.host.setActive(node, true);
-        this.options.onPrepareReuse?.(node);
-        if (owner) {
+        try {
+            this.host.setActive(node, true);
+            this.options.onPrepareReuse?.(node);
             const borrowed = node;
-            this.detachOwners.set(
-                node,
-                owner.onDispose(() => this.release(borrowed)),
-            );
+            const detach = owner?.onDispose(() => {
+                if (this.borrowed.get(borrowed) === detach) this.release(borrowed);
+            });
+            this.borrowed.set(node, detach);
+            return node;
+        } catch (error) {
+            if (!this.host.isDestroyed(node)) this.host.destroyNode(node);
+            throw error;
         }
-        return node;
     }
 
     /** 归还借出的节点，按容量决定停放或销毁。 */
     release(node: TNode): void {
-        this.detachOwners.get(node)?.();
-        this.detachOwners.delete(node);
-        if (this.freeList.includes(node)) return;
-        if (this.disposed || this.host.isDestroyed(node)) {
-            if (!this.host.isDestroyed(node)) {
-                this.host.destroyNode(node);
-            }
-            return;
-        }
-        this.host.removeFromParent(node);
-        this.host.setActive(node, false);
-        this.options.onParkNode?.(node);
-        if (this.freeList.length >= this.maxCapacity) {
+        if (!this.borrowed.has(node)) return;
+        this.borrowed.get(node)?.();
+        this.borrowed.delete(node);
+        if (this.host.isDestroyed(node)) return;
+        if (this.disposed) {
             this.host.destroyNode(node);
             return;
         }
-        if (!this.freeList.includes(node)) {
-            this.freeList.push(node);
+        try {
+            this.host.removeFromParent(node);
+            this.host.setActive(node, false);
+            this.options.onParkNode?.(node);
+        } catch (error) {
+            if (!this.host.isDestroyed(node)) this.host.destroyNode(node);
+            throw error;
         }
+        if (this.host.isDestroyed(node)) return;
+        if (this.disposed || this.freeList.length >= this.maxCapacity) this.host.destroyNode(node);
+        else this.freeList.push(node);
     }
 
     /** 按给定目标数量和每帧预算预建空闲节点。 */
@@ -246,7 +250,16 @@ export class NodePool<TNode extends RuntimeNode = RuntimeNode> implements Dispos
                     if (this.disposed || localWarmupScope.disposed || owner?.disposed) break;
                     const node = this.factory();
                     this.totalCreated++;
-                    this.host.setActive(node, false);
+                    try {
+                        this.host.setActive(node, false);
+                    } catch (error) {
+                        if (!this.host.isDestroyed(node)) this.host.destroyNode(node);
+                        throw error;
+                    }
+                    if (localWarmupScope.disposed) {
+                        this.host.destroyNode(node);
+                        break;
+                    }
                     this.freeList.push(node);
                     createdInWarmup++;
                 }
@@ -277,11 +290,15 @@ export class NodePool<TNode extends RuntimeNode = RuntimeNode> implements Dispos
     clear(): number {
         const count = this.freeList.length;
         const nodes = this.freeList.splice(0, count);
-        for (let i = 0; i < nodes.length; i++) {
-            if (!this.host.isDestroyed(nodes[i])) {
-                this.host.destroyNode(nodes[i]);
+        const failures: unknown[] = [];
+        for (const node of nodes) {
+            try {
+                if (!this.host.isDestroyed(node)) this.host.destroyNode(node);
+            } catch (error) {
+                failures.push(error);
             }
         }
+        forgeInvariant(!failures.length, 'FORGE_NODE_POOL_CLEAR_FAILED', 'Node destruction failed', { failures });
         return count;
     }
 

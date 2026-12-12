@@ -101,7 +101,7 @@ export async function compileViewBindings(root, config, { write = false, workspa
         report('FORGE_BINDING_CONFIG', 'Configure gameBindings with scripts and assets globs');
         return result;
     }
-    const components = await readViewComponents(root, config.scripts, workspace);
+    const components = await readViewComponents(root, config.scripts, workspace, report);
     result.components = components;
     const assets = await readPrefabTrees(root, config.assets, report);
     if (!components.authored.size || !assets.length)

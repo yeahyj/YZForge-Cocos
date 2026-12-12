@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createCliReport, createDiagnostic } from './diagnostics.mjs';
 import { formatWithPrettier } from './format.mjs';
@@ -74,11 +74,12 @@ export async function scaffoldView(root, project, id) {
     );
     const audit = await auditGameBindings(root, project.gameBindings, undefined, project.layout);
     const view = audit.declarations.get(id);
-    if (!view?.prefab || !view.registeredName || !view.binding)
+    if (!view?.prefab || !view.className || !view.registeredName || !view.binding)
         return fail('Declare the view, its Prefab key and its decorated component before scaffolding ' + id);
     const bundles = Object.keys(project.layout.resourceBundles);
     if (
         !bundles.some((dir) => view.prefab.startsWith(dir + '/')) ||
+        view.prefab.includes('\\') ||
         view.prefab.split('/').some((p) => !p || p === '..' || p === '.')
     )
         return fail('Invalid prefab destination');
@@ -94,7 +95,7 @@ export async function scaffoldView(root, project, id) {
         return fail('Existing Prefab root does not match ' + view.registeredName);
     if (!existing) {
         if (!existsSync(resolve(root, view.binding))) {
-            const className = basename(view.binding, '.ts');
+            const className = view.className + 'Binding';
             const source = await formatWithPrettier(
                 renderViewBinding({ className, fields: [] }),
                 resolve(root, view.binding),

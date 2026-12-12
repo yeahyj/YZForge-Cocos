@@ -4,12 +4,49 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { extractImports } from '../tools/forge/module-resolution.mjs';
-import { prefabTree } from '../tools/forge/prefab-graph.mjs';
+import { prefabTree, selectPrefabNode } from '../tools/forge/prefab-graph.mjs';
 import { discoverViews } from '../tools/forge/prefab-bindings.mjs';
 import { readViewComponents } from '../tools/forge/view-components.mjs';
 import { createSourceWorkspace } from '../tools/forge/module-resolution.mjs';
 import { reconcileOutputs, writeOutputManifest } from '../tools/forge/luban-outputs.mjs';
 import { createGeneratedAssets } from '../tools/forge/generated-assets.mjs';
+
+test('checks a wide prefab in one sibling scan and keeps ambiguous and missing paths distinct', () => {
+    let reads = 0;
+    const children = Array.from({ length: 1000 }, (_, i) => ({
+        get name() {
+            reads++;
+            return 'node_' + i;
+        },
+    }));
+    const root = { children: [...children, { name: 'Repeated' }, { name: 'Repeated' }] };
+    const indexes = new Map();
+    for (let i = 0; i < children.length; i++)
+        assert.equal(selectPrefabNode(root, 'node_' + i, indexes).node, children[i]);
+    assert.match(selectPrefabNode(root, 'Repeated', indexes).problem ?? '', /ambiguous sibling/);
+    assert.match(selectPrefabNode(root, 'Absent', indexes).problem ?? '', /missing node/);
+    assert.equal(reads, children.length);
+});
+
+test('does not treat an editor-side AssetDB rejection as a successful batch', async () => {
+    const files = [{ relPosix: 'assets/code/Source.ts', kind: 'typescript', content: 'export {};\n' }];
+    await assert.rejects(
+        createGeneratedAssets('mock', files, () => ({
+            async call(tool: string) {
+                if (tool === 'execute_javascript') return { data: { ok: false, error: { message: 'AssetDB denied' } } };
+            },
+        })),
+        /AssetDB denied/,
+    );
+});
+
+test('rejects a repeated serialized child before expanding a cyclic node graph', async () => {
+    const root = { __id__: 1 };
+    await assert.rejects(
+        prefabTree([{ data: root }, { _name: 'Loop', _children: [root] }], () => undefined),
+        /cyclic node.*Loop/,
+    );
+});
 
 test('preserves AssetDB UUIDs when a later creation batch fails', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'forge-generated-'));
@@ -204,6 +241,7 @@ test('validates inherited prefab roles and resolves reference overrides in each 
         instance('right'),
     ];
     assert.deepEqual(await validate(makePair(2, panelId)), []);
+    assert.ok((await validate(makePair(2, 'missing-node'))).some((d) => d.message.includes('forgePanel')));
     assert.ok((await validate(makePair(3, panelId))).some((d) => d.message.includes('forgePanel')));
     assert.ok((await validate(makePair(2, rootId))).some((d) => d.message.includes('mask host')));
 });

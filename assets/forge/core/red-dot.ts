@@ -35,8 +35,8 @@ interface RedDotSlot {
     readonly leafSignal: Signal<number>;
     /** 驱动当前有效状态刷新的信号。 */
     readonly activeFlag: Signal<boolean>;
-    /** 该汇总节点依赖的子节点键。 */
-    childIds: readonly string[];
+    /** 登记时解析一次的子节点，汇总时不再逐个查表。 */
+    children: readonly RedDotSlot[];
     /** 将子计数合并成父计数的同步函数。 */
     aggregator: RedDotAggregateMode | RedDotComputeFn;
     /** 发布最终计数的派生信号。 */
@@ -83,7 +83,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             kind: 'unconfigured',
             leafSignal,
             activeFlag,
-            childIds: [],
+            children: [],
             aggregator: 'sum',
             computedOut: computed<number>(() => {
                 if (!createdSlot.activeFlag()) {
@@ -94,28 +94,21 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
                     return createdSlot.leafSignal();
                 }
                 if (createdSlot.kind === 'group') {
-                    const counts = createdSlot.childIds.map((cid) => this.ensureSlot(cid).computedOut());
                     const agg = createdSlot.aggregator;
                     if (typeof agg === 'function') {
+                        const counts = createdSlot.children.map((child) => child.computedOut());
                         const val = assertSyncValue(agg(counts), 'RedDot compute');
                         return normalizeCount(val);
                     }
-                    if (agg === 'any') {
-                        return counts.some((c) => c > 0) ? 1 : 0;
+                    let total = 0;
+                    for (const child of createdSlot.children) {
+                        const count = child.computedOut();
+                        if (agg === 'any') {
+                            if (count > 0) return 1;
+                        } else if (agg === 'max') total = Math.max(total, count);
+                        else total = Math.min(Number.MAX_SAFE_INTEGER, total + count);
                     }
-                    if (agg === 'max') {
-                        let m = 0;
-                        for (let i = 0; i < counts.length; i++) {
-                            if (counts[i] > m) m = counts[i];
-                        }
-                        return m;
-                    }
-                    // Default `'sum'` with safe integer saturation
-                    let sum = 0;
-                    for (let i = 0; i < counts.length; i++) {
-                        sum = Math.min(Number.MAX_SAFE_INTEGER, sum + counts[i]);
-                    }
-                    return sum;
+                    return total;
                 }
                 return 0;
             }),
@@ -126,16 +119,12 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         return createdSlot;
     }
 
-    private hasPath(startId: string, targetId: string, visited = new Set<string>()): boolean {
-        if (startId === targetId) return true;
-        if (visited.has(startId)) return false;
-        visited.add(startId);
-        const slot = this.slots.get(startId);
-        if (!slot || slot.kind !== 'group') return false;
-        for (let i = 0; i < slot.childIds.length; i++) {
-            if (this.hasPath(slot.childIds[i], targetId, visited)) {
-                return true;
-            }
+    private hasPath(start: RedDotSlot, target: RedDotSlot, visited: Set<RedDotSlot>): boolean {
+        if (start === target) return true;
+        if (visited.has(start)) return false;
+        visited.add(start);
+        for (const child of start.children) {
+            if (this.hasPath(child, target, visited)) return true;
         }
         return false;
     }
@@ -162,7 +151,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             slot.detachRegistration = null;
             slot.kind = 'unconfigured';
             slot.source = undefined;
-            slot.childIds = [];
+            slot.children = [];
             slot.aggregator = 'sum';
             slot.leafSignal.set(0);
             slot.activeFlag.set(false);
@@ -226,20 +215,19 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         }
 
         const slot = this.assertAvailableForRegistration(key, owner);
-        const childIds = Array.from(new Set(children.map((c) => c.id)));
-        for (let i = 0; i < childIds.length; i++) {
-            const cid = childIds[i];
+        const childSlots = Array.from(new Set(children.map((c) => c.id)), (id) => this.ensureSlot(id));
+        const visited = new Set<RedDotSlot>();
+        for (const child of childSlots) {
             forgeInvariant(
-                !this.hasPath(cid, key.id),
+                !this.hasPath(child, slot, visited),
                 'FORGE_REDDOT_CYCLE',
-                `Cycle detected in RedDot DAG when linking "${key.id}" -> "${cid}"`,
+                `Cycle detected in RedDot DAG when linking "${key.id}" -> "${child.id}"`,
             );
-            this.ensureSlot(cid);
         }
 
         return this.registerSlot(slot, owner, () => {
             slot.kind = 'group';
-            slot.childIds = childIds;
+            slot.children = childSlots;
             slot.aggregator = mode;
         });
     }
@@ -265,6 +253,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
 
     /** 取得红点计数的只读信号，适合 ViewModel 订阅。 */
     signalOf(key: RedDotKey): ReadonlySignal<number> {
+        forgeInvariant(!this.disposed, 'FORGE_REDDOT_DISPOSED', 'RedDotEngine is disposed');
         return this.ensureSlot(key.id).computedOut;
     }
 
@@ -327,12 +316,16 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
-        this.rootScope.dispose();
-        for (const slot of this.slots.values()) {
-            slot.detachRegistration?.();
-            slot.detachRegistration = null;
-            slot.kind = 'unconfigured';
-        }
-        this.slots.clear();
+        batch(() => {
+            try {
+                this.rootScope.dispose();
+            } finally {
+                // 业务 Scope 可能比红点引擎长寿。外部持有的信号也必须断开来源并归零。
+                for (const slot of this.slots.values()) {
+                    if (slot.kind !== 'unconfigured') this.resetSlot(slot);
+                }
+                this.slots.clear();
+            }
+        });
     }
 }

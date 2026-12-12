@@ -1,5 +1,6 @@
 import type { ClockDriver, ReadonlySignal, ScopeContract, SecondTickerContract } from '../contracts';
 import { ForgeError, forgeInvariant } from './errors';
+import { ScopedListeners } from './scope';
 import { batch, signal } from './signals';
 export { CalendarClock } from './calendar-clock';
 export { type FixedStepClockOptions, FixedStepClock } from './simulation-clock';
@@ -11,7 +12,7 @@ export { type FixedStepClockOptions, FixedStepClock } from './simulation-clock';
 export class SystemClockDriver implements ClockDriver {
     private hidden = false;
     private generation = 0;
-    private readonly listeners: Array<() => void> = [];
+    private readonly listeners = new ScopedListeners<[]>();
     private readonly readMonotonic: () => number;
     private readonly readDeviceNow: () => number;
 
@@ -79,19 +80,12 @@ export class SystemClockDriver implements ClockDriver {
         if (!hidden && !this.continuesInBackground) {
             this.generation++;
         }
-        const snapshot = this.listeners.slice();
-        for (let i = 0; i < snapshot.length; i++) {
-            snapshot[i]();
-        }
+        this.listeners.emit();
     }
 
     /** 订阅前后台或时钟世代变化，返回解绑函数。 */
     onStateChange(callback: () => void): () => void {
-        this.listeners.push(callback);
-        return () => {
-            const idx = this.listeners.indexOf(callback);
-            if (idx >= 0) this.listeners.splice(idx, 1);
-        };
+        return this.listeners.subscribe(callback);
     }
 }
 
@@ -161,6 +155,7 @@ export function foregroundDeadline(
 
 /** 返回一个读取累计前台耗时的函数，单位毫秒。scope 释放后读数固定为最后值。 */
 export function createStopwatch(clock: ClockDriver, scope: ScopeContract): () => number {
+    forgeInvariant(!scope.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot create a stopwatch on a disposed Scope');
     let elapsed = 0;
     let lastMono = clock.monotonicMs();
     let lastEpoch = clock.epoch;
@@ -193,10 +188,7 @@ export function createStopwatch(clock: ClockDriver, scope: ScopeContract): () =>
 /** 为多个倒计时共享一个整秒唤醒源。使用 subscribe 订阅，回到前台时按实际时钟对齐。 */
 export class SecondTicker implements SecondTickerContract {
     private readonly secondSig;
-    private readonly subscribers: Array<{
-        scope: ScopeContract;
-        callback: (nowMs: number, wholeSecond: number) => void;
-    }> = [];
+    private readonly subscribers = new ScopedListeners<[number, number]>(() => this.clearWake());
     private stopWake: (() => void) | null = null;
     private readonly stopState: () => void;
     private disposed = false;
@@ -211,50 +203,39 @@ export class SecondTicker implements SecondTickerContract {
             if (this.disposed) return;
             if (this.clock.background) {
                 this.clearWake();
-            } else if (this.subscribers.length > 0) {
+            } else if (this.subscribers.size > 0) {
                 this.broadcastAndRearm();
             }
         });
     }
 
-    /** 当前 UTC 毫秒数除以 1000 后向下取整的信号。 */
+    /** 最近一次广播的 UTC 整秒数。只有通过 ticker.subscribe 登记回调才会启动整秒唤醒。 */
     get second(): ReadonlySignal<number> {
         return this.secondSig;
     }
 
     /** 当前订阅该定时器的回调数量。 */
     get subscriberCount(): number {
-        return this.subscribers.length;
+        return this.subscribers.size;
     }
 
     /** 按整秒回调当前毫秒时间和整秒数。订阅随 scope 解绑，后台或没有订阅者时停止唤醒。 */
     subscribe(callback: (nowMs: number, wholeSecond: number) => void, scope: ScopeContract): () => void {
         forgeInvariant(!this.disposed, 'FORGE_TICKER_DISPOSED', 'SecondTicker is disposed');
         forgeInvariant(!scope.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot subscribe SecondTicker on disposed Scope');
-        const entry = { scope, callback };
-        const wasEmpty = this.subscribers.length === 0;
-        this.subscribers.push(entry);
-
+        const wasEmpty = !this.subscribers.size;
+        const detach = this.subscribers.subscribe(callback, scope);
         if (wasEmpty && !this.clock.background) {
-            const now = this.readNowMs();
-            this.secondSig.set(Math.floor(now / 1000));
-            this.armNextWholeSecond(now);
+            try {
+                const now = this.readNowMs();
+                this.secondSig.set(Math.floor(now / 1000));
+                this.armNextWholeSecond(now);
+            } catch (error) {
+                detach();
+                throw error;
+            }
         }
-
-        const detach = () => {
-            const idx = this.subscribers.indexOf(entry);
-            if (idx >= 0) {
-                this.subscribers.splice(idx, 1);
-            }
-            if (this.subscribers.length === 0) {
-                this.clearWake();
-            }
-        };
-        const unregister = scope.onDispose(detach);
-        return () => {
-            unregister();
-            detach();
-        };
+        return detach;
     }
 
     private clearWake(): void {
@@ -267,7 +248,7 @@ export class SecondTicker implements SecondTickerContract {
 
     private armNextWholeSecond(nowMs: number): void {
         this.clearWake();
-        if (this.disposed || this.clock.background || this.subscribers.length === 0) return;
+        if (this.disposed || this.clock.background || !this.subscribers.size) return;
         const remainder = ((nowMs % 1000) + 1000) % 1000;
         const waitMs = remainder === 0 ? 1000 : 1000 - remainder;
         this.stopWake = this.clock.wake(() => {
@@ -277,20 +258,17 @@ export class SecondTicker implements SecondTickerContract {
 
     private broadcastAndRearm(): void {
         this.clearWake();
-        if (this.disposed || this.clock.background || this.subscribers.length === 0) return;
+        if (this.disposed || this.clock.background || !this.subscribers.size) return;
         const nowMs = this.readNowMs();
         const wholeSecond = Math.floor(nowMs / 1000);
-        batch(() => {
-            this.secondSig.set(wholeSecond);
-            const snapshot = this.subscribers.slice();
-            for (let i = 0; i < snapshot.length; i++) {
-                const sub = snapshot[i];
-                if (!sub.scope.disposed) {
-                    sub.callback(nowMs, wholeSecond);
-                }
-            }
-        });
-        this.armNextWholeSecond(this.readNowMs());
+        try {
+            batch(() => {
+                this.secondSig.set(wholeSecond);
+                this.subscribers.emit(nowMs, wholeSecond);
+            });
+        } finally {
+            this.armNextWholeSecond(this.readNowMs());
+        }
     }
 
     /** 停止唤醒并移除所有订阅。 */
@@ -299,6 +277,6 @@ export class SecondTicker implements SecondTickerContract {
         this.disposed = true;
         this.clearWake();
         this.stopState();
-        this.subscribers.length = 0;
+        this.subscribers.clear();
     }
 }

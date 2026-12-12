@@ -404,3 +404,75 @@ it('retains dirty preferences and the same ledger when an owned preference flush
     old.dispose();
     assert.equal(TransactionalPersistStore.open(backend, 's:').get(countKey), 9);
 });
+
+it('keeps a damaged WAL intact and refuses to continue from a partially replayed save', () => {
+    const { disk, files } = memory();
+    writeDualSlot(disk, 's:', countKey, 7, 1);
+    files.set('s:@wal', '{"format":"forge-save-v1",');
+    const before = new Map(files);
+    assert.throws(() => TransactionalPersistStore.open(disk, 's:'), { code: 'FORGE_STORAGE_CORRUPT' });
+    assert.throws(() => new PersistStore('s:', disk), { code: 'FORGE_STORAGE_CORRUPT' });
+    assert.deepEqual(files, before);
+});
+
+it('replays a compact journal into both replicas after a restart, including deletes and encoded keys', () => {
+    const { disk, files } = memory();
+    let wal = '';
+    const backend = {
+        ...disk,
+        setItem(key: string, value: string) {
+            if (key.endsWith('@wal')) wal = value;
+            disk.setItem(key, value);
+        },
+    };
+    const nested = { ...countKey, id: 'a/b%2F:中文' };
+    writeDualSlot(disk, 's:', countKey, 9, 1);
+    const before = new Map(files);
+    const tx = TransactionalPersistStore.open(backend, 's:');
+    tx.transaction(() => {
+        tx.remove(countKey);
+        tx.set(nested, 21);
+    });
+    assert.equal(JSON.parse(JSON.parse(wal).payload).length, 2);
+    const expected = new Map(files);
+    files.clear();
+    for (const [slot, value] of before) files.set(slot, value);
+    files.set('s:@wal', wal);
+    const fresh = TransactionalPersistStore.open({ ...disk }, 's:');
+    assert.deepEqual(files, expected);
+    assert.equal(fresh.read(countKey).status, 'defaulted');
+    files.delete('s:' + nested.id);
+    assert.deepEqual(fresh.read(nested), { status: 'recovered', value: 21, seq: 1 });
+});
+
+it('never returns a different schema from the pending queue or read cache', () => {
+    const { disk } = memory();
+    const store = new PersistStore('s:', disk, { scheduleEndOfFrame: () => {} });
+    const newer = { ...countKey, version: 2 };
+    store.set(newer, 3);
+    assert.equal(store.read(countKey).status, 'incompatible');
+    assert.throws(() => store.get(countKey), { code: 'FORGE_STORAGE_INCOMPATIBLE' });
+    assert.throws(() => store.set(countKey, 4), { code: 'FORGE_STORAGE_INCOMPATIBLE' });
+    assert.equal(store.flush().failures.length, 0);
+    assert.throws(() => store.get(countKey), { code: 'FORGE_STORAGE_INCOMPATIBLE' });
+    assert.equal(store.get(newer), 3);
+    assert.throws(() => writeDualSlot(disk, 's:', newer, 7, Number.MAX_SAFE_INTEGER + 1), {
+        code: 'FORGE_STORAGE_INVALID',
+    });
+    assert.equal(store.read(newer).status, 'loaded');
+});
+
+it('aborts the whole transaction even when an invalid nested callback is caught', () => {
+    const { disk, files } = memory();
+    const store = TransactionalPersistStore.open(disk, 's:');
+    assert.throws(
+        () =>
+            store.transaction(() => {
+                store.set(countKey, 5);
+                assert.throws(() => store.transaction(async () => 9), { code: 'FORGE_ASYNC_FORBIDDEN' });
+            }),
+        { code: 'FORGE_ASYNC_FORBIDDEN' },
+    );
+    assert.equal(files.size, 0);
+    assert.equal(store.get(countKey), 0);
+});

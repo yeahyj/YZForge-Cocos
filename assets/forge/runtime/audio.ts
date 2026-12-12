@@ -12,7 +12,7 @@ import type {
 } from '../contracts';
 import { forgeInvariant } from '../core/errors';
 import { Scope } from '../core/scope';
-import type { BackendVoiceHandle } from './audio-backend';
+import { disposeAudioResources, type BackendVoiceHandle } from './audio-backend';
 import type { ActiveBgmState, ActiveSfxInstance, AudioEngineOptions } from './audio-engine-options';
 export type {
     BackendVoiceHandle,
@@ -29,13 +29,9 @@ export type { AudioEngineOptions } from './audio-engine-options';
 /** 管理背景音乐、短音效和语音。调用 sfx 或 bgm 会立即返回票据，音频资源由引擎管理。 */
 export class AudioEngine implements AudioEngineContract {
     private readonly rootScope = new Scope('audio-engine');
-    private readonly volumes: Record<'master' | AudioChannelKind, number> = {
-        master: 1,
-        bgm: 1,
-        sfx: 1,
-        voice: 1,
-    };
+    private readonly volumes: Record<'master' | AudioChannelKind, number> = { master: 1, bgm: 1, sfx: 1, voice: 1 };
     private muted = false;
+    private volumeRefreshFailed = false;
     private disposed = false;
     private readonly defaultMergeWindowMs: number;
     private readonly defaultMaxConcurrency: number;
@@ -102,7 +98,10 @@ export class AudioEngine implements AudioEngineContract {
                     Math.max(prevTrigger.latestInstance.baseVolume, baseVolume) * 1.12,
                 );
                 prevTrigger.latestInstance.handle.setVolume(
-                    this.computeEffectiveVolume(channel, prevTrigger.latestInstance.baseVolume),
+                    this.computeEffectiveVolume(
+                        prevTrigger.latestInstance.channel,
+                        prevTrigger.latestInstance.baseVolume,
+                    ),
                 );
             }
             return Object.freeze({ status: 'merged', keyId: key.id, stop: () => {} });
@@ -110,7 +109,7 @@ export class AudioEngine implements AudioEngineContract {
 
         // 2. Per-SFX concurrency cap
         const keyBucket = this.activeSfxByKey.get(key.id);
-        if (keyBucket && keyBucket.size >= maxConcurrency) {
+        if ((keyBucket?.size ?? 0) >= maxConcurrency) {
             this.concurrencyDroppedCount++;
             return Object.freeze({ status: 'dropped-concurrency', keyId: key.id, stop: () => {} });
         }
@@ -123,22 +122,21 @@ export class AudioEngine implements AudioEngineContract {
         // 4. Cold Path: non-blocking background acquire bounded by `maxColdDelayMs` + `owner` Scope
         const maxColdDelayMs = options.maxColdDelayMs ?? this.defaultMaxColdDelayMs;
         const loadScope = (owner ?? this.rootScope).child(`sfx:${key.id}`);
-        let cancelled = false;
         let launchedTicket: AudioPlaybackTicket | null = null;
 
-        this.lastTriggerByKey.set(key.id, { atMs: nowMs, latestInstance: null });
+        const trigger = { atMs: nowMs, latestInstance: null };
+        this.lastTriggerByKey.set(key.id, trigger);
+        const detachEngine = owner ? this.rootScope.onDispose(() => loadScope.dispose()) : undefined;
+        loadScope.onDispose(() => {
+            detachEngine?.();
+            if (this.lastTriggerByKey.get(key.id) === trigger) this.lastTriggerByKey.delete(key.id);
+        });
 
         void this.opts.assets
             .acquire(key, loadScope)
             .then((lease) => {
                 const elapsedMs = this.opts.clock.monotonicMs() - nowMs;
-                if (
-                    cancelled ||
-                    this.disposed ||
-                    loadScope.disposed ||
-                    this.isSuspended() ||
-                    elapsedMs > maxColdDelayMs
-                ) {
+                if (this.disposed || loadScope.disposed || this.isSuspended() || elapsedMs > maxColdDelayMs) {
                     lease.release();
                     if (!loadScope.disposed) loadScope.dispose();
                     return;
@@ -170,7 +168,6 @@ export class AudioEngine implements AudioEngineContract {
             status: 'loading',
             keyId: key.id,
             stop: () => {
-                cancelled = true;
                 launchedTicket?.stop();
                 if (!loadScope.disposed) loadScope.dispose();
             },
@@ -202,7 +199,7 @@ export class AudioEngine implements AudioEngineContract {
                 }
                 const last = this.lastTriggerByKey.get(key.id);
                 if (last && last.latestInstance === instanceRef) {
-                    last.latestInstance = null;
+                    this.lastTriggerByKey.delete(key.id);
                 }
                 instanceRef.detachOwner();
                 instanceRef.lease?.release();
@@ -236,11 +233,19 @@ export class AudioEngine implements AudioEngineContract {
 
         const stopVoice = () => {
             if (cleaned) return;
-            handle.stop();
-            cleanup();
+            try {
+                handle.stop();
+            } finally {
+                cleanup();
+            }
         };
 
-        const detachOwner = owner && !cleaned ? owner.onDispose(stopVoice) : () => {};
+        const playbackOwner = loadScope ?? owner;
+        if (playbackOwner?.disposed || this.disposed) {
+            stopVoice();
+            return Object.freeze({ status: 'dropped-disposed', keyId: key.id, stop: () => {} });
+        }
+        const detachOwner = playbackOwner && !cleaned ? playbackOwner.onDispose(stopVoice) : () => {};
         const instance: ActiveSfxInstance = {
             keyId: key.id,
             channel,
@@ -284,79 +289,51 @@ export class AudioEngine implements AudioEngineContract {
                 this.stopBgm();
             }
         };
-        const detachOwner = owner ? owner.onDispose(stopThisBgm) : () => {};
-
-        const state: ActiveBgmState = {
-            seq,
-            key,
-            baseVolume,
-            loop,
-            handle: null,
-            lease: null,
-            detachOwner,
-        };
+        const scope = (owner ?? this.rootScope).child('bgm:' + key.id);
+        const state: ActiveBgmState = { seq, key, baseVolume, loop, handle: null, scope };
         this.activeBgm = state;
-
-        const resident = this.opts.assets.acquireSync(key, owner ?? this.rootScope);
-        if (resident) {
-            this.activateBgmVoice(state, resident.asset, resident);
-            return Object.freeze({ status: 'playing', keyId: key.id, stop: stopThisBgm });
-        }
-
-        const loadScope = (owner ?? this.rootScope).child(`bgm:${key.id}:${seq}`);
-        state.loadScope = loadScope;
-        void this.opts.assets
-            .acquire(key, loadScope)
-            .then((lease) => {
-                if (this.disposed || this.activeBgm?.seq !== seq) {
-                    lease.release();
-                    if (!loadScope.disposed) loadScope.dispose();
-                    return;
-                }
-                this.activateBgmVoice(state, lease.asset, lease);
-            })
-            .catch(() => {
-                if (!loadScope.disposed) loadScope.dispose();
-                if (this.activeBgm === state) this.teardownActiveBgm();
-            });
-
-        return Object.freeze({ status: 'loading', keyId: key.id, stop: stopThisBgm });
-    }
-
-    private activateBgmVoice(
-        state: ActiveBgmState,
-        clipAsset: unknown,
-        lease: AssetLease<AssetTypeMap['AudioClip']> | null,
-    ): void {
-        state.lease = lease;
+        scope.onDispose(stopThisBgm);
         try {
-            state.handle = this.opts.backend.startBgm({
-                key: state.key,
-                clipAsset,
-                loop: state.loop,
-                effectiveVolume: this.computeEffectiveVolume('bgm', state.baseVolume),
-                priority: 100,
-                startPaused: this.isSuspended(),
-                onEnded: () => {
-                    if (!state.loop && this.activeBgm?.seq === state.seq) {
-                        this.teardownActiveBgm();
-                    }
-                },
-            });
+            const resident = this.opts.assets.acquireSync(key, scope);
+            if (resident) {
+                this.activateBgmVoice(state, resident.asset);
+                return Object.freeze({ status: 'playing', keyId: key.id, stop: stopThisBgm });
+            }
+            void this.opts.assets
+                .acquire(key, scope)
+                .then((lease) => {
+                    if (this.activeBgm === state && !scope.disposed) this.activateBgmVoice(state, lease.asset);
+                })
+                .catch(() => scope.dispose());
+            return Object.freeze({ status: 'loading', keyId: key.id, stop: stopThisBgm });
         } catch (error) {
-            if (this.activeBgm === state) this.teardownActiveBgm();
+            scope.dispose();
             throw error;
         }
     }
 
+    private activateBgmVoice(state: ActiveBgmState, clipAsset: unknown): void {
+        // 在租约之后登记，Scope 按逆序先解除声部对音频资产的引用。
+        state.scope.onDispose(() => state.handle?.stop());
+        const handle = this.opts.backend.startBgm({
+            key: state.key,
+            clipAsset,
+            loop: state.loop,
+            effectiveVolume: this.computeEffectiveVolume('bgm', state.baseVolume),
+            priority: 100,
+            startPaused: this.isSuspended(),
+            onEnded: () => {
+                if (this.activeBgm === state) this.teardownActiveBgm();
+            },
+        });
+        if (state.scope.disposed) handle.stop();
+        else state.handle = handle;
+    }
+
     private teardownActiveBgm(): void {
         const prev = this.activeBgm;
-        if (!prev) return;
         this.activeBgm = null;
-        prev.detachOwner();
-        prev.handle?.stop();
-        prev.lease?.release();
-        prev.loadScope?.dispose();
+        prev?.scope.dispose();
     }
 
     /** 停止当前背景音乐。 */
@@ -368,6 +345,7 @@ export class AudioEngine implements AudioEngineContract {
     /** 设置主音量或指定通道音量，取值 0 到 1。 */
     setVolume(channel: 'master' | AudioChannelKind, volume: number): void {
         const valid = this.validateUnitVolume(volume);
+        if (this.volumes[channel] === valid && !this.volumeRefreshFailed) return;
         this.volumes[channel] = valid;
         this.refreshActiveVolumes();
     }
@@ -378,20 +356,27 @@ export class AudioEngine implements AudioEngineContract {
 
     /** 切换全局静音。 */
     setMuted(muted: boolean): void {
-        if (this.muted === muted) return;
+        if (this.muted === muted && !this.volumeRefreshFailed) return;
         this.muted = muted;
         this.refreshActiveVolumes();
     }
 
     private refreshActiveVolumes(): void {
-        if (this.activeBgm?.handle) {
-            this.activeBgm.handle.setVolume(this.computeEffectiveVolume('bgm', this.activeBgm.baseVolume));
-        }
-        for (const group of this.activeSfxByKey.values()) {
-            for (const inst of group) {
-                inst.handle.setVolume(this.computeEffectiveVolume(inst.channel, inst.baseVolume));
+        // 单个声部失败时仍更新其余声部。保留期望值，允许相同的设置重试。
+        let failure: { error: unknown } | undefined;
+        const apply = (handle: BackendVoiceHandle, channel: AudioChannelKind, volume: number) => {
+            try {
+                handle.setVolume(this.computeEffectiveVolume(channel, volume));
+            } catch (error) {
+                failure ??= { error };
             }
+        };
+        if (this.activeBgm?.handle) apply(this.activeBgm.handle, 'bgm', this.activeBgm.baseVolume);
+        for (const group of this.activeSfxByKey.values()) {
+            for (const inst of group) apply(inst.handle, inst.channel, inst.baseVolume);
         }
+        this.volumeRefreshFailed = Boolean(failure);
+        if (failure) throw failure.error;
     }
 
     /** 临时暂停音频并返回释放函数。可绑定 owner。所有暂停请求结束且返回前台后才恢复背景音乐。 */
@@ -406,7 +391,6 @@ export class AudioEngine implements AudioEngineContract {
         }
         const id = ++this.nextHoldId;
         this.suspensionHolds.set(id, reason);
-        this.reconcileSuspension();
 
         let released = false;
         let detachOwner = () => {};
@@ -418,30 +402,38 @@ export class AudioEngine implements AudioEngineContract {
                 this.reconcileSuspension();
             }
         };
-        if (owner) {
-            detachOwner = owner.onDispose(release);
+        try {
+            if (owner) detachOwner = owner.onDispose(release);
+            if (this.suspensionHolds.size === 1) this.reconcileSuspension();
+        } catch (error) {
+            release();
+            throw error;
         }
         return release;
     }
 
     private reconcileSuspension(): void {
         if (this.disposed) return;
-        const suspended = this.isSuspended();
-        if (suspended) {
-            this.activeBgm?.handle?.pause();
-            for (const group of this.activeSfxByKey.values()) {
-                for (const inst of group) {
-                    inst.handle.pause();
+        const operation = this.isSuspended() ? 'pause' : 'resume';
+        let failure: { error: unknown } | undefined;
+        const apply = (handle: BackendVoiceHandle, stop: () => void) => {
+            try {
+                handle[operation]();
+            } catch (error) {
+                failure ??= { error };
+                try {
+                    stop();
+                } catch {
+                    // 停止路径已在 finally 或 Scope 中归还租约，继续处理其他声部并抛出首错。
                 }
             }
-        } else {
-            this.activeBgm?.handle?.resume();
-            for (const group of this.activeSfxByKey.values()) {
-                for (const inst of group) {
-                    inst.handle.resume();
-                }
-            }
+        };
+        const music = this.activeBgm;
+        if (music?.handle) apply(music.handle, () => music.scope.dispose());
+        for (const group of this.activeSfxByKey.values()) {
+            for (const inst of group) apply(inst.handle, inst.stop);
         }
+        if (failure) throw failure.error;
     }
 
     /** 清理音频后端闲置上下文并返回回收数，适合响应内存告警。 */
@@ -483,17 +475,12 @@ export class AudioEngine implements AudioEngineContract {
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
-        this.detachClock();
-        this.stopBgm();
-        for (const group of Array.from(this.activeSfxByKey.values())) {
-            for (const inst of Array.from(group)) {
-                inst.stop();
-            }
+        const cleanup = [this.detachClock, () => this.stopBgm()];
+        for (const group of this.activeSfxByKey.values()) {
+            for (const inst of group) cleanup.push(inst.stop);
         }
-        this.activeSfxByKey.clear();
         this.lastTriggerByKey.clear();
         this.suspensionHolds.clear();
-        this.rootScope.dispose();
-        this.opts.backend.dispose();
+        disposeAudioResources([...cleanup, () => this.rootScope.dispose(), () => this.opts.backend.dispose()]);
     }
 }

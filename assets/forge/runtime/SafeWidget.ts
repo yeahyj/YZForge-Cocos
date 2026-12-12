@@ -19,12 +19,10 @@ import { Scope } from '../core/scope';
 import { watchCocosViewport } from './cocos-viewport';
 import { forgeInvariant } from '../core/errors';
 import {
-    computeCenteredPanelRect,
     computeSafeWidgetOffsets,
     computeSymmetricSafeRect,
     excludeMenuCapsule,
     normalizeDouyinSafeRect,
-    resolveMenuCapsuleRect,
     SafeEdge,
     SafeSymmetry,
     type MiniGameMenuWindow,
@@ -155,8 +153,6 @@ export class SafeWidget extends Component {
     private viewportScope?: Scope;
     private invalidate?: () => void;
     private screenSafe?: SafeRect;
-    private screenMenu?: SafeRect;
-    private panelAspect?: number;
     private watchedRef?: Node;
     private readonly refOff: Array<() => void> = [];
 
@@ -205,6 +201,7 @@ export class SafeWidget extends Component {
             }
         }
         this.base = undefined;
+        this.screenSafe = undefined;
     }
 
     /** 更新作为安全区计算起点的设计边距。 */
@@ -349,10 +346,6 @@ export class SafeWidget extends Component {
                 bottom: full.bottom + Math.max(0, this.previewBottom),
                 top: full.top - Math.max(0, this.previewTop),
             };
-        }
-        this.screenMenu = platform?.menu ? resolveMenuCapsuleRect(full, safe, platform.win, platform.menu) : undefined;
-        if (this.panelAspect !== undefined) {
-            return computeCenteredPanelRect(full, safe, this.screenMenu, this.panelAspect);
         }
         if (this.avoidPlatformMenu && platform?.menu) {
             safe = excludeMenuCapsule(full, safe, platform.win, platform.menu);

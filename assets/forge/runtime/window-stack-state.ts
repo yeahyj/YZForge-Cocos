@@ -108,6 +108,24 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         });
     }
 
+    /** 隔离错误上报器本身的异常，确保队列和清理工作继续完成。 */
+    report(error: unknown): void {
+        try {
+            this.opts.onError?.(error);
+        } catch {
+            // 日志钩子不拥有窗口生命周期。
+        }
+    }
+
+    /** 分开清理独立资源，任一资源释放失败不影响其余资源。 */
+    cleanup(operation: () => void): void {
+        try {
+            operation();
+        } catch (error) {
+            this.report(error);
+        }
+    }
+
     /** 登记正在准备的请求，处理同层被新请求替换的情形。 */
     startRequest(key: { id: string; layer: UILayer }, owner?: ScopeContract) {
         const superseded =
@@ -143,7 +161,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
             });
         });
         const detach = owner?.onDispose(() => scope.dispose());
-        for (const request of superseded) request.scope.dispose();
+        for (const request of superseded) this.cleanup(() => request.scope.dispose());
         if (previousCandidate) void beginTwoPhaseClose(this, previousCandidate, { status: 'cancelled' }, true);
         this.publishStack();
         return {
@@ -154,8 +172,9 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
             finish: () => {
                 const pending = this.preparing.delete(id);
                 detach?.();
-                scope.dispose();
+                this.cleanup(() => scope.dispose());
                 if (pending) this.publishStack();
+                if (key.layer === 'popup') void this.popupQueue.pump();
             },
         };
     }
@@ -201,14 +220,11 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
                 const idle = this.idlePool.get(id);
                 if (idle) {
                     this.idlePool.delete(id);
-                    try {
-                        if (!this.opts.host.isDestroyed(idle.node)) this.opts.host.destroyNode(idle.node);
-                    } finally {
-                        idle.shellScope.dispose();
-                    }
+                    this.destroyPooled(idle);
+                    this.publishStack();
                 }
                 for (const pending of this.preparing.values())
-                    if (pending.registration === registration) pending.scope.dispose();
+                    if (pending.registration === registration) this.cleanup(() => pending.scope.dispose());
                 for (const record of this.allActiveRecords()) {
                     if (record.registration === registration)
                         void beginTwoPhaseClose(this, record, { status: 'cancelled' });
@@ -235,7 +251,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     findBundleLoader(viewId: string): { readonly prefix: string; readonly loader: () => Promise<void> } | null {
         let bestPrefix = '';
         let bestLoader: (() => Promise<void>) | null = null;
-        for (const [prefix, loader] of Array.from(this.bundleLoaders.entries())) {
+        for (const [prefix, loader] of this.bundleLoaders) {
             if (viewId.startsWith(prefix) && prefix.length > bestPrefix.length) {
                 bestPrefix = prefix;
                 bestLoader = loader;
@@ -329,16 +345,18 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
 
     /** 回收已缓存的闲置视图并返回数量。 */
     purgeIdlePool(): number {
-        const count = this.idlePool.size;
-        for (const entry of Array.from(this.idlePool.values())) {
-            if (!this.opts.host.isDestroyed(entry.node)) {
-                this.opts.host.destroyNode(entry.node);
-            }
-            entry.shellScope.dispose();
-        }
+        const entries = Array.from(this.idlePool.values());
         this.idlePool.clear();
-        this.publishStack();
-        return count;
+        for (const entry of entries) this.destroyPooled(entry);
+        if (entries.length) this.publishStack();
+        return entries.length;
+    }
+
+    private destroyPooled(entry: PooledViewEntry<TNode>): void {
+        this.cleanup(() => {
+            if (!this.opts.host.isDestroyed(entry.node)) this.opts.host.destroyNode(entry.node);
+        });
+        this.cleanup(() => entry.shellScope.dispose());
     }
 
     /** 收集场景、页面、弹窗和覆盖层中的当前实例。 */
@@ -383,9 +401,13 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     }
 
     /** 通过信号通知观察者界面栈已经变化。 */
-    publishStack(): void {
-        if (!this.disposed) {
+    publishStack(final = false): void {
+        if (this.disposed && !final) return;
+        // 信号观察者可能抛错，已经生效的栈变更仍需完成其生命周期。
+        try {
             this.stackSig.set(this.buildSnapshot());
+        } catch (error) {
+            this.report(error);
         }
     }
 

@@ -3,6 +3,7 @@ import {
     type AudioBackendStartInput,
     type BackendVoiceHandle,
     defaultResolveClipSrc,
+    disposeAudioResources,
     type MiniGameAudioBackendOptions,
     type MiniGameInnerAudioContext,
 } from './audio-backend';
@@ -13,22 +14,28 @@ export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions)
     const resolveSrc = options.resolveClipSrc ?? defaultResolveClipSrc;
     options.host.setInnerAudioOption?.({ mixWithOther: false, obeyMuteSwitch: false });
 
-    // Dedicated BGM context — NEVER shared with SFX pool so mini-game OS never evicts BGM!
+    // 背景音乐独占上下文。无法解除监听的宿主在停止后直接销毁，避免旧回调随复用不断累积。
     let bgmCtx: MiniGameInnerAudioContext | null = null;
-    let detachBgmListeners: (() => void) | null = null;
+    let stopBgm: (() => void) | null = null;
     const idleSfxPool: MiniGameInnerAudioContext[] = [];
     let disposed = false;
 
     const ensureBgmContext = (): MiniGameInnerAudioContext => {
         if (!bgmCtx) {
-            bgmCtx = options.host.createInnerAudioContext();
-            bgmCtx.obeyMuteSwitch = false;
+            const ctx = options.host.createInnerAudioContext();
+            try {
+                ctx.obeyMuteSwitch = false;
+                bgmCtx = ctx;
+            } catch (error) {
+                ctx.destroy();
+                throw error;
+            }
         }
         return bgmCtx;
     };
 
     const releaseSfxContext = (ctx: MiniGameInnerAudioContext) => {
-        if (disposed || idleSfxPool.length >= maxPool) {
+        if (disposed || !ctx.offEnded || (ctx.onError && !ctx.offError) || idleSfxPool.length >= maxPool) {
             ctx.destroy();
             return;
         }
@@ -39,41 +46,70 @@ export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions)
         kind: 'minigame',
 
         startBgm(input: AudioBackendStartInput): BackendVoiceHandle {
-            detachBgmListeners?.();
-            detachBgmListeners = null;
+            stopBgm?.();
 
             const ctx = ensureBgmContext();
             let logicallyPlaying = !input.startPaused;
             let stoppedByEngine = false;
 
+            let failed = false;
+            const onError = () => {
+                failed = true;
+                if (!stoppedByEngine) input.onEnded();
+            };
+            const control = (operation: 'play' | 'pause', rewind = false) => {
+                try {
+                    if (rewind) ctx.seek?.(0);
+                    // seek 可能同步派发错误并销毁上下文。
+                    if (!failed && !stoppedByEngine) ctx[operation]();
+                } catch (error) {
+                    onError();
+                    throw error;
+                }
+            };
             const handleEnded = () => {
                 if (stoppedByEngine) return;
-                if (input.loop && logicallyPlaying) {
-                    ctx.seek?.(0);
-                    ctx.play();
-                    return;
-                }
-                input.onEnded();
+                if (!input.loop) input.onEnded();
+                // 进入后台或展示广告前排队的结束事件可能晚于暂停抵达。
+                else if (logicallyPlaying) control('play', true);
             };
-
-            // Guard against WeChat/Douyin unexpectedly firing `onStop` on looping BGM after system interrupt
             const handleUnexpectedStop = () => {
-                if (stoppedByEngine || !input.loop || !logicallyPlaying) return;
-                ctx.play();
+                if (!stoppedByEngine && input.loop && logicallyPlaying) control('play');
             };
-
-            ctx.onEnded(handleEnded);
-            ctx.onStop?.(handleUnexpectedStop);
-            detachBgmListeners = () => {
-                ctx.offEnded?.(handleEnded);
-                ctx.offStop?.(handleUnexpectedStop);
+            const stop = () => {
+                if (stoppedByEngine) return;
+                stoppedByEngine = true;
+                stopBgm = null;
+                let reusable = false;
+                try {
+                    ctx.offEnded?.(handleEnded);
+                    ctx.offStop?.(handleUnexpectedStop);
+                    ctx.offError?.(onError);
+                    if (failed || !ctx.offEnded || (ctx.onStop && !ctx.offStop) || (ctx.onError && !ctx.offError))
+                        return;
+                    ctx.stop();
+                    reusable = true;
+                } finally {
+                    // 只有完整解绑并停止的上下文可以继续使用。
+                    if (!reusable) {
+                        bgmCtx = null;
+                        ctx.destroy();
+                    }
+                }
             };
-
-            ctx.src = resolveSrc(input.key, input.clipAsset);
-            ctx.loop = input.loop;
-            ctx.volume = input.effectiveVolume;
-            if (!input.startPaused) {
-                ctx.play();
+            stopBgm = stop;
+            try {
+                ctx.onEnded(handleEnded);
+                ctx.onStop?.(handleUnexpectedStop);
+                ctx.onError?.(onError);
+                ctx.loop = input.loop;
+                ctx.volume = input.effectiveVolume;
+                ctx.src = resolveSrc(input.key, input.clipAsset);
+                if (!failed && !input.startPaused) ctx.play();
+            } catch (error) {
+                failed = true;
+                stop();
+                throw error;
             }
 
             return {
@@ -85,52 +121,64 @@ export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions)
                 pause() {
                     if (stoppedByEngine || !logicallyPlaying) return;
                     logicallyPlaying = false;
-                    ctx.pause();
+                    control('pause');
                 },
                 resume() {
                     if (stoppedByEngine || logicallyPlaying) return;
                     logicallyPlaying = true;
-                    ctx.play();
+                    control('play');
                 },
-                stop() {
-                    if (stoppedByEngine) return;
-                    stoppedByEngine = true;
-                    logicallyPlaying = false;
-                    detachBgmListeners?.();
-                    detachBgmListeners = null;
-                    ctx.stop();
-                },
+                stop,
             };
         },
 
         startSfx(input: AudioBackendStartInput): BackendVoiceHandle | null {
             if (disposed) return null;
             const ctx = idleSfxPool.pop() ?? options.host.createInnerAudioContext();
-            ctx.obeyMuteSwitch = false;
             let finished = false;
 
-            const cleanupAndRecycle = (notifyEnded: boolean) => {
+            const cleanupAndRecycle = (notifyEnded: boolean, failed = false) => {
                 if (finished) return;
                 finished = true;
-                ctx.offEnded?.(onEnded);
-                ctx.offError?.(onError);
-                releaseSfxContext(ctx);
-                if (notifyEnded) {
-                    input.onEnded();
+                try {
+                    try {
+                        ctx.offEnded?.(onEnded);
+                        ctx.offError?.(onError);
+                    } catch (error) {
+                        ctx.destroy();
+                        throw error;
+                    }
+                    if (failed) ctx.destroy();
+                    else releaseSfxContext(ctx);
+                } finally {
+                    if (notifyEnded) input.onEnded();
                 }
             };
 
             const onEnded = () => cleanupAndRecycle(true);
-            const onError = () => cleanupAndRecycle(true);
+            const onError = () => cleanupAndRecycle(true, true);
+            const control = (operation: 'play' | 'pause') => {
+                if (finished) return;
+                try {
+                    ctx[operation]();
+                } catch (error) {
+                    onError();
+                    throw error;
+                }
+            };
 
-            ctx.onEnded(onEnded);
-            ctx.onError?.(onError);
-            ctx.src = resolveSrc(input.key, input.clipAsset);
-            ctx.loop = false;
-            ctx.volume = input.effectiveVolume;
-            ctx.seek?.(0);
-            if (!input.startPaused) {
-                ctx.play();
+            try {
+                ctx.obeyMuteSwitch = false;
+                ctx.onEnded(onEnded);
+                ctx.onError?.(onError);
+                ctx.loop = false;
+                ctx.volume = input.effectiveVolume;
+                ctx.src = resolveSrc(input.key, input.clipAsset);
+                if (!finished) ctx.seek?.(0);
+                if (!finished && !input.startPaused) ctx.play();
+            } catch (error) {
+                cleanupAndRecycle(false, true);
+                throw error;
             }
 
             return {
@@ -138,14 +186,19 @@ export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions)
                     if (!finished) ctx.volume = vol;
                 },
                 pause() {
-                    if (!finished) ctx.pause();
+                    control('pause');
                 },
                 resume() {
-                    if (!finished) ctx.play();
+                    control('play');
                 },
                 stop() {
                     if (finished) return;
-                    ctx.stop();
+                    try {
+                        ctx.stop();
+                    } catch (error) {
+                        cleanupAndRecycle(false, true);
+                        throw error;
+                    }
                     cleanupAndRecycle(false);
                 },
             };
@@ -166,16 +219,15 @@ export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions)
         dispose(): void {
             if (disposed) return;
             disposed = true;
-            detachBgmListeners?.();
-            detachBgmListeners = null;
-            if (bgmCtx) {
-                bgmCtx.stop();
-                bgmCtx.destroy();
-                bgmCtx = null;
-            }
-            while (idleSfxPool.length > 0) {
-                idleSfxPool.pop()!.destroy();
-            }
+            disposeAudioResources([
+                () => stopBgm?.(),
+                () => {
+                    const music = bgmCtx;
+                    bgmCtx = null;
+                    music?.destroy();
+                },
+                ...idleSfxPool.splice(0).map((ctx) => () => ctx.destroy()),
+            ]);
         },
     };
 }

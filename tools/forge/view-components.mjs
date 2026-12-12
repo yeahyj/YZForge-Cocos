@@ -2,6 +2,7 @@ import { glob, readFile } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { toPosixPath } from './diagnostics.mjs';
+import { ccclassDecorators } from './module-resolution.mjs';
 
 function baseDeclaration(declaration, checker) {
     const base = declaration.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
@@ -11,7 +12,14 @@ function baseDeclaration(declaration, checker) {
 }
 
 /** Creator serializes script UUIDs. TypeScript resolves their constructors through aliases and re-exports. */
-export async function readViewComponents(root, patterns, workspace) {
+export async function readViewComponents(
+    root,
+    patterns,
+    workspace,
+    report = (_code, message, path) => {
+        throw Error(path + ': ' + message);
+    },
+) {
     const byFile = new Map(),
         byName = new Map(),
         byUuid = new Map();
@@ -19,7 +27,7 @@ export async function readViewComponents(root, patterns, workspace) {
     for await (const entry of glob(patterns, { cwd: root })) authored.add(toPosixPath(entry));
     const files = new Set([...authored].map((path) => resolve(root, path)));
     for await (const entry of glob('assets/forge/**/*.ts', { cwd: root })) files.add(resolve(root, entry));
-    const config = ts.readConfigFile(resolve(root, 'tsconfig.json'), ts.sys.readFile).config;
+    const config = ts.readConfigFile(toPosixPath(resolve(root, 'tsconfig.json')), ts.sys.readFile).config;
     const engineDeclarations = resolve(root, 'temp/declarations/cc.d.ts');
     const program = await workspace.program(
         [...files],
@@ -67,23 +75,26 @@ export async function readViewComponents(root, patterns, workspace) {
         const tree = program.getSourceFile(file);
         if (!tree) continue;
         const path = toPosixPath(relative(root, file));
+        const decorators = ccclassDecorators(tree);
+        if (!decorators.length) continue;
+        if (decorators.length > 1) {
+            report('FORGE_MULTIPLE_CCCLASS_IN_FILE', 'Only one @ccclass is allowed per script', path);
+            continue;
+        }
         const module = checker.getSymbolAtLocation(tree);
-        for (const declaration of tree.statements) {
-            if (!ts.isClassDeclaration(declaration) || !declaration.name) continue;
-            const decorator = ts
-                .getDecorators(declaration)
-                ?.map((d) => d.expression)
-                .find((expr) => {
-                    if (!ts.isCallExpression(expr)) return false;
-                    const callee = expr.expression;
-                    const name = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
-                    if (name.getText(tree) === 'ccclass') return true;
-                    const binding = checker.getSymbolAtLocation(name)?.valueDeclaration;
-                    return binding && ts.isBindingElement(binding) && binding.propertyName?.getText(tree) === 'ccclass';
-                });
-            if (!decorator) continue;
+        for (const { parent: declaration, expression: decorator } of decorators) {
+            if (!ts.isClassDeclaration(declaration) || !declaration.name || declaration.parent !== tree) continue;
+            let uuid;
+            try {
+                uuid = JSON.parse(await readFile(file + '.meta', 'utf8')).uuid;
+                if (!uuid) throw Error('Missing script UUID');
+                if (byUuid.has(uuid)) throw Error('Duplicate script UUID also used by ' + byUuid.get(uuid).path);
+            } catch (error) {
+                report('FORGE_BINDING_SCRIPT_META', error.message, path + '.meta');
+                continue;
+            }
             const name = declaration.name.text,
-                arg = decorator.arguments[0];
+                arg = ts.skipOuterExpressions(decorator).arguments?.[0];
             const registration = arg && checker.getTypeAtLocation(arg);
             const registered = !arg ? name : registration.isStringLiteral() ? registration.value : undefined;
             const exported =
@@ -131,7 +142,7 @@ export async function readViewComponents(root, patterns, workspace) {
                 exported: exported?.name,
                 base: base?.name?.text,
                 baseFile: base && resolve(base.getSourceFile().fileName),
-                uuid: JSON.parse(await readFile(file + '.meta', 'utf8')).uuid,
+                uuid,
             };
             byFile.set(path, script);
             byUuid.set(script.uuid, script);

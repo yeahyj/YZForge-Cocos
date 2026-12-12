@@ -50,14 +50,17 @@ const exited = new Promise((resolve) => {
     browser.once('error', resolve);
 });
 try {
-    const port = await until(
-        () =>
-            readFile(join(profile, 'DevToolsActivePort'), 'utf8').then(
-                (s) => s.split('\n')[0],
-                () => null,
-            ),
-        'Chrome debugging port',
-    );
+    let launchError;
+    exited.then((reason) => {
+        launchError = reason instanceof Error ? reason : Error('Chrome exited before connecting: ' + reason);
+    });
+    const port = await until(() => {
+        if (launchError) throw launchError;
+        return readFile(join(profile, 'DevToolsActivePort'), 'utf8').then(
+            (s) => s.split('\n')[0],
+            () => null,
+        );
+    }, 'Chrome debugging port');
     const tabs = await fetch('http://127.0.0.1:' + port + '/json/list').then((r) => r.json());
     ws = new WebSocket(tabs.find((t) => t.type === 'page').webSocketDebuggerUrl);
     await new Promise((resolve, reject) => {
@@ -66,8 +69,17 @@ try {
     });
     let id = 0;
     const replies = new Map();
+    const unexpected = [];
     ws.onmessage = (event) => {
         const message = JSON.parse(event.data);
+        if (message.method === 'Runtime.exceptionThrown') {
+            const detail = message.params.exceptionDetails;
+            unexpected.push(detail.exception?.description ?? detail.text);
+        } else if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
+            const log = message.params.args.map((arg) => arg.value ?? arg.description).join(' ');
+            if (!log.includes('[FORGE_STORAGE_BUSY]') && !log.includes('Cold battle requested lobby'))
+                unexpected.push(log);
+        }
         const waiter = replies.get(message.id);
         if (!waiter) return;
         replies.delete(message.id);
@@ -81,11 +93,20 @@ try {
             ws.send(JSON.stringify({ id, method, params, sessionId }));
         });
     const evaluate = async (expression) => {
+        if (unexpected.length) throw Error('Unexpected preview error: ' + unexpected.slice(0, 4).join('\n'));
         const value = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
         if (value.exceptionDetails)
             throw Error(value.exceptionDetails.exception?.description ?? value.exceptionDetails.text);
         return value.result.value;
     };
+    const watchErrors = async () => {
+        await send('Runtime.enable');
+        // Creator 的控制台有时只转发 PromiseRejectionEvent，保留原始异常和脚本位置。
+        await send('Page.addScriptToEvaluateOnNewDocument', {
+            source: "addEventListener('unhandledrejection', event => console.error('Unhandled rejection', event.reason?.stack ?? event.reason), true)",
+        });
+    };
+    await watchErrors();
     await send('Page.navigate', { url });
     await until(
         () =>
@@ -218,8 +239,12 @@ try {
         const scene = cc.director.getScene(), camera = scene.getComponentInChildren(cc.Canvas).cameraComponent;
         const node = scene.getComponentsInChildren(cc.Button).find(b => b.node.name === 'btn_shop').node;
         const canvas = document.querySelector('#GameCanvas'), screen = camera.worldToScreen(node.worldPosition);
-        screen.y = 0.92 * canvas.height;
-        screen.x = 0.12 * canvas.width;
+        // Creator 预览画布可能宽于浏览器。只在画布和可见窗口的交集内选取遮罩测试点。
+        const bounds = canvas.getBoundingClientRect();
+        const left = Math.max(bounds.left, 0), right = Math.min(bounds.right, innerWidth);
+        const top = Math.max(bounds.top, 0), bottom = Math.min(bounds.bottom, innerHeight);
+        screen.x = (left + (right - left) * 0.12 - bounds.left) * canvas.width / bounds.width;
+        screen.y = (bounds.bottom - top - (bottom - top) * 0.08) * canvas.height / bounds.height;
         const world = camera.screenToWorld(screen);
         node.setWorldPosition(world.x, world.y, node.worldPosition.z);
         window.forgeShopClicks = 0;
@@ -228,7 +253,8 @@ try {
     const home = await snap();
     assert.match(home.wallet, /金币: 50/);
     await click(home.buttons.btn_shop);
-    await until(async () => (await snap()).popups.length === 1, 'shop popup');
+    await until(() => evaluate('window.forgeShopClicks > 0'), 'shop button click', 3000);
+    await until(async () => (await snap()).popups.length === 1, 'shop popup', 12000);
     assert.deepEqual(
         await evaluate(`(() => {
         const view = cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup');
@@ -269,6 +295,11 @@ try {
         const cards = view.node.getComponentsInChildren('lobby.ShopGoodsCard').filter(c => c.node.activeInHierarchy);
         return Object.fromEntries(cards.map(c => [c.node.name, read(c)]));
     })()`);
+    const cardIds = () =>
+        evaluate(`cc.director.getScene().getComponentsInChildren('lobby.ShopGoodsCard')
+        .filter(c => c.node.activeInHierarchy).map(c => c.node.uuid).sort()`);
+    const originalCards = await cardIds();
+    assert.equal(originalCards.length, 4);
     const offers = await cardState();
     assert.equal(offers.card_goods_1001.action, '免费领取');
     assert.equal(offers.card_goods_1002.reward, '+100 钻石');
@@ -282,6 +313,19 @@ try {
     await until(async () => /金币: 20 .*钻石: 120/.test((await snap()).wallet), 'first purchase double reward');
     await click(shop.buttons.btn_close);
     await until(async () => (await snap()).popups.length === 0, 'shop closed');
+    await click(home.buttons.btn_shop);
+    await until(async () => (await cardIds()).length === 4, 'shop reopened');
+    assert.deepEqual(await cardIds(), originalCards);
+    assert.equal((await cardState()).card_goods_1001.action, '今日已领');
+    await until(
+        () =>
+            evaluate(
+                "cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup').session.isInputLocked() === false",
+            ),
+        'reopened shop ready',
+    );
+    await click((await snap()).buttons.btn_close);
+    await until(async () => (await snap()).popups.length === 0, 'reused shop closed');
     const before = (await snap()).wallet;
     // Hold the real bundle callback, then deliver the same engine event the native back bridge receives.
     await evaluate(`(() => {
@@ -314,6 +358,7 @@ try {
     const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
     activeSession = sessionId;
+    await watchErrors();
     await send('Page.enable');
     await send('Page.addScriptToEvaluateOnNewDocument', {
         source: `window.forgeSaveWrites=0;
@@ -391,7 +436,9 @@ try {
         async () => (await snap()).wallet?.startsWith('金币: ' + (expectedGold + 30) + ' '),
         'persisted wallet after handoff and cold battle',
     );
-    // Seed one legacy collision through the real writer in the disposable browser profile.
+    // Seed the collision after reservation. New runs now skip already ambiguous order IDs.
+    await click((await snap()).buttons.btn_play);
+    const pendingCrop = await until(async () => (await snap()).buttons.btn_harvest, 'harvest on ambiguous run');
     const storageModule = new URL('../../assets/forge/core/storage.ts', import.meta.url).href;
     const runId = await evaluate(`(async () => {
         const {writeDualSlot} = await System.import(${JSON.stringify(storageModule)});
@@ -399,20 +446,18 @@ try {
         const scope = app.scope.child('preview-recovery');
         const {account, toasts} = await app.uiManager.windows.descriptors.get('lobby.home-page').descriptor.prepare(scope);
         const wallet = account.wallet, journal = wallet.journal;
-        const runId = journal.get({id:'account.action_sequence', version:1, defaultValue:()=>0, validate:Number.isSafeInteger}) + 1;
+        const runId = journal.get({id:'account.action_sequence', version:1, defaultValue:()=>0, validate:Number.isSafeInteger});
         const orderId = 'battle:' + runId;
         const foreign = {orderId:'wallet.' + orderId, seq:1, channel:'battle', productId:'stage_clear',
             payload:30, status:'committed', createdAtMs:1, checksum:'legacy'};
-        journal.transaction(() => writeDualSlot(journal, journal.prefix,
-            {id:'receipt.account.wallet.' + encodeURIComponent(orderId), version:1, defaultValue:()=>foreign, validate:v=>!!v}, foreign, 1));
+        writeDualSlot(journal.disk, journal.prefix,
+            {id:'receipt.account.wallet.' + encodeURIComponent(orderId), version:1, defaultValue:()=>foreign, validate:v=>!!v}, foreign, 1);
         window.forgeRewardMessages = [];
         const show = toasts.show;
         toasts.show = function(message,...rest) {window.forgeRewardMessages.push(message); return show.call(this,message,...rest);};
         window.forgePendingBattles = () => wallet.listPendingBattles();
         return runId;
     })()`);
-    await click((await snap()).buttons.btn_play);
-    const pendingCrop = await until(async () => (await snap()).buttons.btn_harvest, 'harvest on ambiguous run');
     await click(pendingCrop);
     await until(async () => !(await snap()).buttons.btn_harvest, 'pending harvest registered');
     await click((await snap()).buttons.btn_settle);
@@ -422,8 +467,9 @@ try {
     const messages = await evaluate('window.forgeRewardMessages');
     assert.equal(messages.filter((message) => message.includes('待核对')).length, 1);
     assert.ok(messages.every((message) => !message.includes('获得')));
+    assert.deepEqual(unexpected, []);
     console.log(
-        'Creator preview passed: shop, battle settlement, ambiguous reward retained, cold battle, two-tab exclusion, handoff and lobby retry.',
+        'Creator preview passed: shop and card reuse, battle settlement, ambiguous reward retained, cold battle, two-tab exclusion, handoff and lobby retry.',
     );
     await send('Browser.close');
 } finally {

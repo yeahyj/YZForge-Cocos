@@ -134,12 +134,13 @@ function validateTimeoutMs(value: number): number {
     return value;
 }
 
-function createScopeAbortController(owner: ScopeContract): {
+/** 创建 HTTP 和渠道调用共用的取消控制器。单个宿主清理失败不妨碍其他监听器收尾。 */
+export function createOperationController(owner?: ScopeContract): {
     readonly signal: HttpAbortSignal;
     abort: (reason: unknown) => void;
     dispose: () => void;
 } {
-    let aborted = owner.disposed;
+    let aborted = owner?.disposed ?? false;
     let reason: unknown = aborted ? new ForgeError('FORGE_SCOPE_DISPOSED', 'Scope already disposed') : undefined;
     const listeners = new Set<(r: unknown) => void>();
     const abort = (nextReason: unknown) => {
@@ -148,14 +149,19 @@ function createScopeAbortController(owner: ScopeContract): {
         reason = nextReason;
         for (const fn of Array.from(listeners)) {
             listeners.delete(fn);
-            fn(reason);
+            try {
+                fn(reason);
+            } catch (error) {
+                console.error('[Forge] Abort listener failed', error);
+            }
         }
     };
-    const detachOwner = aborted
-        ? () => {}
-        : owner.onDispose(() => {
-              abort(new ForgeError('FORGE_SCOPE_DISPOSED', `Scope "${owner.label}" disposed during HTTP request`));
-          });
+    const detachOwner =
+        aborted || !owner
+            ? () => {}
+            : owner.onDispose(() => {
+                  abort(new ForgeError('FORGE_SCOPE_DISPOSED', `Scope "${owner.label}" disposed during HTTP request`));
+              });
     return {
         signal: {
             get aborted() {
@@ -254,35 +260,30 @@ export class HttpClient {
         const request: TransportRequest = Object.freeze({
             url,
             method,
-            headers: normalizeHeaders(this.defaults, input.headers),
+            headers: input.headers ? normalizeHeaders(this.defaults, input.headers) : this.defaults,
             body: input.body,
         });
         const duration = validateTimeoutMs(input.timeoutMs ?? this.defaultTimeout);
-        const controller = createScopeAbortController(owner);
+        const controller = createOperationController(owner);
         const schedule =
             this.options.schedule ??
             ((callback, delayMs) => {
                 const timer = setTimeout(callback, delayMs);
                 return () => clearTimeout(timer);
             });
-        let timedOut = false;
-        const clearTimer = schedule(() => {
-            timedOut = true;
-            controller.abort(new HttpError('HTTP_TIMEOUT', 'HTTP request timed out'));
-        }, duration);
         this.pending++;
         const rawTask = (async () => {
-            controller.signal.throwIfAborted();
-            let abortReject!: (err: unknown) => void;
-            const abortPromise = new Promise<never>((_resolve, reject) => {
-                abortReject = reject;
-            });
-            const offAbort = controller.signal.onAbort((r) => abortReject(r));
+            let clearTimer = () => {};
             try {
-                const response = await Promise.race([
-                    this.options.transport.send(request, controller.signal),
-                    abortPromise,
-                ]);
+                const response = await new Promise<HttpResponse>((resolve, reject) => {
+                    controller.signal.onAbort(reject);
+                    clearTimer = schedule(
+                        () => controller.abort(new HttpError('HTTP_TIMEOUT', 'HTTP request timed out')),
+                        duration,
+                    );
+                    controller.signal.throwIfAborted();
+                    void this.options.transport.send(request, controller.signal).then(resolve, reject);
+                });
                 controller.signal.throwIfAborted();
                 if (
                     !Number.isInteger(response.status) ||
@@ -307,15 +308,13 @@ export class HttpClient {
                 }
                 return normalized;
             } catch (error) {
-                if (timedOut) throw new HttpError('HTTP_TIMEOUT', 'HTTP request timed out');
                 if (controller.signal.aborted) throw controller.signal.reason;
                 if (error instanceof HttpError) throw error;
                 throw new HttpError('HTTP_NETWORK', 'Network transport failed', undefined, undefined, error);
             } finally {
-                offAbort();
-                clearTimer();
                 controller.dispose();
                 this.pending--;
+                clearTimer();
             }
         })();
         return owner.guardAsync(rawTask, undefined, 'http-request');
@@ -460,11 +459,7 @@ export function createWechatTransport(api: MiniGameRequestApi, platformLabel = '
                             finish(undefined, {
                                 status: response.statusCode,
                                 body: response.data,
-                                headers: parseRawHeaders(
-                                    Object.entries(response.header ?? {})
-                                        .map(([key, value]) => `${key}: ${value}`)
-                                        .join('\n'),
-                                ),
+                                headers: response.header,
                             }),
                         fail: (cause) =>
                             finish(

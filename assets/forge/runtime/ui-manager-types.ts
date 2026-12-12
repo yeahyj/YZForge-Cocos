@@ -85,8 +85,6 @@ export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
 
 /** 一项排队中的弹窗请求，包含顺序、取消归属及结果出口。 */
 export interface QueuedPopupTask {
-    /** 入队顺序号，同一优先级时先来先开。 */
-    readonly seq: number;
     /** 出队优先级。 */
     readonly priority: number;
     /** 待打开的弹窗键。 */

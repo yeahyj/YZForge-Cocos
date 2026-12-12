@@ -10,13 +10,18 @@ import { assertSessionStorageBackend } from './web-storage-writer';
 import { batch } from './signals';
 import { collectSignalWrites } from './signal-draft';
 import { NamespaceJournal } from './storage-journal';
-import { hasReadValue, readDualSlot, slotPaths } from './storage-envelope';
+import {
+    assertBusinessKey,
+    hasReadValue,
+    parseEnvelope,
+    readDualSlot,
+    writeDualSlot as writeSlots,
+} from './storage-envelope';
 import { PersistStore } from './storage-preferences';
 import { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts';
 
 export {
     readDualSlot,
-    writeDualSlot,
     computeChecksum,
     createMiniGameStorageBackend,
     type MiniGameStorageApi,
@@ -24,11 +29,25 @@ export {
 export { PersistStore, ImmediatePersistStore, type PersistStoreOptions } from './storage-preferences';
 export type { ReceiptStore, ReceiptStoreOptions } from './storage-receipts';
 
+/** 写入一份普通双槽快照。原始磁盘可用于导入历史点分归档，当前收据归档只能由账本生成。 */
+export function writeDualSlot<T>(
+    disk: StorageBackend,
+    prefix: string,
+    key: PersistKey<T>,
+    value: T,
+    seq: number,
+): void {
+    if (!key.id.startsWith('receipt.')) NamespaceJournal.assertSnapshotKey(disk, prefix, key.id);
+    writeSlots(disk, prefix, key, value, seq);
+}
+
 let transactionOwner: symbol | undefined;
 /** 本次事务将要写入的物理键值集合，null 表示删除。 */
 type Writes = Map<string, string | null>;
 /** 一个同步事务尚未发布的键值改动、暂存读写视图和失败原因。 */
 type TransactionStage = {
+    /** 本次同步事务已读取的原始槽，包括缺键。小游戏后端查询缺键需要枚举宿主存储。 */
+    reads: Map<string, string | null>;
     /** 按物理键收集本次事务的修改。 */
     writes: Writes;
     /** 在回调内可见的临时存档视图。 */
@@ -81,10 +100,16 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         }
     }
 
-    private stageWrite(writes: Writes, key: string, value: string | null): void {
-        forgeInvariant(this.journal.ownsSlot(key), 'FORGE_STORAGE_KEY_INVALID', key);
-        if (value !== null) this.journal.validateSlot(value);
-        writes.set(key, value);
+    private readonly ledgerWriter: StorageBackend = {
+        getItem: (key) => this.getItem(key),
+        setItem: (key, value) => this.stageWrite(key, value, true),
+        removeItem: (key) => this.stageWrite(key, null, true),
+    };
+
+    private stageWrite(key: string, value: string | null, ledger = false): void {
+        forgeInvariant(this.stage && this.journal.ownsSlot(key, ledger), 'FORGE_STORAGE_KEY_INVALID', key);
+        if (value !== null) parseEnvelope(value, key);
+        this.stage.writes.set(key, value);
     }
 
     private finishCommit(): void {
@@ -97,15 +122,16 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
 
     /** 在同一同步事务中执行一组修改，失败时撤销本次暂存的写入。 */
     transaction<T>(apply: () => T): T {
-        assertSyncFunction(apply, 'TransactionalPersistStore.transaction');
         if (this.stage) {
             try {
+                assertSyncFunction(apply, 'TransactionalPersistStore.transaction');
                 return assertSyncValue(apply(), 'TransactionalPersistStore.transaction');
             } catch (error) {
-                this.stage.abort = { error };
+                this.stage.abort ??= { error };
                 throw error;
             }
         }
+        assertSyncFunction(apply, 'TransactionalPersistStore.transaction');
         this.assertWritable();
         this.finishCommit();
         // The WAL owns only this namespace. Descendant writes keep their own frame boundary.
@@ -114,7 +140,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         let result!: T;
         const writes: Writes = new Map();
         const store = new PersistStore(this.prefix, this, { scheduleEndOfFrame: () => {} });
-        const stage: TransactionStage = { writes, store };
+        const stage: TransactionStage = { writes, store, reads: new Map() };
         this.stage = stage;
         transactionOwner = this.identity;
         let publish: () => void;
@@ -124,14 +150,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
                 if (stage.abort) throw stage.abort.error;
                 const report = store.flush();
                 if (report.failures.length) throw report.failures[0].error;
-                if (writes.size) {
-                    // Both replicas must describe this commit. An older balance paired with a newer receipt loses a grant.
-                    for (const [slot, value] of writes) {
-                        const id = slot.slice(this.prefix.length);
-                        if (!id.startsWith('@')) writes.set(slotPaths(this.prefix, id).backup, value);
-                    }
-                    this.journal.commit(this.disk, writes);
-                }
+                if (writes.size) this.journal.commit(this.disk, writes);
             });
         } catch (error) {
             this.changed.clear();
@@ -157,6 +176,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     /** 按账本标识打开或复用已加载的收据账本。用 validateState 定义磁盘数据的校验边界。 */
     openLedger<T>(options: ReceiptStoreOptions<T>): ReceiptStore<T> {
         this.assertWritable();
+        assertBusinessKey(options.ledgerId);
         const version = options.version ?? 1;
         const existing = this.ledgers.get(options.ledgerId);
         if (existing) {
@@ -168,7 +188,8 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
             );
             return ledger;
         }
-        const ledger = new ReceiptStore(this, options);
+        const ledger = new ReceiptStore(this, options, this.ledgerWriter);
+        this.journal.reserveLedger(options.ledgerId);
         this.ledgers.set(options.ledgerId, { version, ledger });
         return ledger;
     }
@@ -203,8 +224,15 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         });
     }
 
-    private get store(): PersistStoreContract {
-        this.finishCommit();
+    private preferences(key: PersistKey<unknown>, writing = false): PersistStoreContract {
+        const external = !(this.ordinary instanceof PersistStore);
+        // 暂存区使用独立的缓存标记，第三方存储也不会自动检查当前物理后端的保留键。
+        if (this.stage || external) this.journal.assertPreference(key.id);
+        if (writing) {
+            this.assertWritable();
+            if (this.stage && external) this.changed.set(key.id, key);
+            this.finishCommit();
+        }
         return this.stage?.store ?? this.ordinary;
     }
 
@@ -223,35 +251,34 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     }
     /** 便捷取值，普通键损坏时回退默认值，版本过新时抛错。 */
     get<T>(key: PersistKey<T>): T {
+        const store = this.preferences(key);
         if (!this.stage && this.journal.contains(this.prefix + key.id) && !(this.ordinary instanceof PersistStore)) {
-            const result = this.read(key);
+            const result = readDualSlot(this, this.prefix, key);
             forgeInvariant(result.status !== 'incompatible', 'FORGE_STORAGE_INCOMPATIBLE', key.id);
             return hasReadValue(result) ? result.value : key.defaultValue();
         }
-        return (this.stage?.store ?? this.ordinary).get(key);
+        return store.get(key);
     }
     /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
     read<T>(key: PersistKey<T>) {
+        const store = this.preferences(key);
         if (!this.stage && this.journal.contains(this.prefix + key.id) && !(this.ordinary instanceof PersistStore))
             return readDualSlot(this, this.prefix, key);
-        return (this.stage?.store ?? this.ordinary).read(key);
+        return store.read(key);
     }
     /** 事务中暂存本键，提交成功后一起发布。事务外按该协调器所用普通存储的策略写入。 */
     set<T>(key: PersistKey<T>, value: T): void {
-        this.assertWritable();
-        if (this.stage && !(this.ordinary instanceof PersistStore)) this.changed.set(key.id, key);
-        this.store.set(key, value);
+        this.preferences(key, true).set(key, value);
     }
     /** 移除该键的主槽、备份与本地待写值。 */
     remove<T>(key: PersistKey<T>): void {
-        this.assertWritable();
-        if (this.stage && !(this.ordinary instanceof PersistStore)) this.changed.set(key.id, key);
-        this.store.remove(key);
+        this.preferences(key, true).remove(key);
     }
     /** 同步刷盘并返回逐键报告，传 false 只处理当前命名空间。 */
     flush(includeDescendants = true) {
         this.assertWritable();
-        return this.store.flush(includeDescendants);
+        this.finishCommit();
+        return (this.stage?.store ?? this.ordinary).flush(includeDescendants);
     }
     /** 在开始事务前取得子命名空间的协调器，同一次事务只能写入一个命名空间。 */
     in(namespace: string): TransactionalPersistStore {
@@ -299,18 +326,23 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
 
     /** 读取物理槽位，依次查看当前事务、已提交日志和磁盘。缺键时返回 null。 */
     getItem(key: string): string | null {
-        if (this.stage?.writes.has(key)) return this.stage.writes.get(key)!;
-        return this.journal.getItem(this.disk, key);
+        const stage = this.stage;
+        if (!stage) return this.journal.getItem(this.disk, key);
+        if (stage.writes.has(key)) return stage.writes.get(key)!;
+        if (stage.reads.has(key)) return stage.reads.get(key)!;
+        const value = this.journal.getItem(this.disk, key);
+        stage.reads.set(key, value);
+        return value;
     }
     /** 底层双槽写入入口，仅接受本命名空间的槽位和有效的存档封装。普通业务值通过 set 写入。 */
     setItem(key: string, value: string): void {
         this.assertWritable();
         this.finishCommit();
         if (this.stage) {
-            this.stageWrite(this.stage.writes, key, value);
+            this.stageWrite(key, value);
         } else {
             forgeInvariant(this.journal.ownsSlot(key), 'FORGE_STORAGE_KEY_INVALID', key);
-            this.journal.validateSlot(value);
+            parseEnvelope(value, key);
             this.disk.setItem(key, value);
             this.journal.invalidateSlot(key);
         }
@@ -320,7 +352,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         this.assertWritable();
         this.finishCommit();
         if (this.stage) {
-            this.stageWrite(this.stage.writes, key, null);
+            this.stageWrite(key, null);
         } else {
             forgeInvariant(this.journal.ownsSlot(key), 'FORGE_STORAGE_KEY_INVALID', key);
             this.disk.removeItem(key);

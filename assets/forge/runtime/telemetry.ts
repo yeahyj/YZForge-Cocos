@@ -62,10 +62,13 @@ export class RuntimeTelemetry {
     }
     /** 查看最近 UI 或资源操作的样本，按记录顺序返回。 */
     inspect(domain: 'ui' | 'asset'): readonly RuntimeTiming[] {
-        const ordered =
-            this.ring.length === this.capacity
-                ? [...this.ring.slice(this.cursor), ...this.ring.slice(0, this.cursor)]
-                : this.ring;
-        return Object.freeze(ordered.filter((entry) => entry.kind.startsWith(domain + '.')));
+        const records: RuntimeTiming[] = [];
+        const start = this.ring.length === this.capacity ? this.cursor : 0;
+        const prefix = domain + '.';
+        for (let i = 0; i < this.ring.length; i++) {
+            const sample = this.ring[(start + i) % this.capacity];
+            if (sample.kind.startsWith(prefix)) records.push(sample);
+        }
+        return Object.freeze(records);
     }
 }

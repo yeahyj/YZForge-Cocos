@@ -63,6 +63,8 @@ export interface NodeHostAdapter<TNode extends RuntimeNode = RuntimeNode> {
 
     /** 写入文本节点的显示内容。 */
     setLabelText(node: TNode, text: string): void;
+    /** 读取节点的当前精灵资源，供临时覆盖后恢复。 */
+    getSpriteAsset?(node: TNode): unknown;
     /** 将已加载图片资产分配给目标节点。 */
     setSpriteAsset(node: TNode, spriteAsset: unknown): void;
     /** 监听节点点击，返回解绑定函数。 */

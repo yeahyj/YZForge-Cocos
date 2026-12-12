@@ -2,14 +2,23 @@ import { decodeUuid } from './asset-metadata.mjs';
 
 const deref = (records, ref) => (ref?.__id__ === undefined ? ref : records[ref.__id__]);
 
-export function selectPrefabNode(root, path) {
+/** Reuse sibling indexes only while checking one fully expanded, immutable view instance. */
+export function selectPrefabNode(root, path, indexes = new Map()) {
     let node = root;
     if (path)
         for (const segment of path.split('/')) {
-            const matches = node.children.filter((child) => child.name === segment);
-            if (matches.length !== 1)
-                return { problem: (matches.length ? 'ambiguous sibling' : 'missing node') + ' "' + segment + '"' };
-            node = matches[0];
+            let siblings = indexes.get(node);
+            if (!siblings) {
+                siblings = new Map();
+                for (const child of node.children) {
+                    const name = child.name;
+                    siblings.set(name, siblings.has(name) ? null : child);
+                }
+                indexes.set(node, siblings);
+            }
+            node = siblings.get(segment);
+            if (!node)
+                return { problem: (node === null ? 'ambiguous sibling' : 'missing node') + ' "' + segment + '"' };
         }
     return { node };
 }
@@ -22,6 +31,7 @@ export async function prefabTree(records, loadPrefab, ancestors = new Set()) {
 
     // Serialized indices are local to one expansion. Two instances of the same asset own distinct nodes.
     const objects = new Map();
+    const expanded = new Set();
     const components = [];
     const propertyRefs = [];
     const targetRefs = [];
@@ -32,6 +42,9 @@ export async function prefabTree(records, loadPrefab, ancestors = new Set()) {
         return comp;
     }
     async function expand(raw) {
+        if (!raw) throw Error('Missing node in serialized hierarchy');
+        if (expanded.has(raw)) throw Error('Repeated or cyclic node in serialized hierarchy: ' + raw._name);
+        expanded.add(raw);
         const info = deref(records, raw._prefab);
         for (const ref of info?.targetOverrides ?? []) targetRefs.push(deref(records, ref));
         const instance = deref(records, info?.instance);
@@ -97,7 +110,10 @@ export async function prefabTree(records, loadPrefab, ancestors = new Set()) {
             if (ref?.__id__ !== undefined) comp.references.set(field, object(ref));
         }
     }
-    for (const { comp, field, value } of propertyRefs) comp.references.set(field, object(value));
+    for (const { comp, field, value } of propertyRefs) {
+        if (value == null) comp.references.delete(field);
+        else comp.references.set(field, object(value));
+    }
     const indexed = (ref, info) => {
         const root = object(ref);
         if (!info) return root;
@@ -105,10 +121,10 @@ export async function prefabTree(records, loadPrefab, ancestors = new Set()) {
         return hit?.comp ?? hit;
     };
     for (const override of targetRefs) {
-        if (override.propertyPath?.length !== 1 || !override.targetInfo) continue;
+        if (override.propertyPath?.length !== 1) continue;
         const source = indexed(override.source, override.sourceInfo);
         const target = indexed(override.target, override.targetInfo);
-        if (source?.references && target) source.references.set(override.propertyPath[0], target);
+        if (source?.references) source.references.set(override.propertyPath[0], target);
     }
     return tree;
 }

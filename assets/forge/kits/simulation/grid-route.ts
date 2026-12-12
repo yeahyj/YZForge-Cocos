@@ -20,9 +20,17 @@ export function gridRoute(
         'FORGE_GRID_BOUNDS',
         'Grid dimensions and route endpoints must be valid',
     );
-    if (!walkable(from) || !walkable(to)) return undefined;
+    if (!walkable(from)) return undefined;
+    if (from === to) return Object.freeze([from]);
+    if (!walkable(to)) return undefined;
     const parents = new Map<number, number>([[from, from]]);
     const frontier = [from];
+    const visit = (cell: number, next: number) => {
+        if (parents.has(next)) return;
+        // 不可走的格子也标记为已访问，避免从多个方向重复查询同一障碍。
+        parents.set(next, cell);
+        if (next === to || walkable(next)) frontier.push(next);
+    };
     for (let cursor = 0; cursor < frontier.length; cursor++) {
         const cell = frontier[cursor];
         if (cell === to) {
@@ -31,17 +39,10 @@ export function gridRoute(
             return Object.freeze(result.reverse());
         }
         const x = cell % width;
-        const neighbours = [
-            x + 1 < width ? cell + 1 : -1,
-            cell + width < size ? cell + width : -1,
-            x > 0 ? cell - 1 : -1,
-            cell - width,
-        ];
-        for (const next of neighbours) {
-            if (next < 0 || parents.has(next) || !walkable(next)) continue;
-            parents.set(next, cell);
-            frontier.push(next);
-        }
+        if (x + 1 < width) visit(cell, cell + 1);
+        if (cell + width < size) visit(cell, cell + width);
+        if (x > 0) visit(cell, cell - 1);
+        if (cell >= width) visit(cell, cell - width);
     }
     return undefined;
 }

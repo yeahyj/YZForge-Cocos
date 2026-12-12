@@ -57,13 +57,14 @@ export async function createGeneratedAssets(root, files, connect = createClient)
     }
     // Once a live editor accepts the batch, it owns identity, even on a partial response.
     for (let i = 0; i < files.length; i += 12) {
-        await client.call('execute_javascript', {
+        const response = await client.call('execute_javascript', {
             context: 'editor',
             code: `async function run(env) { for (const f of env.args.files) {
-                const item = await Editor.Message.request('asset-db', 'create-asset', f.url, f.source);
-                if (!item?.uuid) throw Error('AssetDB did not create ' + f.url);
+                const item = await Editor.Message.request('asset-db', 'create-asset', f.url, f.source, {overwrite:false,rename:false});
+                if (!item?.uuid || item.url !== f.url) throw Error('AssetDB did not create ' + f.url);
             } return true; }`,
             args: { files: files.slice(i, i + 12).map((f) => ({ url: 'db://' + f.relPosix, source: f.content })) },
         });
+        if (response?.data?.ok === false) throw Error(response.data.error?.message ?? 'AssetDB batch creation failed');
     }
 }

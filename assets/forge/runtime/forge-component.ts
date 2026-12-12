@@ -33,11 +33,12 @@ export class ForgeComponent extends Component {
 
     /** Creator 销毁钩子，调用 onDispose 后释放组件作用域。 */
     protected onDestroy(): void {
-        this.onDispose();
-        if (this._scope !== null) {
-            const s = this._scope;
+        try {
+            this.onDispose();
+        } finally {
+            const scope = this._scope;
             this._scope = null;
-            s.dispose();
+            scope?.dispose();
         }
     }
 }

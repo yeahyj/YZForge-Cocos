@@ -10,10 +10,9 @@ import {
 } from './iap-recovery';
 import type { ChannelCashier } from './sdk-contracts';
 import { ChannelSdkSession } from './channel-sdk-session';
-import { close, dispose, fullscreenBusy, initialize, inspect, notifyVisibility } from './sdk-operations';
 
 export type { ChannelCashier };
-/** 渠道会话构造函数的位置参数类型，供已有调用方式复用。 */
+/** 渠道依赖类型与内部构造参数保持同源。 */
 type SessionArgs = ConstructorParameters<typeof ChannelSdkSession>;
 /** 创建游戏渠道会话的依赖，推荐用命名字段装配。 */
 export interface GameSdkOptions {
@@ -128,46 +127,49 @@ export class GameSdk implements Disposable {
         return this.sdk.runtime;
     }
 
-    /** 传入 GameSdkOptions 创建渠道会话，也兼容按位置传递依赖的调用方式。 */
-    constructor(options: GameSdkOptions);
-    /** 传入 GameSdkOptions 创建渠道会话，也兼容按位置传递依赖的调用方式。 */
-    constructor(...args: SessionArgs);
-    /** 传入 GameSdkOptions 创建渠道会话，也兼容按位置传递依赖的调用方式。 */
-    constructor(...args: [GameSdkOptions] | SessionArgs) {
-        if (args.length === 1) {
-            const { config, runtime, owner, adapter, clock, audio, integrations, privacy } = args[0];
-            this.sdk = new ChannelSdkSession(config, runtime, owner, adapter, { clock, audio }, integrations, privacy);
-        } else this.sdk = new ChannelSdkSession(...args);
+    /** 使用带名称的配置和宿主依赖创建会话。 */
+    constructor({ config, runtime, owner, adapter, clock, audio, integrations, privacy }: GameSdkOptions) {
+        this.sdk = new ChannelSdkSession(config, runtime, owner, adapter, { clock, audio }, integrations, privacy);
     }
 
     /** 全屏广告或收银流程当前是否占用。 */
     get fullscreenBusy(): boolean {
-        return fullscreenBusy(this.sdk);
+        return this.sdk.videoBusy;
     }
 
     /** 初始化已登记的适配器，完成后才能使用需要就绪状态的渠道能力。 */
     initialize(): Promise<void> {
-        return initialize(this.sdk);
+        return this.sdk.operations.initialize();
     }
 
     /** 宿主前后台切换时通知渠道会话，更新横幅与生命周期订阅。 */
     notifyVisibility(visible: boolean): void {
-        return notifyVisibility(this.sdk, visible);
+        return this.sdk.operations.notifyVisibility(visible);
     }
 
     /** 查看初始化阶段、平台能力、模拟及全屏占用情况。 */
     inspect() {
-        return inspect(this.sdk);
+        const sdk = this.sdk;
+        return Object.freeze({
+            phase: sdk.operations.phase,
+            integration: sdk.config.sdk.integration,
+            targetPlatform: sdk.config.platform,
+            runtime: sdk.runtime,
+            capabilities: sdk.capabilities,
+            simulated: !!sdk.simulation,
+            videoBusy: sdk.videoBusy,
+            lastRewardedCompletedAt: sdk.lastRewardedCompletedAt,
+        });
     }
 
     /** 启动关闭过程，适用于同步作用域清理。 */
     dispose(): void {
-        return dispose(this.sdk);
+        return this.sdk.operations.dispose();
     }
 
     /** 等待在途操作收尾并释放适配器。需要确认清理完成时使用。 */
     close(): Promise<void> {
-        return close(this.sdk);
+        return this.sdk.operations.close();
     }
 }
 

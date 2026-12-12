@@ -55,7 +55,10 @@ export function createCocosAudioBackend(parentNode: Node, maxSfxVoices = 16): Au
             src.playOnAwake = false;
             let endedCb: (() => void) | null = null;
             const onEnded = () => {
-                endedCb?.();
+                const notify = endedCb;
+                endedCb = null;
+                if (isValid(src, true)) src.clip = null;
+                notify?.();
             };
             voiceNode.on(AudioSource.EventType.ENDED, onEnded);
 
@@ -96,8 +99,11 @@ export function createCocosAudioBackend(parentNode: Node, maxSfxVoices = 16): Au
     return {
         ...backend,
         dispose() {
-            backend.dispose();
-            if (isValid(audioRoot, true)) audioRoot.destroy();
+            try {
+                backend.dispose();
+            } finally {
+                if (isValid(audioRoot, true)) audioRoot.destroy();
+            }
         },
     };
 }

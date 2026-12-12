@@ -9,7 +9,7 @@ export interface FixedStepClockOptions {
     readonly fixedDeltaMs?: number;
     /** 单次推进最多补算多少步，默认 8。 */
     readonly maxCatchUpSteps?: number;
-    /** 初始模拟速度倍率，默认 1。 */
+    /** 初始模拟速度倍率，范围 0 至 32，默认 1。 */
     readonly initialTimeScale?: number;
 }
 
@@ -18,36 +18,31 @@ export class FixedStepClock implements FixedStepClockContract {
     /** 每一步的模拟时长，单位毫秒。 */
     readonly fixedDeltaMs: number;
     private readonly maxCatchUpSteps: number;
-    private _timeScale: number;
+    private _timeScale = 1;
     private _paused = false;
     private _hitstopRemainingMs = 0;
     private _accumulatorMs = 0;
-    private _elapsedSimMs = 0;
     private _tickCount = 0;
 
     /** 按配置创建模拟时钟，每帧调用 step 推进。 */
     constructor(options: FixedStepClockOptions = {}) {
         const fixedDeltaMs = options.fixedDeltaMs ?? 1000 / 60;
         const maxCatchUpSteps = options.maxCatchUpSteps ?? 8;
-        const initialTimeScale = options.initialTimeScale ?? 1;
         forgeInvariant(
             Number.isFinite(fixedDeltaMs) && fixedDeltaMs > 0,
             'FORGE_INVALID_SIM_CLOCK',
             'fixedDeltaMs must be positive and finite',
         );
         forgeInvariant(
-            Number.isInteger(maxCatchUpSteps) && maxCatchUpSteps >= 1,
+            Number.isSafeInteger(maxCatchUpSteps) &&
+                maxCatchUpSteps >= 1 &&
+                Number.isFinite(fixedDeltaMs * maxCatchUpSteps),
             'FORGE_INVALID_SIM_CLOCK',
             'maxCatchUpSteps must be an integer >= 1',
         );
-        forgeInvariant(
-            Number.isFinite(initialTimeScale) && initialTimeScale >= 0,
-            'FORGE_INVALID_SIM_CLOCK',
-            'initialTimeScale must be >= 0',
-        );
         this.fixedDeltaMs = fixedDeltaMs;
         this.maxCatchUpSteps = maxCatchUpSteps;
-        this._timeScale = initialTimeScale;
+        this.setTimeScale(options.initialTimeScale ?? 1);
     }
 
     /** 当前模拟时间倍率。 */
@@ -67,7 +62,7 @@ export class FixedStepClock implements FixedStepClockContract {
 
     /** 累计模拟毫秒数。 */
     get elapsedSimMs(): number {
-        return this._elapsedSimMs;
+        return this._tickCount * this.fixedDeltaMs;
     }
 
     /** 累计固定步数。 */
@@ -101,50 +96,22 @@ export class FixedStepClock implements FixedStepClockContract {
     /** 传入本帧真实经过的毫秒数，得到需要执行的步数及插值比例。 */
     step(realDeltaMs: number): SimStepResult {
         forgeInvariant(Number.isFinite(realDeltaMs) && realDeltaMs >= 0, 'FORGE_INVALID_DELTA', 'realDeltaMs >= 0');
-        if (this._paused || realDeltaMs === 0 || this._timeScale === 0) {
-            return {
-                steps: 0,
-                fixedDeltaMs: this.fixedDeltaMs,
-                alpha: this._accumulatorMs / this.fixedDeltaMs,
-                elapsedSimMs: this._elapsedSimMs,
-                tickCount: this._tickCount,
-            };
-        }
-
-        // Drain unscaled freeze-frame hitstop first
-        let effectiveRealMs = realDeltaMs;
-        if (this._hitstopRemainingMs > 0) {
-            if (effectiveRealMs <= this._hitstopRemainingMs) {
-                this._hitstopRemainingMs -= effectiveRealMs;
-                return {
-                    steps: 0,
-                    fixedDeltaMs: this.fixedDeltaMs,
-                    alpha: this._accumulatorMs / this.fixedDeltaMs,
-                    elapsedSimMs: this._elapsedSimMs,
-                    tickCount: this._tickCount,
-                };
-            }
-            effectiveRealMs -= this._hitstopRemainingMs;
-            this._hitstopRemainingMs = 0;
-        }
-
-        const scaledMs = effectiveRealMs * this._timeScale;
-        const maxAccum = this.fixedDeltaMs * this.maxCatchUpSteps;
-        this._accumulatorMs = Math.min(maxAccum, this._accumulatorMs + scaledMs);
-
         let steps = 0;
-        while (this._accumulatorMs + 1e-9 >= this.fixedDeltaMs && steps < this.maxCatchUpSteps) {
-            this._accumulatorMs = Math.max(0, this._accumulatorMs - this.fixedDeltaMs);
-            this._elapsedSimMs += this.fixedDeltaMs;
-            this._tickCount++;
-            steps++;
+        if (!this._paused && realDeltaMs > 0 && this._timeScale > 0) {
+            const frozenMs = Math.min(realDeltaMs, this._hitstopRemainingMs);
+            this._hitstopRemainingMs -= frozenMs;
+            const total = this._accumulatorMs + (realDeltaMs - frozenMs) * this._timeScale;
+            // 按步数而非毫秒容错，以免极小步长在不足一步时被误触发。
+            const count = total / this.fixedDeltaMs;
+            steps = Math.min(this.maxCatchUpSteps, Math.floor(count + 1e-12));
+            this._accumulatorMs = steps === this.maxCatchUpSteps ? 0 : Math.max(0, total - steps * this.fixedDeltaMs);
+            this._tickCount += steps;
         }
-
         return {
             steps,
             fixedDeltaMs: this.fixedDeltaMs,
-            alpha: Math.min(0.999999, Math.max(0, this._accumulatorMs / this.fixedDeltaMs)),
-            elapsedSimMs: this._elapsedSimMs,
+            alpha: this._accumulatorMs / this.fixedDeltaMs,
+            elapsedSimMs: this.elapsedSimMs,
             tickCount: this._tickCount,
         };
     }
@@ -154,7 +121,6 @@ export class FixedStepClock implements FixedStepClockContract {
         this._paused = false;
         this._hitstopRemainingMs = 0;
         this._accumulatorMs = 0;
-        this._elapsedSimMs = 0;
         this._tickCount = 0;
     }
 }

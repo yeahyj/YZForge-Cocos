@@ -1,6 +1,7 @@
 import type {
     ManagedViewInstance,
     OpenOptions,
+    ScopeContract,
     OpenResult,
     UILayer,
     ViewCachePolicy,
@@ -22,7 +23,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     params: P,
     instanceId: number,
     requestedAtMs: number,
-    options: OpenOptions,
+    owner: ScopeContract,
     timing?: TimingSample,
 ): Promise<OpenResult<R>> {
     if (stack.disposed) {
@@ -31,7 +32,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
             error: new ForgeError('FORGE_UI_DISPOSED', 'UIManager is disposed'),
         });
     }
-    if (options?.owner?.disposed) {
+    if (owner.disposed) {
         return Object.freeze({ status: 'cancelled' });
     }
 
@@ -53,13 +54,13 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
             try {
                 await loadTask;
             } catch (error) {
-                if (options?.owner?.disposed || stack.disposed) {
+                if (owner.disposed || stack.disposed) {
                     return Object.freeze({ status: 'cancelled' });
                 }
-                stack.opts.onError?.(error);
+                stack.report(error);
                 return Object.freeze({ status: 'failed', error });
             }
-            if (options?.owner?.disposed || stack.disposed) {
+            if (owner.disposed || stack.disposed) {
                 return Object.freeze({ status: 'cancelled' });
             }
             registration = stack.descriptors.get(key.id);
@@ -67,7 +68,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     }
     if (!registration) {
         const err = new ForgeError('FORGE_UI_VIEW_NOT_REGISTERED', `View "${key.id}" is not registered`);
-        stack.opts.onError?.(err);
+        stack.report(err);
         return Object.freeze({ status: 'failed', error: err });
     }
     timing?.stage('code');
@@ -76,14 +77,13 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
             'FORGE_UI_LAYER_MISMATCH',
             `ViewKey "${key.id}" declared layer "${key.layer}" but registered as "${registration.descriptor.key.layer}"`,
         );
-        stack.opts.onError?.(err);
+        stack.report(err);
         return Object.freeze({ status: 'failed', error: err });
     }
 
     const descriptor = registration.descriptor as unknown as ViewDescriptor<P, R, UILayer, TNode>;
     const request = stack.preparing.get(instanceId);
     if (request) request.registration = registration;
-    const owner = options.owner ?? stack.rootScope;
     const cachePolicy: ViewCachePolicy = descriptor.cachePolicy ?? 'none';
     let pooled = stack.idlePool.get(key.id);
     if (pooled) {
@@ -98,10 +98,20 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     const visualScope = shellScope.child('visual:g' + generation);
     let viewInstance: ManagedViewInstance<P, R, TNode> | undefined = pooled?.view as
         ManagedViewInstance<P, R, TNode> | undefined;
+    const host = stack.opts.host;
+    const layer = descriptor.key.layer;
+    const isModal =
+        descriptor.modal ?? (layer === 'popup' || (layer === 'overlay' && descriptor.overlayKind === 'loading'));
+    const layerRoot = stack.layerRoots[layer];
+    let blockerNode: TNode | null = null;
     const discard = () => {
-        if (viewInstance && !stack.opts.host.isDestroyed(viewInstance.node))
-            stack.opts.host.destroyNode(viewInstance.node);
-        if (!shellScope.disposed) shellScope.dispose();
+        stack.cleanup(() => {
+            if (blockerNode && !host.isDestroyed(blockerNode)) host.destroyNode(blockerNode);
+        });
+        stack.cleanup(() => {
+            if (viewInstance && !host.isDestroyed(viewInstance.node)) host.destroyNode(viewInstance.node);
+        });
+        stack.cleanup(() => shellScope.dispose());
     };
     const detach = owner.onDispose(discard);
     const tasks: Promise<unknown>[] = [];
@@ -134,11 +144,23 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
         }
         timing?.stage('prepare');
         viewInstance ??= descriptor.createView(prefabAsset, visualScope);
+        if (owner.disposed || stack.disposed) {
+            discard();
+            return { status: 'cancelled' };
+        }
+        // 接入宿主时，激活、挂载和模态遮罩都可能触发组件回调或抛错。
+        if (isModal) {
+            blockerNode = host.createFullscreenChild(layerRoot, `ModalBlocker_${key.id}_${instanceId}`);
+            host.setInputBlocked(blockerNode, true);
+        }
+        host.setInputBlocked(viewInstance.node, true);
+        host.setActive(viewInstance.node, true);
+        host.appendChild(layerRoot, viewInstance.node);
     } catch (error) {
         void Promise.allSettled(tasks);
         discard();
         if (owner.disposed || stack.disposed) return { status: 'cancelled' };
-        stack.opts.onError?.(error);
+        stack.report(error);
         return { status: 'failed', error };
     } finally {
         detach();
@@ -151,20 +173,6 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     timing?.stage('resources');
     const preparedAtMs = stack.opts.clock.deviceNowMs();
     const businessScope = visualScope.child('business');
-    const layer = descriptor.key.layer;
-    const isModal =
-        descriptor.modal ?? (layer === 'popup' || (layer === 'overlay' && descriptor.overlayKind === 'loading'));
-
-    const layerRoot = stack.layerRoots[layer];
-    let blockerNode: TNode | null = null;
-    if (isModal) {
-        blockerNode = stack.opts.host.createFullscreenChild(layerRoot, `ModalBlocker_${key.id}_${instanceId}`);
-        stack.opts.host.setInputBlocked(blockerNode, true);
-    }
-
-    stack.opts.host.setInputBlocked(viewNode, true); // Locked during mount/enter transition until interactive!
-    stack.opts.host.setActive(viewNode, true);
-    stack.opts.host.appendChild(layerRoot, viewNode);
 
     let resolveOpen!: (res: OpenResult<R>) => void;
     const openPromise = new Promise<OpenResult<R>>((resolve) => {
@@ -213,16 +221,9 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
         },
     });
 
-    // Tie caller `owner` disposal to force-closing this view!
-    const detachOwner = options?.owner
-        ? options.owner.onDispose(() => {
-              if (record.closingPromise !== null) {
-                  record.forceAbortExit?.();
-              } else {
-                  void beginTwoPhaseClose(stack, record, Object.freeze({ status: 'cancelled' }), true);
-              }
-          })
-        : () => {};
+    const detachOwner = owner.onDispose(() => {
+        void beginTwoPhaseClose(stack, record, Object.freeze({ status: 'cancelled' }), true);
+    });
     visualScope.onDispose(detachOwner);
 
     const mount = async () => {
@@ -252,11 +253,8 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
                 timing?.end('ok');
             }
         } catch (error) {
-            try {
-                stack.opts.onError?.(error);
-            } finally {
-                await beginTwoPhaseClose(stack, record, Object.freeze({ status: 'failed', error }), true);
-            }
+            stack.report(error);
+            await beginTwoPhaseClose(stack, record, Object.freeze({ status: 'failed', error }), true);
         }
     };
     void mount();
@@ -287,15 +285,7 @@ export function openInternal<TNode extends RuntimeNode, P, R>(
     if (options?.owner?.disposed) return Promise.resolve({ status: 'cancelled' });
     const request = stack.startRequest(key, options?.owner);
     const timing = stack.opts.telemetry?.begin('ui.open', key.id);
-    const task = openMeasured(
-        stack,
-        key,
-        params,
-        request.id,
-        request.requestedAtMs,
-        { ...options, owner: request.scope },
-        timing,
-    );
+    const task = openMeasured(stack, key, params, request.id, request.requestedAtMs, request.scope, timing);
     return Promise.race([request.cancelled, task])
         .finally(request.finish)
         .then((result) => {

@@ -46,7 +46,7 @@ export interface BattleInstallContext<TNode> extends ViewModuleContext<TNode> {
 }
 
 /** 代码分包入口约定。启动层加载入口类后调用 install。 */
-export interface FeatureBundleInstaller<C, R> {
-    /** 使用所给上下文注册本分包的功能，返回值由安装方约定。 */
-    install(context: C): R;
+export interface FeatureBundleInstaller<C> {
+    /** 安装在入口加载完成后执行，视图注册统一归属于分包作用域。 */
+    install(context: C): void;
 }

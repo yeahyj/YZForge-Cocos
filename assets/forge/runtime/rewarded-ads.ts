@@ -8,8 +8,7 @@ import type {
 } from '../contracts';
 import { foregroundDeadline } from '../core/clock';
 import type { ChannelSdkSession } from './channel-sdk-session';
-import { createSdkAbortController } from './sdk-lifecycle';
-import { refreshBanners, trackPhysical } from './sdk-scheduling';
+import { beginVideo } from './sdk-scheduling';
 import { Scope } from '../core/scope';
 import { signal } from '../core/signals';
 
@@ -263,7 +262,7 @@ export function channelRewardedAds(
         driver: {
             isAvailable(placement) {
                 return (
-                    sdk.phase === 'ready' &&
+                    sdk.operations.phase === 'ready' &&
                     !sdk.videoBusy &&
                     Boolean(sdk.adapter.rewardedVideo) &&
                     Boolean(
@@ -274,19 +273,19 @@ export function channelRewardedAds(
                 );
             },
             loadAndShow(placement, callbacks) {
-                const operation = createSdkAbortController();
-                sdk.videoBusy = true;
-                refreshBanners(sdk);
-                const request = Promise.resolve().then(() =>
+                const operation = beginVideo(sdk, (signal) =>
                     sdk.adapter.rewardedVideo!(
                         Object.prototype.hasOwnProperty.call(sdk.config.sdk.ads, placement)
                             ? sdk.config.sdk.ads[placement]
                             : '',
-                        operation.signal,
+                        signal,
                         callbacks.onShown,
                     ),
                 );
-                const physical = trackPhysical(sdk, request, 'rewarded-video')
+                sdk.videoBusy = true;
+                sdk.banners.refresh();
+                const physical = sdk.calls
+                    .track(operation.request, 'rewarded-video')
                     .then(
                         (result) => {
                             if (result.status === 'unknown') callbacks.onError('Unconfirmed ad completion');
@@ -295,10 +294,9 @@ export function channelRewardedAds(
                         (error) => callbacks.onError(String(error)),
                     )
                     .finally(() => {
-                        operation.dispose();
                         sdk.videoBusy = false;
                         presentation = undefined;
-                        refreshBanners(sdk);
+                        sdk.banners.refresh();
                     });
                 presentation = physical;
                 return () => {

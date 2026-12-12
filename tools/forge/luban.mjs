@@ -31,11 +31,11 @@ async function fileExists(p) {
 
 export async function resolveDotnet8(root) {
     const localBin = resolve(root, 'tools/luban/.dotnet', process.platform === 'win32' ? 'dotnet.exe' : 'dotnet');
-    if (await fileExists(localBin)) return localBin;
-
-    const probe = await execProc('dotnet', ['--list-runtimes'], root);
-    if (probe.code === 0 && /Microsoft\.NETCore\.App (?:8|9|1\d)\./.test(probe.stdout)) {
-        return 'dotnet';
+    // Luban.runtimeconfig.json 固定 net8.0。只安装其他主版本时仍需准备 .NET 8。
+    const candidates = (await fileExists(localBin)) ? [localBin, 'dotnet'] : ['dotnet'];
+    for (const bin of candidates) {
+        const probe = await execProc(bin, ['--list-runtimes'], root);
+        if (probe.code === 0 && /Microsoft\.NETCore\.App 8\./.test(probe.stdout)) return bin;
     }
     return null;
 }
@@ -46,7 +46,7 @@ export async function setupLubanToolchain(root = process.cwd()) {
     const dotnetDir = resolve(lubanRoot, '.dotnet');
     await mkdir(lubanRoot, { recursive: true });
 
-    let dllPath = resolve(binDir, 'Luban.dll');
+    const dllPath = resolve(binDir, 'Luban.dll');
     if (!(await fileExists(dllPath))) {
         const tmpRepo = await mkdtemp(join(tmpdir(), 'forge-luban-fetch-'));
         try {
@@ -66,8 +66,9 @@ export async function setupLubanToolchain(root = process.cwd()) {
             if (clone.code !== 0) throw new Error(`Failed cloning Luban binary mirror: ${clone.stderr}`);
             const sparse = await execProc('git', ['-C', tmpRepo, 'sparse-checkout', 'set', 'Tools/Luban'], root);
             if (sparse.code !== 0) throw new Error(`Failed sparse-checkout Tools/Luban: ${sparse.stderr}`);
-            await rm(binDir, { recursive: true, force: true });
-            await cp(join(tmpRepo, 'Tools/Luban'), binDir, { recursive: true });
+            const source = join(tmpRepo, 'Tools/Luban');
+            if (!(await fileExists(join(source, 'Luban.dll')))) throw Error('Luban.dll missing from mirror');
+            await cp(source, binDir, { recursive: true, force: false });
         } finally {
             await rm(tmpRepo, { recursive: true, force: true });
         }
@@ -76,46 +77,44 @@ export async function setupLubanToolchain(root = process.cwd()) {
     let dotnetBin = await resolveDotnet8(root);
     if (!dotnetBin) {
         await mkdir(dotnetDir, { recursive: true });
-        if (process.platform === 'win32') {
-            const scriptPath = join(tmpdir(), 'forge-dotnet-install.ps1');
-            const res = await fetch('https://dot.net/v1/dotnet-install.ps1');
-            if (!res.ok) throw new Error(`Failed downloading dotnet-install.ps1: HTTP ${res.status}`);
-            await writeFile(scriptPath, await res.text(), 'utf8');
-            const install = await execProc(
-                'pwsh',
-                [
-                    '-NoProfile',
-                    '-ExecutionPolicy',
-                    'Bypass',
-                    '-File',
-                    scriptPath,
-                    '-Channel',
-                    '8.0',
-                    '-Runtime',
-                    'dotnet',
-                    '-InstallDir',
-                    dotnetDir,
-                    '-NoPath',
-                ],
-                root,
-            );
-            if (install.code !== 0) throw new Error(`dotnet-install failed: ${install.stderr || install.stdout}`);
-        } else {
-            const scriptPath = join(tmpdir(), 'forge-dotnet-install.sh');
-            const res = await fetch('https://dot.net/v1/dotnet-install.sh');
-            if (!res.ok) throw new Error(`Failed downloading dotnet-install.sh: HTTP ${res.status}`);
-            await writeFile(scriptPath, await res.text(), { mode: 0o755 });
-            const install = await execProc(
-                'bash',
-                [scriptPath, '--channel', '8.0', '--runtime', 'dotnet', '--install-dir', dotnetDir, '--no-path'],
-                root,
-            );
-            if (install.code !== 0) throw new Error(`dotnet-install failed: ${install.stderr || install.stdout}`);
+        const stage = await mkdtemp(join(tmpdir(), 'forge-dotnet-'));
+        try {
+            const windows = process.platform === 'win32';
+            const script = windows ? 'dotnet-install.ps1' : 'dotnet-install.sh';
+            const path = join(stage, script);
+            const res = await fetch('https://dot.net/v1/' + script);
+            if (!res.ok) throw Error('Failed downloading ' + script + ': HTTP ' + res.status);
+            await writeFile(path, await res.text(), { flag: 'wx' });
+            const install = windows
+                ? await execProc(
+                      'pwsh',
+                      [
+                          '-NoProfile',
+                          '-File',
+                          path,
+                          '-Channel',
+                          '8.0',
+                          '-Runtime',
+                          'dotnet',
+                          '-InstallDir',
+                          dotnetDir,
+                          '-NoPath',
+                      ],
+                      root,
+                  )
+                : await execProc(
+                      'bash',
+                      [path, '--channel', '8.0', '--runtime', 'dotnet', '--install-dir', dotnetDir, '--no-path'],
+                      root,
+                  );
+            if (install.code !== 0) throw new Error('dotnet-install failed: ' + (install.stderr || install.stdout));
+        } finally {
+            await rm(stage, { recursive: true, force: true });
         }
         dotnetBin = await resolveDotnet8(root);
     }
 
-    dllPath = resolve(binDir, 'Luban.dll');
+    if (!dotnetBin) throw Error('Unable to locate the installed .NET 8 runtime');
     return { dotnetBin, dllPath };
 }
 
@@ -167,7 +166,7 @@ export async function compileLuban(root, lubanConfig, { write = true, stagedConf
     const dotnetBin = await resolveDotnet8(root);
     if (!dotnetBin) {
         diagnostics.push(
-            createDiagnostic('FORGE_LUBAN_DOTNET_MISSING', 'Luban requires .NET 8+ runtime', {
+            createDiagnostic('FORGE_LUBAN_DOTNET_MISSING', 'Luban requires .NET 8 runtime', {
                 root,
                 hint: 'Run "npm run forge -- luban-setup" to install portable .NET 8 into tools/luban/.dotnet.',
             }),

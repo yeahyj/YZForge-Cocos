@@ -92,13 +92,13 @@ export const BattleAssets = Object.freeze({
     ),
 });
 
-const ripeTreeMap: Readonly<Record<string, AssetKey<'SpriteFrame'>>> = Object.freeze({
-    plum: BattleAssets.treeRipePlum,
-    peach: BattleAssets.treeRipePeach,
-    orange: BattleAssets.treeRipeOrange,
-});
+const ripeTreeMap = new Map([
+    ['plum', BattleAssets.treeRipePlum],
+    ['peach', BattleAssets.treeRipePeach],
+    ['orange', BattleAssets.treeRipeOrange],
+]);
 
 /** 将作物表的 spriteKey 解析为成熟果树的 SpriteFrame 资源键。 */
 export function resolveRipeTreeAsset(spriteKey: string): AssetKey<'SpriteFrame'> {
-    return ripeTreeMap[spriteKey] ?? BattleAssets.treeRipePlum;
+    return ripeTreeMap.get(spriteKey) ?? BattleAssets.treeRipePlum;
 }

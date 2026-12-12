@@ -26,6 +26,10 @@ export interface Disposable {
     dispose(): void;
 }
 
+/** TypeScript 允许将返回 Promise 的函数赋给 void 回调，托管时仍需检查资源实际声明的返回类型。 */
+export type SyncDisposable<D extends Disposable> =
+    Extract<ReturnType<D['dispose']>, PromiseLike<unknown>> extends never ? D : never;
+
 // 作用域与资源清理
 
 /** 诊断用的作用域树快照，可排查界面关闭后仍存活的监听或任务。 */
@@ -61,8 +65,8 @@ export interface ScopeContract extends Disposable {
     /** 登记同步清理函数，返回的函数可撤销这次登记。 */
     onDispose<R = void>(cleanup: SyncFn<R>): () => void;
 
-    /** 托管实现 dispose 的对象，返回原对象，便于边创建边登记。 */
-    own<D extends Disposable>(resource: D): D;
+    /** 托管只会同步释放的对象，返回原对象。 */
+    own<D extends Disposable>(resource: SyncDisposable<D>): D;
 
     /** 传入会返回解绑函数的事件订阅器和处理函数，作用域销毁时自动解绑。 */
     listen<E = void>(subscribe: (handler: (event: E) => void) => () => void, handler: (event: E) => void): () => void;
@@ -234,7 +238,7 @@ export interface FixedStepClockContract {
 
 /** 为多个 UI 倒计时共享一次整秒唤醒。 */
 export interface SecondTickerContract extends Disposable {
-    /** 当前 UTC 毫秒数除以 1000 后向下取整的信号。 */
+    /** 最近一次广播的 UTC 整秒数。只有通过 ticker.subscribe 登记回调才会启动整秒唤醒。 */
     readonly second: ReadonlySignal<number>;
     /** 当前订阅该定时器的回调数量。 */
     readonly subscriberCount: number;

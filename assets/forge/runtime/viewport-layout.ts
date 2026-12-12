@@ -22,6 +22,15 @@ export function viewportInvalidator(scope: ScopeContract, queue: QueueLayout, la
         cancel = undefined;
     });
     return () => {
-        if (!scope.disposed && !running && !cancel) cancel = queue(flush);
+        if (scope.disposed || running || cancel) return;
+        let flushed = false;
+        const detach = queue(() => {
+            flushed = true;
+            flush();
+        });
+        if (!flushed) {
+            if (scope.disposed) detach();
+            else cancel = detach;
+        }
     };
 }

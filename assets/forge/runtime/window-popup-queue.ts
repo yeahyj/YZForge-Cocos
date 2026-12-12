@@ -8,7 +8,6 @@ import { open } from './window-opening';
 /** 调度顺序弹窗：当前弹窗结束后才从等待队列选择下一个。 */
 export class PopupQueue<TNode extends RuntimeNode> {
     private readonly tasks: QueuedPopupTask[] = [];
-    private nextSeq = 0;
     private pumping = false;
     /** 使用同一个窗口栈协调排队及正在显示的弹窗。 */
     constructor(private readonly stack: WindowStackState<TNode>) {}
@@ -39,7 +38,6 @@ export class PopupQueue<TNode extends RuntimeNode> {
 
         return new Promise<OpenResult<R>>((resolve) => {
             const task: QueuedPopupTask = {
-                seq: ++this.nextSeq,
                 priority: options?.priority ?? 0,
                 key: key as unknown as ViewKey<unknown, unknown, 'popup'>,
                 params,
@@ -62,33 +60,37 @@ export class PopupQueue<TNode extends RuntimeNode> {
                 });
             }
 
-            // Insert sorted by descending priority, then ascending FIFO sequence
-            let insertAt = this.tasks.length;
-            for (let i = 0; i < this.tasks.length; i++) {
-                const cur = this.tasks[i];
-                if (task.priority > cur.priority || (task.priority === cur.priority && task.seq < cur.seq)) {
-                    insertAt = i;
-                    break;
-                }
+            // 二分定位同优先级区间的右边界，同级请求按入队顺序展示。
+            let lo = 0,
+                hi = this.tasks.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (this.tasks[mid].priority < task.priority) hi = mid;
+                else lo = mid + 1;
             }
-            this.tasks.splice(insertAt, 0, task);
+            this.tasks.splice(lo, 0, task);
             this.stack.publishStack();
             void this.pump();
         });
     }
 
+    private get canOpen(): boolean {
+        if (this.stack.disposed || this.stack.popupStack.length || !this.tasks.length) return false;
+        for (const request of this.stack.preparing.values()) if (request.entry.layer === 'popup') return false;
+        return true;
+    }
+
     /** 当前允许显示时，逐个取出有效请求并在关闭后继续处理。 */
     async pump(): Promise<void> {
-        if (this.pumping || this.stack.disposed) return;
-        if (this.stack.popupStack.length > 0 || this.tasks.length === 0) return;
+        if (this.pumping || !this.canOpen) return;
 
         this.pumping = true;
         try {
-            while (!this.stack.disposed && this.stack.popupStack.length === 0 && this.tasks.length > 0) {
+            while (this.canOpen) {
                 const next = this.tasks.shift()!;
                 next.detachOwner();
-                this.stack.publishStack();
                 if (next.cancelled || next.owner?.disposed) {
+                    this.stack.publishStack();
                     next.resolve(Object.freeze({ status: 'cancelled' }));
                     continue;
                 }

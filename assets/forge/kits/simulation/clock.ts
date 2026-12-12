@@ -1,9 +1,12 @@
 import { forgeInvariant as invariant } from '@forge/core';
+import { IndexedMinHeap } from './work-queue';
 
 /** 离散时钟中等待执行的事件，按绝对微秒、优先级和登记顺序排序。 */
 interface Scheduled<T> {
     /** 用于取消本事件的编号。 */
     readonly id: number;
+    /** 在活动队列中的位置，暂停时为 -1。 */
+    heapIndex: number;
     /** 活动时为到期微秒，分组暂停时保存剩余微秒。 */
     atUs: number;
     /** 可以单独暂停的事件分组。 */
@@ -20,10 +23,12 @@ export class DiscreteEventClock<T> {
     private fractionUs = 0;
     private nextId = 0;
     private advancing = false;
-    private queue: Scheduled<T>[] = [];
-    private readonly paused = new Map<string, { since: number; events: Scheduled<T>[] }>();
+    private readonly queue = new IndexedMinHeap<Scheduled<T>>(
+        (a, b) => a.atUs - b.atUs || a.priority - b.priority || a.id - b.id,
+    );
+    private readonly events = new Map<number, Scheduled<T>>();
+    private readonly paused = new Map<string, { since: number; events: Set<Scheduled<T>> }>();
     private readonly offsets = new Map<string, number>();
-    private count = 0;
 
     /** 返回指定分组已流逝的逻辑微秒数，扣除分组暂停时间。 */
     nowFor(group: string): number {
@@ -34,32 +39,29 @@ export class DiscreteEventClock<T> {
     setPaused(group: string, paused: boolean): void {
         const current = this.paused.get(group);
         if (paused && !current) {
-            const held = { since: this.timeUs, events: this.queue.filter((event) => event.group === group) };
-            for (const event of held.events) event.atUs -= this.timeUs;
-            this.queue = this.queue.filter((event) => event.group !== group);
+            const held = { since: this.timeUs, events: new Set<Scheduled<T>>() };
+            for (const event of this.events.values()) {
+                if (event.group !== group) continue;
+                this.queue.remove(event);
+                event.atUs -= this.timeUs;
+                held.events.add(event);
+            }
             this.paused.set(group, held);
         } else if (!paused && current) {
+            for (const event of current.events) {
+                invariant(
+                    Number.isSafeInteger(event.atUs + this.timeUs),
+                    'FORGE_SIMULATION_OVERFLOW',
+                    '暂停事件恢复后的时间超出安全范围',
+                );
+            }
             this.paused.delete(group);
-            this.offsets.set(group, (this.offsets.get(group) ?? 0) + this.timeUs - current.since);
+            this.offsets.set(group, (this.offsets.get(group) ?? 0) + (this.timeUs - current.since));
             for (const event of current.events) {
                 event.atUs += this.timeUs;
-                this.insert(event);
+                this.queue.push(event);
             }
         }
-    }
-
-    // Earliest event is at the tail. Firing it does not shift the rest of the queue.
-    private insert(event: Scheduled<T>): void {
-        let low = 0,
-            high = this.queue.length;
-        while (low < high) {
-            const mid = (low + high) >>> 1;
-            const other = this.queue[mid];
-            const order = other.atUs - event.atUs || other.priority - event.priority || other.id - event.id;
-            if (order > 0) low = mid + 1;
-            else high = mid;
-        }
-        this.queue.splice(low, 0, event);
     }
 
     /** 当前全局逻辑时间，单位微秒。 */
@@ -69,7 +71,7 @@ export class DiscreteEventClock<T> {
 
     /** 已登记且尚未消费的事件数。 */
     get pending(): number {
-        return this.count;
+        return this.events.size;
     }
 
     /** 按全局绝对微秒时刻登记事件，返回可取消的编号。同一时刻优先级数值小者先执行，再按登记顺序。 */
@@ -79,33 +81,31 @@ export class DiscreteEventClock<T> {
             'FORGE_SIMULATION_SCHEDULE',
             '调度时间必须是当前或未来的安全整数微秒',
         );
-        const item = { id: ++this.nextId, atUs, priority, value, group };
+        const item = { id: ++this.nextId, atUs, priority, value, group, heapIndex: -1 };
         const held = group === undefined ? undefined : this.paused.get(group);
         if (held) {
             item.atUs -= this.timeUs;
-            held.events.push(item);
-        } else this.insert(item);
-        this.count++;
+            held.events.add(item);
+        } else this.queue.push(item);
+        this.events.set(item.id, item);
         return item.id;
     }
 
     /** 按编号取消事件，返回是否找到。 */
     cancel(id: number): boolean {
-        const remove = (queue: Scheduled<T>[]) => {
-            const index = queue.findIndex((event) => event.id === id);
-            if (index < 0) return false;
-            queue.splice(index, 1);
-            this.count--;
-            return true;
-        };
-        if (remove(this.queue)) return true;
-        for (const held of this.paused.values()) if (remove(held.events)) return true;
-        return false;
+        const item = this.events.get(id);
+        if (!item) return false;
+        if (item.heapIndex >= 0) this.queue.remove(item);
+        else this.paused.get(item.group!)!.events.delete(item);
+        this.events.delete(id);
+        return true;
     }
 
-    /** 清空活动队列并将 pending 归零。当前实现会保留暂停分组的事件，恢复该组后旧事件仍会触发，计数也可能变成负数。 */
+    /** 取消所有活动与暂停事件，保留分组的暂停状态及已流逝时间。 */
     clear(): void {
-        this.queue.length = this.count = 0;
+        this.queue.clear();
+        this.events.clear();
+        for (const held of this.paused.values()) held.events.clear();
     }
 
     /** 推进指定秒数并依次交给 consume。回调返回 false 时停在事件时刻，丢弃本帧剩余时间。 */
@@ -138,11 +138,12 @@ export class DiscreteEventClock<T> {
         this.advancing = true;
         try {
             let processed = 0;
-            while (this.queue.length) {
-                if (this.queue[this.queue.length - 1].atUs > end) break;
+            for (;;) {
+                const event = this.queue.peek();
+                if (!event || event.atUs > end) break;
                 invariant(++processed <= 100_000, 'FORGE_SIMULATION_LOOP', '同次推进中的调度次数异常');
-                const event = this.queue.pop()!;
-                this.count--;
+                this.queue.remove(event);
+                this.events.delete(event.id);
                 this.timeUs = event.atUs;
                 if (!consume(event.value)) {
                     this.fractionUs = 0;

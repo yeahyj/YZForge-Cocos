@@ -15,6 +15,7 @@ import {
     Texture2D,
 } from 'cc';
 import type { AssetKey, AssetKind, AssetTypeMap } from '../contracts';
+import { ForgeError } from '../core/errors';
 import type { AssetBackendDriver, LoadedAssetPayload } from './asset-cache';
 
 declare module '../core/contracts-assets-ui' {
@@ -69,22 +70,30 @@ function estimateAssetBytes(asset: Asset, fallback = 64 * 1024): number {
     return fallback;
 }
 
+const pendingBundles = new Map<string, Promise<AssetManager.Bundle>>();
+
+/** 同一分包的并行请求共用一次加载。成功后由 Creator 持有，失败后允许重试。 */
+export function loadCocosBundle(name: string): Promise<AssetManager.Bundle> {
+    const existing = assetManager.getBundle(name);
+    if (existing) return Promise.resolve(existing);
+    const pending = pendingBundles.get(name);
+    if (pending) return pending;
+    const task = new Promise<AssetManager.Bundle>((resolve, reject) => {
+        assetManager.loadBundle(name, (error, bundle) => {
+            if (error || !bundle)
+                reject(error ?? new ForgeError('FORGE_BUNDLE_LOAD_FAILED', 'Failed loading bundle ' + name));
+            else resolve(bundle);
+        });
+    }).finally(() => pendingBundles.delete(name));
+    pendingBundles.set(name, task);
+    return task;
+}
+
 /** 用 Creator 的分包与资产管理器实现资源加载和释放，传给 AssetCache。 */
 export function createCocosAssetDriver(): AssetBackendDriver {
-    const loadBundle = (bundleName: string): Promise<AssetManager.Bundle> => {
-        const existing = assetManager.getBundle(bundleName);
-        if (existing) return Promise.resolve(existing);
-        return new Promise((resolve, reject) => {
-            assetManager.loadBundle(bundleName, (err, bundle) => {
-                if (err || !bundle) reject(err ?? new Error(`Failed loading bundle "${bundleName}"`));
-                else resolve(bundle);
-            });
-        });
-    };
-
     return {
         async load<K extends AssetKind>(key: AssetKey<K>): Promise<LoadedAssetPayload<AssetTypeMap[K]>> {
-            const bundle = await loadBundle(key.bundle);
+            const bundle = await loadCocosBundle(key.bundle);
             const ctor = resolveCcAssetCtor(key.type);
             return new Promise<LoadedAssetPayload<AssetTypeMap[K]>>((resolve, reject) => {
                 bundle.load(key.path, ctor, (err, loaded) => {
@@ -92,11 +101,13 @@ export function createCocosAssetDriver(): AssetBackendDriver {
                         reject(err ?? new Error(`Failed loading asset "${key.id}"`));
                         return;
                     }
-                    loaded.addRef();
-                    resolve({
-                        asset: loaded as AssetTypeMap[K],
-                        byteSize: key.estimatedBytes ?? estimateAssetBytes(loaded),
-                    });
+                    try {
+                        const byteSize = key.estimatedBytes ?? estimateAssetBytes(loaded);
+                        loaded.addRef();
+                        resolve({ asset: loaded as AssetTypeMap[K], byteSize });
+                    } catch (error) {
+                        reject(error);
+                    }
                 });
             });
         },

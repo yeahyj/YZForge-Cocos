@@ -8,7 +8,9 @@ import type {
 } from '../contracts';
 import { dayIndex, dayKey as computeDayKey, nextBoundary, normalizeCalendarRules, validEpoch } from './calendar';
 import { forgeInvariant } from './errors';
-import { signal } from './signals';
+import { ScopedListeners } from './scope';
+import { deferDraftEffect, hasDraftWrites } from './signal-draft';
+import { batch, signal } from './signals';
 
 // 按服务端时间判断游戏日和跨日刷新。
 
@@ -33,12 +35,10 @@ export class CalendarClock implements CalendarClockContract {
     private anchor: CalendarAnchor | null = null;
     private lastEstimateMs: number;
     private observedDayIdx: number;
+    private boundaryRevision = 0;
     private readonly notifiedDayKeys = new Set<string>();
     private readonly dayKeySig;
-    private readonly dayListeners: Array<{
-        scope: ScopeContract;
-        listener: (newDayKey: string, observedAtMs: number) => void;
-    }> = [];
+    private readonly dayListeners = new ScopedListeners<[string, number]>();
     private stopWake = () => {};
     private stopState: () => void;
     private disposed = false;
@@ -125,45 +125,42 @@ export class CalendarClock implements CalendarClockContract {
         if (this.disposed) return this.dayKeySig.peek();
         const now = this.nowMs();
         const currentIdx = dayIndex(now, this.rules);
-        const nextKey = computeDayKey(now, this.rules);
-        const notify = currentIdx > this.observedDayIdx && !this.notifiedDayKeys.has(nextKey);
-        this.observedDayIdx = currentIdx;
-        if (notify) this.notifiedDayKeys.add(nextKey);
         this.scheduleNextBoundaryWake(now);
-        this.dayKeySig.set(nextKey);
-        if (notify) {
-            const snapshot = this.dayListeners.slice();
-            for (let i = 0; i < snapshot.length; i++) {
-                const entry = snapshot[i];
-                if (!entry.scope.disposed) {
-                    entry.listener(nextKey, now);
-                }
+        if (currentIdx === this.observedDayIdx && !hasDraftWrites()) return this.dayKeySig.peek();
+        const nextKey = computeDayKey(now, this.rules);
+        // 连续校时可能回到同一天，只有最后一次观测的时间戳和日期能一起发布。
+        const revision = ++this.boundaryRevision;
+        const publish = () => {
+            if (this.disposed || revision !== this.boundaryRevision) return;
+            const forward = currentIdx > this.observedDayIdx;
+            this.observedDayIdx = currentIdx;
+            if (!forward || this.notifiedDayKeys.has(nextKey)) return;
+            this.notifiedDayKeys.add(nextKey);
+            this.dayListeners.emit(nextKey, now);
+        };
+        const retry = () => {
+            // 服务端锚点不随信号回滚。等当前事务退出后再重算，避免在丢弃草稿时触发业务。
+            if (revision === this.boundaryRevision && currentIdx !== this.observedDayIdx) {
+                this.scheduleNextBoundaryWake(now, true);
             }
-        }
+        };
+        batch(() => {
+            this.dayKeySig.set(nextKey);
+            if (!deferDraftEffect(publish, retry)) publish();
+        });
         return this.dayKeySig.peek();
     }
 
     /** 订阅进入新游戏日的事件，传入作用域管理订阅，返回值可提前解绑。 */
     onDayChange(listener: (newDayKey: string, observedAtMs: number) => void, scope: ScopeContract): () => void {
-        forgeInvariant(!scope.disposed, 'FORGE_SCOPE_DISPOSED', 'Cannot subscribe onDayChange with disposed Scope');
-        const entry = { scope, listener };
-        this.dayListeners.push(entry);
-        const detach = () => {
-            const idx = this.dayListeners.indexOf(entry);
-            if (idx >= 0) this.dayListeners.splice(idx, 1);
-        };
-        const unregister = scope.onDispose(detach);
-        return () => {
-            unregister();
-            detach();
-        };
+        forgeInvariant(!this.disposed, 'FORGE_CALENDAR_DISPOSED', 'CalendarClock is disposed');
+        return this.dayListeners.subscribe(listener, scope);
     }
 
-    private scheduleNextBoundaryWake(now: number): void {
+    private scheduleNextBoundaryWake(now: number, retry = false): void {
         this.stopWake();
         if (this.disposed || this.clock.background) return;
-        const boundaryMs = nextBoundary(now, 'day', this.rules);
-        const waitMs = Math.max(1, boundaryMs - now);
+        const waitMs = retry ? 1 : Math.max(1, nextBoundary(now, 'day', this.rules) - now);
         this.stopWake = this.clock.wake(() => {
             this.refreshBoundary();
         }, waitMs);
@@ -175,6 +172,6 @@ export class CalendarClock implements CalendarClockContract {
         this.disposed = true;
         this.stopWake();
         this.stopState();
-        this.dayListeners.length = 0;
+        this.dayListeners.clear();
     }
 }

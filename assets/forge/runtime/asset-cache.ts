@@ -62,7 +62,7 @@ export class AssetCache implements AssetCacheContract {
     private readonly idleLru = new Map<string, CacheRecord>();
     private readonly evictedKeys = new Map<string, AssetKey>();
     private readonly lowMemoryListeners: Array<() => void> = [];
-    private readonly inFlightBarriers = new Set<Promise<void>>();
+    private readonly pendingLoads = new Set<Promise<unknown>>();
 
     private readonly maxLruBytes: number;
     private readonly defaultAssetBytes: number;
@@ -83,11 +83,16 @@ export class AssetCache implements AssetCacheContract {
     ) {
         this.maxLruBytes = options.maxLruBytes ?? 32 * 1024 * 1024;
         this.defaultAssetBytes = options.defaultAssetBytes ?? 64 * 1024;
-        forgeInvariant(this.maxLruBytes >= 0, 'FORGE_ASSET_CONFIG_INVALID', 'maxLruBytes must be >= 0');
+        forgeInvariant(
+            this.maxLruBytes >= 0 && Number.isFinite(this.defaultAssetBytes) && this.defaultAssetBytes >= 0,
+            'FORGE_ASSET_CONFIG_INVALID',
+            'Expected a nonnegative LRU budget and a finite nonnegative defaultAssetBytes',
+        );
     }
 
     /** 订阅低内存通知以停止预热或清理自己的缓存，返回取消订阅函数。 */
     onLowMemorySubscribe(listener: () => void): () => void {
+        forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache is disposed');
         this.lowMemoryListeners.push(listener);
         return () => {
             const idx = this.lowMemoryListeners.indexOf(listener);
@@ -128,11 +133,12 @@ export class AssetCache implements AssetCacheContract {
         forgeInvariant(!owner.disposed, 'FORGE_SCOPE_DISPOSED', `Cannot acquire "${key.id}" on disposed Scope`);
         const record = this.recordFor(key);
         if (!record || !record.loaded) {
+            this.syncMisses++;
             return undefined;
         }
         this.syncHits++;
         const timing = this.options.telemetry?.begin('asset.acquire', key.id);
-        const lease = this.mintLease<AssetTypeMap[K]>(record, owner);
+        const lease = this.createRawPin<AssetTypeMap[K]>(record, owner);
         timing?.cache('warm');
         timing?.stage('resources');
         timing?.end('ok');
@@ -176,7 +182,7 @@ export class AssetCache implements AssetCacheContract {
 
         let record = this.recordFor(key);
         if (record && record.loaded) {
-            return Promise.resolve(this.mintLease<AssetTypeMap[K]>(record, owner));
+            return Promise.resolve(this.createRawPin<AssetTypeMap[K]>(record, owner));
         }
 
         if (!record) {
@@ -199,20 +205,18 @@ export class AssetCache implements AssetCacheContract {
                 this.reloadsAfterEviction++;
             }
             const captured = record;
-            let resolveBarrier!: () => void;
-            const barrier = new Promise<void>((r) => {
-                resolveBarrier = r;
-            });
-            this.inFlightBarriers.add(barrier);
-
-            captured.loadingPromise = this.driver
-                .load(key)
+            // 先发布共享任务，再进入宿主。同步异常、重入和异步失败走同一条清理路径。
+            const task = Promise.resolve()
+                .then(() => {
+                    forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache disposed before loading');
+                    return this.driver.load(key);
+                })
                 .then((loaded) => {
-                    const bytes = Math.max(0, loaded.byteSize ?? key.estimatedBytes ?? this.defaultAssetBytes);
+                    const estimate = loaded.byteSize ?? key.estimatedBytes ?? this.defaultAssetBytes;
+                    const bytes = Number.isFinite(estimate) && estimate >= 0 ? estimate : this.defaultAssetBytes;
                     captured.asset = loaded.asset;
                     captured.byteSize = bytes;
                     captured.loaded = true;
-                    captured.loadingPromise = null;
                     this.currentResidentBytes += bytes;
                     this.updatePeakBytes();
 
@@ -220,19 +224,15 @@ export class AssetCache implements AssetCacheContract {
                         this.releasePhysicalRecord(captured);
                         throw new ForgeError('FORGE_ASSET_CACHE_DISPOSED', 'AssetCache disposed while loading');
                     }
-                    return loaded.asset;
-                })
-                .catch((err) => {
-                    captured.loadingPromise = null;
-                    if (!captured.loaded && captured.activeLeases === 0 && captured.inFlightWaiters === 0) {
-                        this.entries.delete(key.id);
-                    }
-                    throw err;
-                })
-                .finally(() => {
-                    this.inFlightBarriers.delete(barrier);
-                    resolveBarrier();
                 });
+            captured.loadingPromise = task;
+            this.pendingLoads.add(task);
+            const complete = () => {
+                this.pendingLoads.delete(task);
+                captured.loadingPromise = null;
+                if (!captured.loaded) this.entries.delete(key.id);
+            };
+            void task.then(complete, complete);
         }
 
         const targetRecord = record;
@@ -250,9 +250,6 @@ export class AssetCache implements AssetCacheContract {
             },
             (err) => {
                 targetRecord.inFlightWaiters--;
-                if (!targetRecord.loaded && targetRecord.activeLeases === 0 && targetRecord.inFlightWaiters === 0) {
-                    this.entries.delete(key.id);
-                }
                 throw err;
             },
         );
@@ -268,16 +265,18 @@ export class AssetCache implements AssetCacheContract {
 
     /** 并行获取首屏所需的一组资源，租约随 owner 一起释放。 */
     async preload(keys: readonly AssetKey[], owner: ScopeContract): Promise<void> {
-        await Promise.all(keys.map((k) => this.acquire(k, owner)));
-    }
-
-    private mintLease<T>(record: CacheRecord, owner: ScopeContract): AssetLease<T> {
-        return this.createRawPin<T>(record, owner);
+        if (!keys.length) return;
+        const batch = owner.child('asset-preload');
+        try {
+            await Promise.all(keys.map(async (key) => this.acquire(key, batch)));
+        } catch (error) {
+            batch.dispose();
+            throw error;
+        }
     }
 
     private createRawPin<T>(record: CacheRecord, owner?: ScopeContract): AssetLease<T> {
-        if (this.idleLru.has(record.key.id)) {
-            this.idleLru.delete(record.key.id);
+        if (this.idleLru.delete(record.key.id)) {
             this.currentLruBytes = Math.max(0, this.currentLruBytes - record.byteSize);
         }
         record.activeLeases++;
@@ -328,10 +327,11 @@ export class AssetCache implements AssetCacheContract {
     trimLru(targetBytes = this.maxLruBytes): number {
         const limit = Math.max(0, targetBytes);
         let evicted = 0;
-        if (this.currentLruBytes <= limit) return 0;
+        if (limit > 0 && this.currentLruBytes <= limit) return 0;
+        const failures: unknown[] = [];
         const candidates = this.idleLru.entries();
         let remaining = this.idleLru.size;
-        while (remaining-- > 0 && this.currentLruBytes > limit) {
+        while (remaining-- > 0 && (limit === 0 || this.currentLruBytes > limit)) {
             const next = candidates.next();
             if (next.done) break;
             const [id, record] = next.value;
@@ -343,20 +343,34 @@ export class AssetCache implements AssetCacheContract {
             this.idleLru.delete(id);
             this.currentLruBytes = Math.max(0, this.currentLruBytes - record.byteSize);
             this.evictions++;
-            this.evictedKeys.set(id, record.key);
-            this.releasePhysicalRecord(record);
-            evicted++;
+            if (!this.disposed) this.evictedKeys.set(id, record.key);
+            try {
+                this.releasePhysicalRecord(record);
+                evicted++;
+            } catch (error) {
+                failures.push(error);
+            }
         }
+        if (failures.length) throw new ForgeError('FORGE_ASSET_RELEASE_FAILED', 'Asset release failed', { failures });
         return evicted;
     }
 
     /** 响应低内存通知，回收当前可释放的闲置资源。 */
     onLowMemory(): void {
-        const listeners = this.lowMemoryListeners.slice();
-        for (let i = 0; i < listeners.length; i++) {
-            listeners[i]();
+        const failures: unknown[] = [];
+        for (const listener of this.lowMemoryListeners.slice()) {
+            try {
+                listener();
+            } catch (error) {
+                failures.push(error);
+            }
         }
-        this.trimLru(0);
+        try {
+            this.trimLru(0);
+        } catch (error) {
+            failures.push(error);
+        }
+        if (failures.length) throw new ForgeError('FORGE_LOW_MEMORY_FAILED', 'Low memory cleanup failed', { failures });
     }
 
     private releasePhysicalRecord(record: CacheRecord): void {
@@ -385,8 +399,8 @@ export class AssetCache implements AssetCacheContract {
 
     /** 等待正在进行的底层加载结束，适合关闭或测试时使用。 */
     async whenIdle(): Promise<void> {
-        while (this.inFlightBarriers.size > 0) {
-            await Promise.allSettled(Array.from(this.inFlightBarriers));
+        while (this.pendingLoads.size > 0) {
+            await Promise.allSettled(this.pendingLoads);
         }
     }
 
@@ -395,7 +409,7 @@ export class AssetCache implements AssetCacheContract {
         let residentCount = 0;
         let activeLeaseCount = 0;
         let inFlightCount = 0;
-        for (const record of Array.from(this.entries.values())) {
+        for (const record of this.entries.values()) {
             if (record.loaded) residentCount++;
             activeLeaseCount += record.activeLeases;
             if (record.loadingPromise !== null) inFlightCount++;
@@ -421,11 +435,9 @@ export class AssetCache implements AssetCacheContract {
     dispose(): void {
         if (this.disposed) return;
         this.disposed = true;
+        this.lowMemoryListeners.length = 0;
+        this.evictedKeys.clear();
+        // 其余资源由持有者或在途任务在最后一次归还时释放。
         this.trimLru(0);
-        for (const record of Array.from(this.entries.values())) {
-            if (record.loaded && record.activeLeases === 0 && record.inFlightWaiters === 0) {
-                this.releasePhysicalRecord(record);
-            }
-        }
     }
 }

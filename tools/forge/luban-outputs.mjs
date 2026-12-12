@@ -21,15 +21,31 @@ function assetPath(root, relativePath) {
 export async function reconcileOutputs(root, config, planned, write) {
     if (!config.outputManifest) return [];
     const manifestPath = resolve(root, config.outputManifest);
+    for (const target of planned) assetPath(root, target.relPosix);
     const raw = await optional(manifestPath);
     const issue = (message) => createDiagnostic('FORGE_LUBAN_OUTPUT_MANIFEST', message, { root, file: manifestPath });
     if (!raw) return write ? [] : [issue('Generate the Luban output manifest')];
-    const previous = JSON.parse(raw);
+    let previous;
+    try {
+        previous = JSON.parse(raw);
+        if (!previous || Array.isArray(previous) || typeof previous !== 'object') throw Error('Expected an object');
+    } catch (error) {
+        return [issue('Cannot read managed output manifest: ' + error.message)];
+    }
     const targets = new Map(planned.map((file) => [outputId(file), file]));
-    for (const target of planned) assetPath(root, target.relPosix);
+    if (targets.size !== planned.length) return [issue('Duplicate Luban output name')];
     const diagnostics = [];
     const moves = [];
     for (const [id, old] of Object.entries(previous)) {
+        if (
+            !old?.path ||
+            !old.uuid ||
+            !old.sha256 ||
+            id !== (old.path.endsWith('.json') ? 'json/' : 'typescript/') + basename(old.path)
+        ) {
+            diagnostics.push(issue('Invalid managed output entry ' + id));
+            continue;
+        }
         const next = targets.get(id);
         const source = assetPath(root, old.path);
         if (next?.relPosix === old.path) {
@@ -65,7 +81,7 @@ export async function reconcileOutputs(root, config, planned, write) {
         diagnostics.push(issue('Manifest is missing a generated output'));
     if (diagnostics.length || !moves.length) return diagnostics;
     const client = createClient(root);
-    await client.call('execute_javascript', {
+    const result = await client.call('execute_javascript', {
         context: 'editor',
         args: { moves },
         code: `async function run(env) {
@@ -82,6 +98,7 @@ export async function reconcileOutputs(root, config, planned, write) {
             } return true;
         }`,
     });
+    if (result?.data?.ok === false) diagnostics.push(issue(result.data.error?.message ?? 'AssetDB operation failed'));
     return diagnostics;
 }
 

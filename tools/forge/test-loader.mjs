@@ -4,15 +4,9 @@ import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 
 const importMapUrl = new URL('../../import-map.json', import.meta.url);
-let importMapEntries = [];
-try {
-    const raw = JSON.parse(readFileSync(importMapUrl, 'utf8'));
-    if (raw && typeof raw.imports === 'object') {
-        importMapEntries = Object.entries(raw.imports).sort(([a], [b]) => b.length - a.length);
-    }
-} catch {
-    /* Optional import-map.json fallback. */
-}
+// 测试与 Creator 使用同一份别名。配置损坏时直接报告源文件，避免回退到其他包。
+const { imports } = JSON.parse(readFileSync(importMapUrl, 'utf8'));
+const importMapEntries = Object.entries(imports).sort(([a], [b]) => b.length - a.length);
 
 async function tryResolveTsCandidates(baseUrl) {
     const href = baseUrl.href;
@@ -23,8 +17,8 @@ async function tryResolveTsCandidates(baseUrl) {
         try {
             await access(candidate);
             return { url: candidate.href, shortCircuit: true };
-        } catch {
-            /* Try next candidate. */
+        } catch (error) {
+            if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
         }
     }
     return null;

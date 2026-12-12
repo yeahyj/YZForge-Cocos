@@ -227,8 +227,10 @@ export class GuideCutoutOverlay extends Component {
                     if (session.step !== step) return;
                     session.step = undefined;
                     for (let i = 0; i < unbind.length; i++) unbind[i]();
-                    if (err !== undefined) reject(err);
-                    else resolve();
+                    if (err !== undefined) {
+                        if (isValid(this.visual, true)) this.visual!.active = false;
+                        reject(err);
+                    } else resolve();
                 },
             };
             session.step = step;
@@ -259,22 +261,25 @@ export class GuideCutoutOverlay extends Component {
     private computeRect(node: Node, root: UITransform): FocusRect {
         const transform = node.getComponent(UITransform);
         forgeInvariant(Boolean(transform), 'FORGE_GUIDE_TARGET_INVALID', 'Target missing UITransform');
-        const pts = [
-            [-transform!.anchorX, -transform!.anchorY],
-            [1 - transform!.anchorX, -transform!.anchorY],
-            [-transform!.anchorX, 1 - transform!.anchorY],
-            [1 - transform!.anchorX, 1 - transform!.anchorY],
-        ].map(([x, y]) =>
-            root.convertToNodeSpaceAR(
-                transform!.convertToWorldSpaceAR(new Vec3(x * transform!.width, y * transform!.height, 0)),
-            ),
-        );
-        return {
-            left: Math.min(...pts.map((p) => p.x)),
-            right: Math.max(...pts.map((p) => p.x)),
-            bottom: Math.min(...pts.map((p) => p.y)),
-            top: Math.max(...pts.map((p) => p.y)),
-        };
+        let left = Infinity,
+            bottom = Infinity,
+            right = -Infinity,
+            top = -Infinity;
+        const point = new Vec3();
+        for (let i = 0; i < 4; i++) {
+            point.set(
+                ((i & 1) - transform!.anchorX) * transform!.width,
+                ((i >> 1) - transform!.anchorY) * transform!.height,
+                0,
+            );
+            transform!.convertToWorldSpaceAR(point, point);
+            root.convertToNodeSpaceAR(point, point);
+            left = Math.min(left, point.x);
+            right = Math.max(right, point.x);
+            bottom = Math.min(bottom, point.y);
+            top = Math.max(top, point.y);
+        }
+        return { left, bottom, right, top };
     }
 
     private resolveCamera(): Camera {

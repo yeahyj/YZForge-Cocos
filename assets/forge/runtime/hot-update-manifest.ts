@@ -67,47 +67,117 @@ export function canonicalizeManifestForSignature(manifest: HotUpdateReleaseManif
     });
 }
 
-/** 在下载前校验发布清单的签名、版本兼容性与依赖关系，返回结果或失败原因。 */
+type ManifestCheck =
+    | { ok: true; bundles: HotUpdateBundleEntry[]; canonical: string }
+    | { ok: false; reason: 'invalid-signature' | 'incompatible-client' | 'invalid-dependency' };
+
+const segment = (name: string) => typeof name === 'string' && /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(name);
+const version = (name: string) =>
+    typeof name === 'string' &&
+    /^\d+(?:\.\d+)*$/.test(name) &&
+    name.split('.').every((part) => Number.isSafeInteger(Number(part)));
+
+function validFiles(files: readonly HotUpdateFileEntry[]): boolean {
+    if (!Array.isArray(files)) return false;
+    const paths = new Set(files.map((file) => file?.path));
+    if (paths.size !== files.length) return false;
+    for (const file of files) {
+        if (
+            !file ||
+            typeof file.path !== 'string' ||
+            !Number.isSafeInteger(file.sizeBytes) ||
+            file.sizeBytes < 0 ||
+            typeof file.checksum !== 'string' ||
+            !file.checksum
+        )
+            return false;
+        const parts = file.path.split('/');
+        if (!parts.every(segment)) return false;
+        // 同一路径不能同时是文件和另一个文件的父目录。
+        for (let i = file.path.indexOf('/'); i >= 0; i = file.path.indexOf('/', i + 1)) {
+            if (paths.has(file.path.slice(0, i))) return false;
+        }
+    }
+    return true;
+}
+
+/** 验证全部依赖（含未选中的可选包），同时给出依赖优先的安装顺序。 */
 export function validateReleaseManifest(
     manifest: HotUpdateReleaseManifest,
     options: Pick<HotUpdateValidatorOptions, 'verifySignature' | 'assetFormatVersion' | 'clientVersion'>,
-): {
-    ok: boolean;
-    reason?: 'invalid-signature' | 'incompatible-client' | 'invalid-dependency';
-} {
-    const canonical = canonicalizeManifestForSignature(manifest);
-    if (!options.verifySignature(canonical, manifest.signature)) {
+    extras: readonly string[] = [],
+): ManifestCheck {
+    const invalid = { ok: false, reason: 'invalid-dependency' } as const;
+    if (!manifest || !segment(manifest.releaseId) || !Array.isArray(manifest.bundles)) return invalid;
+    const byName = new Map<string, HotUpdateBundleEntry>();
+    const required: string[] = [];
+    for (const bundle of manifest.bundles) {
+        if (
+            !bundle ||
+            !segment(bundle.bundle) ||
+            bundle.bundle === 'manifest.json' ||
+            byName.has(bundle.bundle) ||
+            typeof bundle.required !== 'boolean' ||
+            typeof bundle.version !== 'string' ||
+            !bundle.version ||
+            (bundle.dependencies !== undefined && !Array.isArray(bundle.dependencies)) ||
+            !validFiles(bundle.files)
+        )
+            return invalid;
+        byName.set(bundle.bundle, bundle);
+        if (bundle.required) required.push(bundle.bundle);
+    }
+    let canonical: string;
+    try {
+        canonical = canonicalizeManifestForSignature(manifest);
+        if (
+            !manifest.signature ||
+            typeof manifest.signature !== 'string' ||
+            options.verifySignature(canonical, manifest.signature) !== true
+        )
+            return { ok: false, reason: 'invalid-signature' };
+    } catch {
         return { ok: false, reason: 'invalid-signature' };
     }
-    if (manifest.assetFormatVersion !== options.assetFormatVersion) {
+    const maximum = manifest.maxClientVersion;
+    if (
+        manifest.assetFormatVersion !== options.assetFormatVersion ||
+        !version(options.clientVersion) ||
+        !version(manifest.minClientVersion) ||
+        compareSemver(options.clientVersion, manifest.minClientVersion) < 0 ||
+        (maximum !== undefined && (!version(maximum) || compareSemver(options.clientVersion, maximum) > 0))
+    )
         return { ok: false, reason: 'incompatible-client' };
-    }
-    if (compareSemver(options.clientVersion, manifest.minClientVersion) < 0) {
-        return { ok: false, reason: 'incompatible-client' };
-    }
-    if (manifest.maxClientVersion && compareSemver(options.clientVersion, manifest.maxClientVersion) > 0) {
-        return { ok: false, reason: 'incompatible-client' };
-    }
 
-    const bundleNames = new Set(manifest.bundles.map((b) => b.bundle));
-    const segment = (name: string) => /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(name);
-    if (!segment(manifest.releaseId) || bundleNames.size !== manifest.bundles.length)
-        return { ok: false, reason: 'invalid-dependency' };
-    for (const b of manifest.bundles) {
-        if (
-            !segment(b.bundle) ||
-            b.bundle === 'manifest.json' ||
-            new Set(b.files.map((f) => f.path)).size !== b.files.length ||
-            b.files.some(
-                (f) => !f.path.split('/').every(segment) || !Number.isSafeInteger(f.sizeBytes) || f.sizeBytes < 0,
-            )
-        )
-            return { ok: false, reason: 'invalid-dependency' };
-        for (const dep of b.dependencies ?? []) {
-            if (!bundleNames.has(dep)) {
-                return { ok: false, reason: 'invalid-dependency' };
+    const done = new Set<string>(),
+        visiting = new Set<string>();
+    const bundles: HotUpdateBundleEntry[] = [];
+    const visit = (root: string, install: boolean) => {
+        const stack = [{ name: root, next: 0 }];
+        while (stack.length) {
+            const top = stack[stack.length - 1];
+            if (done.has(top.name)) {
+                stack.pop();
+                continue;
             }
+            const entry = byName.get(top.name);
+            if (!entry) return false;
+            visiting.add(top.name);
+            const dependencies = entry.dependencies;
+            if (dependencies && top.next < dependencies.length) {
+                const name = dependencies[top.next++];
+                if (visiting.has(name)) return false;
+                if (!done.has(name)) stack.push({ name, next: 0 });
+                continue;
+            }
+            stack.pop();
+            visiting.delete(top.name);
+            done.add(top.name);
+            if (install) bundles.push(entry);
         }
-    }
-    return { ok: true };
+        return true;
+    };
+    for (const root of [...required, ...extras]) if (!visit(root, true)) return invalid;
+    for (const root of byName.keys()) if (!done.has(root) && !visit(root, false)) return invalid;
+    return { ok: true, bundles, canonical };
 }

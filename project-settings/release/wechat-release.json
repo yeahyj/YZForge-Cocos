@@ -1,6 +1,9 @@
 {
   "platform": "wechatgame",
   "debug": false,
+  "packages": {
+    "wechatgame": { "orientation": "landscape" }
+  },
   "experimentalEraseModules": true,
   "mainBundleCompressionType": "merge_dep",
   "buildPath": "project://build",

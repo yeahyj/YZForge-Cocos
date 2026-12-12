@@ -8,7 +8,7 @@ import type {
 } from '../contracts';
 import { assertSessionStorageBackend } from './web-storage-writer';
 import { forgeInvariant } from './errors';
-import { NamespaceJournal } from './storage-journal';
+import { NamespaceJournal, type PreferenceRevision } from './storage-journal';
 import { hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
 
 /** 普通存档的帧末调度与刷盘失败通知。 */
@@ -28,12 +28,15 @@ interface DirtyEntry {
     /** 此次计划写入的序号。 */
     seq: number;
     /** 登记改动时取得的缓存版本标记。 */
-    token: object;
+    token: PreferenceRevision;
 }
 
 /** 普通偏好或进度的存储。set 可合并到帧末，切换场景或退出时可用 flush 检查写入结果。 */
 export class PersistStore implements PersistStoreContract {
-    private readonly cache = new Map<string, { value: unknown; seq: number; token: object }>();
+    private readonly cache = new Map<
+        string,
+        { version: number; value: unknown; seq: number; token: PreferenceRevision }
+    >();
     private readonly journal: NamespaceJournal;
     private readonly reader = { getItem: (slot: string) => this.journal.getItem(this.backend, slot) };
     private readonly dirty = new Map<string, DirtyEntry>();
@@ -62,7 +65,8 @@ export class PersistStore implements PersistStoreContract {
 
     /** 本命名空间及子空间等待刷盘的键数。 */
     get pendingCount(): number {
-        let count = this.dirty.size;
+        let count = 0;
+        for (const id of this.dirty.keys()) if (this.pending(id)) count++;
         for (const child of this.children.values()) count += child.pendingCount;
         return count;
     }
@@ -84,19 +88,46 @@ export class PersistStore implements PersistStoreContract {
         return child;
     }
 
-    private cached(id: string) {
-        const entry = this.cache.get(id);
-        return entry && entry.token === this.journal.cacheToken(id) ? entry : undefined;
+    private cached(key: PersistKey<unknown>) {
+        const entry = this.cache.get(key.id);
+        return entry &&
+            entry.version === key.version &&
+            entry.token === this.journal.cacheToken(key.id) &&
+            entry.seq >= entry.token.flushed
+            ? entry
+            : undefined;
     }
 
-    private remember(id: string, value: unknown, seq: number): void {
-        this.cache.set(id, { value, seq, token: this.journal.cacheToken(id) });
+    private remember(key: PersistKey<unknown>, value: unknown, seq: number): void {
+        this.cache.set(key.id, { version: key.version, value, seq, token: this.journal.cacheToken(key.id) });
+    }
+
+    private stillPending(item: DirtyEntry): boolean {
+        return item.token === this.journal.cacheToken(item.key.id) && item.seq > item.token.flushed;
+    }
+
+    private pending(id: string) {
+        const item = this.dirty.get(id);
+        if (!item || this.stillPending(item)) return item;
+        // 其他句柄在本帧已经提交或删除该键。旧待写不能盖过更新的提交。
+        this.dirty.delete(id);
+        return undefined;
+    }
+
+    private current(key: PersistKey<unknown>) {
+        this.journal.assertPreference(key.id);
+        const pending = this.pending(key.id);
+        if (!pending) return this.cached(key);
+        forgeInvariant(pending.key.version === key.version, 'FORGE_STORAGE_INCOMPATIBLE', key.id);
+        return pending;
     }
 
     /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
     read<T>(key: PersistKey<T>): PersistReadResult<T> {
-        const pending = this.dirty.get(key.id);
+        this.journal.assertPreference(key.id);
+        const pending = this.pending(key.id);
         if (pending) {
+            if (pending.key.version !== key.version) return Object.freeze({ status: 'incompatible' });
             return Object.freeze({
                 status: 'loaded',
                 value: pending.value as T,
@@ -105,14 +136,14 @@ export class PersistStore implements PersistStoreContract {
         }
         const result = readDualSlot(this.reader, this.prefix, key);
         if (hasReadValue(result)) {
-            this.remember(key.id, result.value, result.seq);
+            this.remember(key, result.value, result.seq);
         } else this.cache.delete(key.id);
         return result;
     }
 
     /** 便捷取值，普通键损坏时回退默认值，版本过新时抛错。 */
     get<T>(key: PersistKey<T>): T {
-        const cached = this.dirty.get(key.id) ?? this.cached(key.id);
+        const cached = this.current(key);
         if (cached !== undefined) {
             return cached.value as T;
         }
@@ -125,7 +156,7 @@ export class PersistStore implements PersistStoreContract {
         if (!hasReadValue(res)) {
             // Non-critical preferences fall back to defaultValue while read() preserves `corrupted` diagnostic
             const fallback = key.defaultValue();
-            this.remember(key.id, fallback, 0);
+            this.remember(key, fallback, 0);
             return fallback;
         }
         return res.value;
@@ -135,13 +166,14 @@ export class PersistStore implements PersistStoreContract {
     set<T>(key: PersistKey<T>, value: T): void {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
         forgeInvariant(key.validate(value), 'FORGE_STORAGE_INVALID', `Invalid value for PersistKey "${key.id}"`);
-        const existingSeq = this.dirty.get(key.id)?.seq ?? this.cached(key.id)?.seq ?? this.resolveDiskSeq(key);
-        const nextSeq = existingSeq + 1;
+        const existingSeq = this.current(key)?.seq ?? this.resolveDiskSeq(key);
+        const token = this.journal.cacheToken(key.id);
+        token.issued = Math.max(existingSeq, token.issued) + 1;
         this.dirty.set(key.id, {
             key: key as PersistKey<unknown>,
             value,
-            seq: nextSeq,
-            token: this.journal.cacheToken(key.id),
+            seq: token.issued,
+            token,
         });
         this.armEndOfFrameFlush();
     }
@@ -191,14 +223,13 @@ export class PersistStore implements PersistStoreContract {
         for (const item of entries) {
             const keyId = this.prefix.slice(basePrefix.length) + item.key.id;
             try {
+                if (!this.stillPending(item)) continue;
                 this.journal.replay(this.backend);
-                const seq =
-                    item.token === this.journal.cacheToken(item.key.id)
-                        ? item.seq
-                        : Math.max(item.seq, this.resolveDiskSeq(item.key) + 1);
-                writeDualSlot(this.backend, this.prefix, item.key, item.value, seq);
-                this.journal.invalidate(item.key.id);
-                this.remember(item.key.id, item.value, seq);
+                writeDualSlot(this.backend, this.prefix, item.key, item.value, item.seq);
+                // 只淘汰本次及以前的写入。其他句柄可能已经排了下一次帧末更新。
+                if (item.seq === item.token.issued) this.journal.invalidate(item.key.id);
+                else item.token.flushed = item.seq;
+                this.remember(item.key, item.value, item.seq);
                 flushedKeys.push(keyId);
             } catch (error) {
                 // Retain dirty entry so caller or next flush can retry without losing latest in-memory value
@@ -222,6 +253,7 @@ export class PersistStore implements PersistStoreContract {
     /** 移除该键的主槽、备份与本地待写值。 */
     remove<T>(key: PersistKey<T>): void {
         forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
+        this.journal.assertPreference(key.id);
         this.journal.replay(this.backend);
         const paths = slotPaths(this.prefix, key.id);
         this.backend.removeItem(paths.backup);

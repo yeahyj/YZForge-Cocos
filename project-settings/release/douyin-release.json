@@ -1,6 +1,9 @@
 {
   "platform": "bytedance-mini-game",
   "debug": false,
+  "packages": {
+    "bytedance-mini-game": { "orientation": "landscape" }
+  },
   "experimentalEraseModules": true,
   "mainBundleCompressionType": "merge_dep",
   "buildPath": "project://build",

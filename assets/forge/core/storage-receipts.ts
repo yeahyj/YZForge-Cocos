@@ -10,11 +10,12 @@ import type {
     ReceiptDeliveryEvidence,
     ReceiptRecord,
     ReceiptStoreContract,
+    StorageBackend,
 } from '../contracts';
 import type { TransactionalPersistStore } from './storage';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 import { computed, signal, untracked } from './signals';
-import { computeChecksum, hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
+import { computeChecksum, hasReadValue, readDualSlot, readStoredSlot, writeDualSlot } from './storage-envelope';
 
 /** 一次持久提交中的业务状态、收据序号与保留的订单记录。 */
 interface DurableReceiptLedger<TState> {
@@ -60,11 +61,31 @@ function isReceiptRecord(value: unknown): value is ReceiptRecord {
     );
 }
 
-function receiptContents<T>({
-    channel,
-    productId,
-    payload,
-}: Pick<ReceiptRecord<T>, 'channel' | 'productId' | 'payload'>): { identity: string; payload: T } {
+function validOrders(records: unknown, lastSeq: number): boolean {
+    if (!Array.isArray(records)) return false;
+    if (records.length === 0) return true;
+    const ids = new Set<string>();
+    for (const row of records) {
+        if (!isReceiptRecord(row) || row.seq > lastSeq || ids.has(row.orderId)) return false;
+        ids.add(row.orderId);
+    }
+    return true;
+}
+
+/** 只在 JSON 状态进入账本时冻结，避免业务回调原地修改已提交快照，导致回滚后仍改变余额。 */
+function snapshot<T>(value: T): T {
+    if (value !== null && typeof value === 'object') {
+        for (const child of Object.values(value)) snapshot(child);
+        Object.freeze(value);
+    }
+    return value;
+}
+
+function receiptContents<T>({ orderId, channel, productId, payload }: PrepareOrderInput<T>): {
+    identity: string;
+    payload: T;
+} {
+    forgeInvariant(typeof orderId === 'string' && orderId.length > 0, 'FORGE_RECEIPT_INVALID_ORDER', 'Missing orderId');
     // Compare the durable JSON representation and detach the pending order from the caller's mutable payload.
     const contents = JSON.parse(JSON.stringify({ channel, productId, payload }), (_key, value: unknown) => {
         if (value === null || typeof value !== 'object') return value;
@@ -99,6 +120,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         /** 此账本所属的事务协调器；关联的写入应放在同一协调器上。 */
         readonly journal: TransactionalPersistStore,
         private readonly options: ReceiptStoreOptions<TState>,
+        private readonly writer: StorageBackend,
     ) {
         this.readNow = options.nowMs ?? Date.now;
         this.key = {
@@ -118,8 +140,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                     Number.isSafeInteger(candidate.lastSeq) &&
                     candidate.lastSeq >= 0 &&
                     options.validateState(candidate.state) &&
-                    Array.isArray(candidate.receipts) &&
-                    candidate.receipts.every(isReceiptRecord)
+                    validOrders(candidate.receipts, candidate.lastSeq)
                 );
             },
         };
@@ -136,7 +157,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                 `Receipt ledger "${options.ledgerId}" is corrupted with no valid backup; refusing to reset economy state`,
             );
         }
-        this.ledgerSignal = signal<DurableReceiptLedger<TState>>(loaded.value);
+        this.ledgerSignal = signal<DurableReceiptLedger<TState>>(snapshot(loaded.value));
         this.stateSig = computed<TState>(() => this.ledgerSignal().state as NotPromise<TState>);
     }
     /** 当前账本标识，用于匹配核对证据。 */
@@ -176,14 +197,9 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                   },
               }
             : archiveKey;
-        const paths = slotPaths(this.journal.prefix, key.id);
-        if (this.journal.getItem(paths.primary) === null && this.journal.getItem(paths.backup) === null) {
-            return legacy ? undefined : this.readArchivedReceipt<TPayload>(orderId, true);
-        }
-        const res = readDualSlot(this.journal, this.journal.prefix, key);
-        if (res.status === 'loaded' || res.status === 'migrated' || res.status === 'recovered') {
-            return res.value as ReceiptRecord<TPayload>;
-        }
+        const res = readStoredSlot(this.journal, this.journal.prefix, key);
+        if (!res) return legacy ? undefined : this.readArchivedReceipt<TPayload>(orderId, true);
+        if (hasReadValue(res)) return snapshot(res.value) as ReceiptRecord<TPayload>;
         if (res.status === 'incompatible') throw new ForgeError('FORGE_STORAGE_INCOMPATIBLE', key.id);
         if (foreignOrder !== undefined) {
             throw new ForgeError('FORGE_RECEIPT_LEGACY_AMBIGUOUS', 'Legacy archive belongs to another order', {
@@ -235,11 +251,6 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     }
 
     private prepare<TPayload>(input: PrepareOrderInput<TPayload>): ReceiptRecord<TPayload> {
-        forgeInvariant(
-            typeof input.orderId === 'string' && input.orderId.length > 0,
-            'FORGE_RECEIPT_INVALID_ORDER',
-            'orderId must be a non-empty string',
-        );
         const { identity, payload } = receiptContents(input);
         const existing = this.getReceipt<TPayload>(input.orderId);
         if (existing) {
@@ -268,7 +279,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             receipts: [...this.ledger.receipts, record],
         };
         // Persist durably BEFORE mutating in-memory ledger so disk failure leaves clean state
-        writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, nextSeq);
+        writeDualSlot(this.writer, this.journal.prefix, this.key, nextLedger, nextSeq);
         this.ledger = nextLedger;
         this.notifyOrder(input.orderId);
         return record;
@@ -316,11 +327,6 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         checked?: { receipt: ReceiptRecord<TPayload> | undefined },
     ): ReceiptCommitOutcome<TState, TPayload> {
         assertSyncFunction(input.applyState, 'ReceiptStore.commitOrder applyState');
-        forgeInvariant(
-            typeof input.orderId === 'string' && input.orderId.length > 0,
-            'FORGE_RECEIPT_INVALID_ORDER',
-            'orderId must be a non-empty string',
-        );
         const { identity, payload } = receiptContents(input);
         let existing: ReceiptRecord<TPayload> | undefined;
         let ambiguous = false;
@@ -380,6 +386,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             checksum: computeChecksum(identity),
         });
 
+        const before = this.ledger;
         const nextState =
             recovery === 'already-granted'
                 ? this.ledger.state
@@ -387,21 +394,22 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                       input.applyState(this.ledger.state, committedReceipt),
                       'ReceiptStore.commitOrder applyState',
                   ) as TState);
+        forgeInvariant(this.ledger === before, 'FORGE_RECEIPT_REENTRANT', 'applyState changed its own ledger');
         forgeInvariant(
             this.options.validateState(nextState),
             'FORGE_RECEIPT_STATE_INVALID',
             `Updated economy state failed validation for order "${input.orderId}"`,
         );
 
-        writeDualSlot(this.journal, this.journal.prefix, this.archiveKeyFor(input.orderId), committedReceipt, nextSeq);
+        writeDualSlot(this.writer, this.journal.prefix, this.archiveKeyFor(input.orderId), committedReceipt, nextSeq);
         const filtered = this.ledger.receipts.filter((r) => r.orderId !== input.orderId);
         const nextLedger: DurableReceiptLedger<TState> = {
             lastSeq: nextSeq,
-            state: nextState,
+            state: snapshot(nextState),
             receipts: filtered,
         };
 
-        writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, nextSeq);
+        writeDualSlot(this.writer, this.journal.prefix, this.key, nextLedger, nextSeq);
         this.ledger = nextLedger;
         this.notifyOrder(input.orderId);
         return Object.freeze({
@@ -424,73 +432,54 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         nowMs?: number,
     ): readonly ReceiptRecord[] {
         assertSyncFunction(resolver, 'ReceiptStore.reconcilePending');
-        const pendings = this.ledger.receipts.filter((r) => r.status === 'pending');
-        if (pendings.length === 0) return Object.freeze([]);
-
-        let workingState = this.ledger.state;
-        let workingSeq = this.ledger.lastSeq;
-        const workingReceipts = this.ledger.receipts.slice();
+        const before = this.ledger;
+        let workingState = before.state;
+        let workingSeq = before.lastSeq;
+        const remaining: ReceiptRecord[] = [];
         const committedNow: ReceiptRecord[] = [];
-        let changed = false;
-
-        for (let i = 0; i < pendings.length; i++) {
-            const pending = pendings[i];
+        for (const pending of before.receipts) {
+            if (pending.status !== 'pending') {
+                remaining.push(pending);
+                continue;
+            }
             const decision = assertSyncValue(resolver(pending, workingState), 'ReceiptStore.reconcilePending');
+            forgeInvariant(this.ledger === before, 'FORGE_RECEIPT_REENTRANT', 'Resolver changed its own ledger');
             if (decision.action === 'keep') {
+                remaining.push(pending);
                 continue;
             }
-            changed = true;
-            this.notifyOrder(pending.orderId);
-            const idx = workingReceipts.findIndex((r) => r.orderId === pending.orderId);
-            if (decision.action === 'discard') {
-                workingSeq++;
-                if (idx >= 0) workingReceipts.splice(idx, 1);
-                continue;
-            }
-            if (decision.action === 'cancel') {
-                workingReceipts[idx] = Object.freeze({ ...pending, seq: ++workingSeq, status: 'cancelled' });
-                continue;
-            }
-
-            forgeInvariant(
-                this.options.validateState(decision.nextState),
-                'FORGE_RECEIPT_STATE_INVALID',
-                `Reconciled state failed validation for pending order "${pending.orderId}"`,
-            );
             workingSeq++;
-            workingState = decision.nextState;
-            const finalized: ReceiptRecord = Object.freeze({
-                ...pending,
-                seq: workingSeq,
-                status: 'committed',
-                committedAtMs: nowMs ?? this.readNow(),
-            });
-            if (idx >= 0) {
-                workingReceipts[idx] = finalized;
+            this.notifyOrder(pending.orderId);
+            if (decision.action === 'discard') continue;
+
+            let finalized: ReceiptRecord;
+            if (decision.action === 'cancel') {
+                finalized = Object.freeze({ ...pending, seq: workingSeq, status: 'cancelled' });
             } else {
-                workingReceipts.push(finalized);
+                forgeInvariant(
+                    this.options.validateState(decision.nextState),
+                    'FORGE_RECEIPT_STATE_INVALID',
+                    `Reconciled state failed validation for pending order "${pending.orderId}"`,
+                );
+                workingState = snapshot(decision.nextState);
+                finalized = Object.freeze({
+                    ...pending,
+                    seq: workingSeq,
+                    status: 'committed',
+                    committedAtMs: nowMs ?? this.readNow(),
+                });
+                committedNow.push(finalized);
             }
-            committedNow.push(finalized);
+            writeDualSlot(this.writer, this.journal.prefix, this.archiveKeyFor(pending.orderId), finalized, workingSeq);
         }
 
-        if (changed) {
-            const pending = workingReceipts.filter((receipt) => {
-                if (receipt.status === 'pending') return true;
-                writeDualSlot(
-                    this.journal,
-                    this.journal.prefix,
-                    this.archiveKeyFor(receipt.orderId),
-                    receipt,
-                    receipt.seq,
-                );
-                return false;
-            });
+        if (workingSeq !== before.lastSeq) {
             const nextLedger: DurableReceiptLedger<TState> = {
                 lastSeq: workingSeq,
                 state: workingState,
-                receipts: pending,
+                receipts: remaining,
             };
-            writeDualSlot(this.journal, this.journal.prefix, this.key, nextLedger, workingSeq);
+            writeDualSlot(this.writer, this.journal.prefix, this.key, nextLedger, workingSeq);
             this.ledger = nextLedger;
         }
 

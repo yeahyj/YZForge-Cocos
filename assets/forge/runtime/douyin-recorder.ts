@@ -1,7 +1,12 @@
 import { ForgeError } from '../core/errors';
+import { Scope } from '../core/scope';
 import { callbackCall, type MiniGameSdkHost } from './minigame-host';
 import { type RecorderSnapshot, type RecorderStopResult, SdkError, type SdkRecorder } from './sdk-contracts';
 import type { MiniGameRecorder } from './channel-ads';
+
+// 同一宿主可能跨 SDK 会话复用录屏管理器，其事件不带请求 ID。
+const attached = new WeakSet<MiniGameRecorder>();
+const recordingSeconds = 300;
 
 /** 将抖音录屏管理器适配为有状态的录制与分享操作。 */
 export function createDouyinRecorder(
@@ -17,11 +22,84 @@ export function createDouyinRecorder(
     let videoPath: string | undefined;
     let durationMs = 0;
     let disposed = false;
+    let cancelledStart: 'starting' | 'stopping' | undefined;
+    let drain: Scope | undefined;
     let pendingStart: { resolve(): void; reject(error: unknown): void } | undefined;
     let pendingStop: { resolve(result: RecorderStopResult): void; reject(error: unknown): void } | undefined;
 
+    const detachManager = () => {
+        const current = manager;
+        if (!current) return;
+        manager = undefined;
+        let failed = false;
+        for (const off of [
+            () => current.offStart?.(onStart),
+            () => current.offStop?.(onStop),
+            () => current.offError?.(onError),
+        ]) {
+            try {
+                off();
+            } catch {
+                failed = true;
+            }
+        }
+        attached.delete(current);
+        if (failed) throw new SdkError('SDK_CLEANUP_FAILED', '录屏回调清理失败');
+    };
+
+    const finishCancellation = () => {
+        cancelledStart = undefined;
+        drain?.dispose();
+        drain = undefined;
+    };
+
+    // 启动尚未确认时，宿主可能忽略或拒绝 stop。等真实的启动回调到达后再补停一次。
+    const interruptStart = () => {
+        cancelledStart = 'starting';
+        state = 'stopping';
+        // 宿主可能永远不回调。补停监听最多保留一次录制的时长，不能永久占用共享管理器。
+        drain = new Scope('recorder-cancel');
+        const timeout = setTimeout(() => {
+            finishCancellation();
+            state = 'idle';
+            try {
+                manager?.stop();
+            } catch (error) {
+                console.error('[Forge] Recorder cancellation timed out', error);
+            } finally {
+                if (disposed) detachManager();
+            }
+        }, recordingSeconds * 1000);
+        drain.onDispose(() => clearTimeout(timeout));
+        try {
+            manager?.stop();
+        } catch {
+            // 由 onStart 补停，或由 onStop / onError 确认启动已结束。
+        }
+    };
+
     const onStart = () => {
-        if (disposed) return;
+        if (cancelledStart === 'starting') {
+            cancelledStart = 'stopping';
+            try {
+                manager?.stop();
+            } catch (error) {
+                // 有些宿主仍在分发启动回调，此时无法同步停止。离开回调栈后再试。
+                void Promise.resolve().then(() => {
+                    if (cancelledStart !== 'stopping') return;
+                    try {
+                        manager?.stop();
+                    } catch (retryError) {
+                        finishCancellation();
+                        state = 'recording';
+                        console.error('[Forge] Recorder did not stop after cancellation', error, retryError);
+                        if (disposed) detachManager();
+                    }
+                });
+            }
+            return;
+        }
+        if (disposed || !pendingStart) return;
         state = 'recording';
         startedAtMs = Date.now();
         videoPath = undefined;
@@ -32,7 +110,17 @@ export function createDouyinRecorder(
     };
 
     const onStop = (res?: { videoPath?: string; duration?: number }) => {
-        if (disposed) return;
+        if (cancelledStart) {
+            finishCancellation();
+            state = 'idle';
+            if (disposed) detachManager();
+            return;
+        }
+        if (disposed || state === 'idle') return;
+        if (pendingStart) {
+            pendingStart.reject(new SdkError('SDK_PLATFORM_ERROR', '录屏在启动前结束'));
+            pendingStart = undefined;
+        }
         const elapsed = startedAtMs > 0 ? Math.max(0, Date.now() - startedAtMs) : 0;
         const reportedMs =
             typeof res?.duration === 'number' && Number.isFinite(res.duration) && res.duration > 0
@@ -58,8 +146,9 @@ export function createDouyinRecorder(
     };
 
     const onError = (err: unknown) => {
-        if (disposed) return;
+        finishCancellation();
         state = 'idle';
+        if (disposed) return detachManager();
         startedAtMs = 0;
         const error = new SdkError(
             'SDK_PLATFORM_ERROR',
@@ -75,10 +164,18 @@ export function createDouyinRecorder(
 
     const getManager = (): MiniGameRecorder => {
         if (!manager) {
-            manager = host.getGameRecorderManager!();
-            manager.onStart(onStart);
-            manager.onStop(onStop);
-            manager.onError(onError);
+            const current = host.getGameRecorderManager!();
+            if (attached.has(current)) throw new SdkError('SDK_BUSY', '录屏管理器仍被其他会话占用');
+            manager = current;
+            attached.add(current);
+            try {
+                current.onStart(onStart);
+                current.onStop(onStop);
+                current.onError(onError);
+            } catch (error) {
+                detachManager();
+                throw error;
+            }
         }
         return manager;
     };
@@ -95,6 +192,7 @@ export function createDouyinRecorder(
                 }),
             start: (signal) => {
                 signal.throwIfAborted();
+                if (disposed) throw new ForgeError('FORGE_SCOPE_DISPOSED', 'SDK 已结束');
                 if (state !== 'idle' || pendingStart || pendingStop) {
                     throw new SdkError('SDK_BUSY', '录屏正在进行中');
                 }
@@ -114,12 +212,13 @@ export function createDouyinRecorder(
                     detach = signal.onAbort((reason) => {
                         if (!pendingStart) return;
                         pendingStart = undefined;
-                        state = 'idle';
                         reject(reason);
+                        interruptStart();
                     });
                     try {
-                        getManager().start({ duration: 300 });
+                        getManager().start({ duration: recordingSeconds });
                     } catch (error) {
+                        if (!pendingStart) return;
                         pendingStart = undefined;
                         state = 'idle';
                         detach();
@@ -153,8 +252,9 @@ export function createDouyinRecorder(
                     try {
                         getManager().stop();
                     } catch (error) {
+                        if (!pendingStop) return;
                         pendingStop = undefined;
-                        state = 'idle';
+                        state = 'recording';
                         detach();
                         reject(error);
                     }
@@ -184,25 +284,22 @@ export function createDouyinRecorder(
                 }),
         },
         stop: () => {
+            if (disposed) return;
             disposed = true;
-            if (manager) {
-                if (state === 'starting' || state === 'recording') {
-                    try {
-                        manager.stop();
-                    } catch {
-                        /* Ignore host recorder stop exceptions during teardown */
-                    }
-                }
-                manager.offStart?.(onStart);
-                manager.offStop?.(onStop);
-                manager.offError?.(onError);
-            }
             const cancelled = new ForgeError('FORGE_SCOPE_DISPOSED', 'SDK 已结束');
             pendingStart?.reject(cancelled);
             pendingStop?.reject(cancelled);
             pendingStart = undefined;
             pendingStop = undefined;
-            state = 'idle';
+            if (state === 'starting') interruptStart();
+            // 未确认的启动仍由这三个宿主回调收尾，不能提前丢失补停机会。
+            if (cancelledStart) return;
+            try {
+                if (state === 'recording' || state === 'stopping') manager?.stop();
+            } finally {
+                state = 'idle';
+                detachManager();
+            }
         },
     };
 }

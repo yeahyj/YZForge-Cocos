@@ -43,10 +43,13 @@ export function playCocosScaleFadeTransition(
             .to(seconds, { progress: 1 }, { onUpdate: () => lease.write(apply) })
             .call(() => resolve());
         scope.onDispose(() => {
-            animation.stop();
-            lease.write(restore);
-            lease.release();
-            resolve();
+            try {
+                animation.stop();
+                lease.write(restore);
+            } finally {
+                // 租约也受 scope 托管。宿主还原失败时依旧唤醒等待过渡的窗口。
+                resolve();
+            }
         });
         lease.write(apply);
         animation.start();

@@ -54,14 +54,14 @@ export const LobbyAssets = Object.freeze({
     ),
 });
 
-const shopIconMap: Readonly<Record<string, AssetKey<'SpriteFrame'>>> = Object.freeze({
-    gift: LobbyAssets.iconGift,
-    diamond: LobbyAssets.iconDiamond,
-    gold: LobbyAssets.iconGold,
-    chest: LobbyAssets.iconChest,
-});
+const shopIconMap = new Map([
+    ['gift', LobbyAssets.iconGift],
+    ['diamond', LobbyAssets.iconDiamond],
+    ['gold', LobbyAssets.iconGold],
+    ['chest', LobbyAssets.iconChest],
+]);
 
 /** 将配置表中的 iconKey 解析为大厅资源包内的 SpriteFrame 资源键。 */
 export function resolveShopIconAsset(iconKey: string): AssetKey<'SpriteFrame'> {
-    return shopIconMap[iconKey] ?? LobbyAssets.iconGift;
+    return shopIconMap.get(iconKey) ?? LobbyAssets.iconGift;
 }

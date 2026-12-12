@@ -1,5 +1,6 @@
 import type { ClockDriver, Disposable, QualityProfile, QualityTier, ReadonlySignal } from '../contracts';
-import { signal } from '../core/signals';
+import { batch, signal } from '../core/signals';
+import { forgeInvariant } from '../core/errors';
 
 // 结合设备信息与帧耗时调整画质，短震动在配置的时间窗内合并。
 
@@ -107,6 +108,7 @@ export class QualityManager implements Disposable {
     private readonly samples: Float64Array;
     private sampleWrite = 0;
     private sampleCount = 0;
+    private sampleTotal = 0;
     private lastTierShiftAtMs = -Infinity;
     private thermalLevel: ThermalLevel = 'nominal';
     private manualLock: QualityTier | null = null;
@@ -132,7 +134,13 @@ export class QualityManager implements Disposable {
         this.tierSig = signal<QualityTier>(initial);
         this.profileSig = signal<QualityProfile>(QUALITY_PROFILES[initial]);
 
-        this.windowSize = Math.max(10, opts.windowSizeFrames ?? 60);
+        const windowSize = opts.windowSizeFrames ?? 60;
+        forgeInvariant(
+            Number.isSafeInteger(windowSize) && windowSize > 0,
+            'FORGE_QUALITY_WINDOW',
+            'Invalid frame window',
+        );
+        this.windowSize = Math.max(10, windowSize);
         this.samples = new Float64Array(this.windowSize);
         this.downgradeAvgMs = opts.downgradeAvgFrameMs ?? 24.0;
         this.upgradeAvgMs = opts.upgradeAvgFrameMs ?? 15.0;
@@ -155,7 +163,7 @@ export class QualityManager implements Disposable {
         this.manualLock = tier;
         if (tier !== null) {
             this.applyTier(tier);
-        }
+        } else this.reportThermalState(this.thermalLevel);
     }
 
     /** 当当前画质高于上限时强制降到指定档位。 */
@@ -183,6 +191,9 @@ export class QualityManager implements Disposable {
         if (this.disposed || !Number.isFinite(frameDeltaMs) || frameDeltaMs <= 0) return;
         // Clamp background spike outliers > 250ms
         const clamped = Math.min(250, frameDeltaMs);
+        // 切档后重新填满窗口，再开始抵扣被覆盖的样本。
+        if (this.sampleCount === this.windowSize) this.sampleTotal -= this.samples[this.sampleWrite];
+        this.sampleTotal += clamped;
         this.samples[this.sampleWrite] = clamped;
         this.sampleWrite = (this.sampleWrite + 1) % this.windowSize;
         if (this.sampleCount < this.windowSize) {
@@ -194,18 +205,13 @@ export class QualityManager implements Disposable {
         const now = this.opts.clock.monotonicMs();
         if (now - this.lastTierShiftAtMs < this.cooldownMs) return;
 
-        let sum = 0;
-        for (let i = 0; i < this.sampleCount; i++) {
-            sum += this.samples[i];
-        }
-        const avgMs = sum / this.sampleCount;
+        const avgMs = this.sampleTotal / this.sampleCount;
         const current = this.tierSig.peek();
 
         if (avgMs > this.downgradeAvgMs && current !== 'low') {
             const next: QualityTier = current === 'high' ? 'medium' : 'low';
-            this.applyTier(next);
             this.lastTierShiftAtMs = now;
-            this.sampleCount = 0;
+            this.applyTier(next);
         } else if (
             avgMs < this.upgradeAvgMs &&
             current !== 'high' &&
@@ -213,9 +219,8 @@ export class QualityManager implements Disposable {
             this.thermalLevel !== 'critical'
         ) {
             const next: QualityTier = current === 'low' ? 'medium' : 'high';
-            this.applyTier(next);
             this.lastTierShiftAtMs = now;
-            this.sampleCount = 0;
+            this.applyTier(next);
         }
     }
 
@@ -297,8 +302,12 @@ export class QualityManager implements Disposable {
 
     private applyTier(tier: QualityTier): void {
         if (this.tierSig.peek() === tier) return;
-        this.tierSig.set(tier);
-        this.profileSig.set(QUALITY_PROFILES[tier]);
+        this.sampleCount = 0;
+        this.sampleTotal = 0;
+        batch(() => {
+            this.tierSig.set(tier);
+            this.profileSig.set(QUALITY_PROFILES[tier]);
+        });
     }
 
     /** 停止调度并清理待处理的触觉请求。 */

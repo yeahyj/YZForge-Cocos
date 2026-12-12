@@ -191,3 +191,36 @@ test('strictly exports a real Luban singleton and acquires its generated table f
     assert.equal(released, 1);
     assets.dispose();
 });
+
+test('lists view ownership, table workbooks and command options without modifying assets', async () => {
+    const help = await runForgeCli(['--help']);
+    assert.equal(help.ok, true);
+    const { commands } = help.summary as { commands: Record<string, { options: Record<string, string> }> };
+    assert.equal(commands.table.options['--write'], 'boolean');
+    const list = await runForgeCli(['explain']);
+    assert.deepEqual(list.diagnostics, []);
+    assert.ok('views' in list.summary && Array.isArray(list.summary.views));
+    const shop = list.summary.views.find((view: { id: string }) => view.id === 'lobby.shop-popup');
+    assert.equal(shop.entry, 'assets/code/lobby/LobbyModuleEntry.ts');
+    assert.ok(shop.binding.endsWith('LobbyShopPopupBinding.ts'));
+    const missing = await runForgeCli(['explain', 'lobby.shop']);
+    assert.equal(missing.ok, false);
+    assert.match(missing.diagnostics.at(-1)?.hint ?? '', /lobby.shop-popup/);
+    const tables = await runForgeCli(['table']);
+    assert.ok('tables' in tables.summary && Array.isArray(tables.summary.tables));
+    assert.ok(tables.summary.tables.some((row: { full_name: string }) => row.full_name === 'TbShopItems'));
+    assert.equal(
+        (
+            await runForgeCli([
+                'asset-keys',
+                '--bundleDir',
+                'assets/res/lobby',
+                '--bundle',
+                'res-lobby',
+                '--const',
+                'bad-name',
+            ])
+        ).diagnostics[0].code,
+        'FORGE_ASSET_KEY_IDENTIFIER',
+    );
+});

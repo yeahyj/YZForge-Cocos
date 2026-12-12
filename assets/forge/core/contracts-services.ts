@@ -168,8 +168,8 @@ export interface RedDotEngineContract<TNode = unknown> extends Disposable {
 /** 当前游戏运行的渠道标识，用于选择宿主能力及渠道适配器。 */
 export type PlatformChannel = 'wechat' | 'douyin' | 'android-apk' | 'ios-app' | 'web-preview';
 
-/** 隐私状态。passthrough 表示走宿主授权流程，pending 等待选择，granted 和 declined 分别表示同意与拒绝。 */
-export type PrivacyConsentStatus = 'passthrough' | 'pending' | 'granted' | 'declined';
+/** passthrough 走宿主授权，pending 等待选择，granted 和 declined 表示同意与拒绝，disposed 表示门禁已关闭。 */
+export type PrivacyConsentStatus = 'passthrough' | 'pending' | 'granted' | 'declined' | 'disposed';
 
 /** 管理隐私协议版本和同意状态，受保护的操作可在读取设备信息前使用此入口。 */
 export interface PrivacyGateContract extends Disposable {

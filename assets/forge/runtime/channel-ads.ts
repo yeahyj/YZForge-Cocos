@@ -1,6 +1,6 @@
 import { ForgeError } from '../core/errors';
 import type { HttpAbortSignal } from './http';
-import { type BannerHandle, type InterstitialResult, SdkError } from './sdk-contracts';
+import { type BannerHandle, type InterstitialResult, type RewardedResult, SdkError } from './sdk-contracts';
 import type { MiniGameSdkHost } from './minigame-host';
 
 // 小游戏插屏与自适应底部空间的横幅。
@@ -73,23 +73,26 @@ export interface MiniGameRecorder {
     offError?(callback: (error: unknown) => void): void;
 }
 
-/** 使用宿主工厂执行一次插屏展示，处理取消、关闭及错误，并回收该实例。 */
-export function createInterstitial(
+type VideoClose = { isEnded?: boolean; count?: number } | undefined;
+
+/** 插屏和激励视频共用一个平台实例的加载、展示、关闭与异步清理流程。 */
+function presentVideo<T>(
     create: () => MiniGameVideo,
     signal: HttpAbortSignal,
     active: Set<() => Promise<void>>,
-    cleanupFailed: () => void = () => {},
-): Promise<InterstitialResult> {
+    cleanupFailed: () => void,
+    result: (value: VideoClose) => T,
+    onShown?: () => void,
+): Promise<T> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
         const ad = create();
         let done = false;
         let presenting = false;
-        let shown = false;
         let detach = () => {};
         let cleanup: Promise<void> | undefined;
 
-        const finish = (hasError: boolean, error?: unknown): Promise<void> => {
+        const finish = (outcome: { value: T } | { error: unknown }): Promise<void> => {
             if (done) return cleanup ?? Promise.resolve();
             done = true;
             detach();
@@ -105,29 +108,37 @@ export function createInterstitial(
                 active.delete(stop);
                 if (failed) {
                     cleanupFailed();
-                    throw new SdkError('SDK_AD_CLEANUP_FAILED', '插屏清理失败');
+                    throw new SdkError('SDK_AD_CLEANUP_FAILED', '广告实例清理失败');
                 }
             })();
-            void cleanup.then(() => (hasError ? reject(error) : resolve({ shown })), reject);
+            void cleanup.then(() => ('error' in outcome ? reject(outcome.error) : resolve(outcome.value)), reject);
             return cleanup;
         };
 
-        const close = () => {
-            shown = true;
-            void finish(false);
+        const close = (value?: VideoClose) => {
+            // 注册回调或加载时可能回放上一次关闭，只有本次已调用 show 才能结算。
+            if (done || !presenting) return;
+            try {
+                // 宿主可能在回调返回后复用结果对象，清理广告前先确认本次观看结果。
+                void finish({ value: result(value) });
+            } catch (error) {
+                void finish({ error });
+            }
         };
         const fail = (error: unknown) => {
             const code = error && typeof error === 'object' ? (error as { errCode?: number }).errCode : undefined;
-            void finish(true, new SdkError('SDK_AD_FAILED', `插屏加载或展示失败（${code ?? 'unknown'}）`));
+            void finish({ error: new SdkError('SDK_AD_FAILED', `广告加载或展示失败（${code ?? 'unknown'}）`) });
         };
-        const stop = () => finish(true, new ForgeError('FORGE_SCOPE_DISPOSED', 'SDK 已结束'));
+        const stop = () => finish({ error: new ForgeError('FORGE_SCOPE_DISPOSED', 'SDK 已结束') });
         active.add(stop);
 
         try {
             ad.onClose(close);
+            if (done) return;
             ad.onError(fail);
+            if (done) return;
             detach = signal.onAbort((reason) => {
-                if (!presenting) void finish(true, reason);
+                if (!presenting || (onShown && ad.destroy)) void finish({ error: reason });
             });
             if (done) {
                 detach();
@@ -140,14 +151,49 @@ export function createInterstitial(
                     signal.throwIfAborted();
                     presenting = true;
                     return ad.show().then(() => {
-                        shown = true;
+                        if (!done) onShown?.();
                     });
                 })
                 .catch(fail);
         } catch (error) {
-            void finish(true, error);
+            void finish({ error });
         }
     });
+}
+
+/** 显示一次插屏，等待用户关闭后回收实例。 */
+export function createInterstitial(
+    create: () => MiniGameVideo,
+    signal: HttpAbortSignal,
+    active: Set<() => Promise<void>>,
+    cleanupFailed: () => void = () => {},
+): Promise<InterstitialResult> {
+    return presentVideo(create, signal, active, cleanupFailed, () => ({ shown: true }));
+}
+
+/** 等待宿主明确确认观看结果，未确认时不得发奖。 */
+export function createRewardedVideo(
+    create: () => MiniGameVideo,
+    signal: HttpAbortSignal,
+    active: Set<() => Promise<void>>,
+    cleanupFailed: () => void,
+    onShown: () => void,
+): Promise<RewardedResult> {
+    return presentVideo(
+        create,
+        signal,
+        active,
+        cleanupFailed,
+        (value) => {
+            const count = value?.count === undefined ? 1 : value.count;
+            if (value?.isEnded === true && Number.isSafeInteger(count) && count > 0) {
+                return Object.freeze({ status: 'completed', completedCount: count, simulated: false });
+            }
+            const status = value?.isEnded === false ? 'skipped' : 'unknown';
+            return Object.freeze({ status, completedCount: 0, simulated: false });
+        },
+        onShown,
+    );
 }
 
 /** 根据底部可用区域、横幅尺寸和窗口安全区计算左上坐标。空间不足或要求隐藏时返回 undefined。 */
@@ -193,6 +239,7 @@ export function createBanner(id: string, host: MiniGameSdkHost, now = Date.now):
     let disposed = false;
     let failedUntil = 0;
     let cleanup: Promise<void> | undefined;
+    let disposing: Promise<void> | undefined;
     let geometry: AdWindow | undefined;
     let sampledAt = 0;
 
@@ -212,7 +259,7 @@ export function createBanner(id: string, host: MiniGameSdkHost, now = Date.now):
             Promise.resolve().then(() => instance.ad.offResize(instance.resize)),
             Promise.resolve().then(() => instance.ad.offError(instance.fail)),
             Promise.resolve().then(() => {
-                if (instance.visible || instance.showing) return instance.ad.hide();
+                if (!instance.hidden && (instance.visible || instance.showing)) return instance.ad.hide();
             }),
             Promise.resolve().then(() => instance.ad.destroy()),
         ]).then((results) => {
@@ -298,15 +345,20 @@ export function createBanner(id: string, host: MiniGameSdkHost, now = Date.now):
                 ) {
                     return;
                 }
+                instance.hidden = false;
                 await instance.ad.show();
                 if (current !== instance) return;
+                const wanted = !disposed && bannerPosition(read(true), instance.width, instance.height, top);
+                // 等待确认时已被隐藏的广告，旧确认不能替代新一轮展示。
+                if (instance.hidden && wanted) return;
                 instance.visible = true;
                 instance.hidden = false;
-                if (disposed || !bannerPosition(read(true), instance.width, instance.height, top)) hide(instance);
+                if (!wanted) hide(instance);
             })
             .catch(instance.fail)
             .finally(() => {
                 instance.showing = false;
+                if (current === instance && instance.hidden && top !== null) refresh();
             });
     };
 
@@ -333,13 +385,24 @@ export function createBanner(id: string, host: MiniGameSdkHost, now = Date.now):
             refresh();
         },
         dispose() {
-            if (disposed) return cleanup;
+            if (disposed) return disposing;
             disposed = true;
             top = null;
-            if (host.onWindowResize) host.offWindowResize?.(resized);
-            if (host.onDeviceOrientationChange) host.offDeviceOrientationChange?.(resized);
+            const listeners = Promise.allSettled([
+                Promise.resolve().then(() => {
+                    if (host.onWindowResize) return host.offWindowResize?.(resized);
+                }),
+                Promise.resolve().then(() => {
+                    if (host.onDeviceOrientationChange) return host.offDeviceOrientationChange?.(resized);
+                }),
+            ]);
             if (current) release(current);
-            return cleanup;
+            disposing = Promise.all([listeners, cleanup]).then(([results]) => {
+                if (failedUntil === Infinity || results.some((r) => r.status === 'rejected')) {
+                    throw new SdkError('SDK_AD_CLEANUP_FAILED', '横幅清理失败');
+                }
+            });
+            return disposing;
         },
     };
 }

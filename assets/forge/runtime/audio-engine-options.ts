@@ -51,10 +51,6 @@ export interface ActiveBgmState {
     readonly loop: boolean;
     /** 已取得的播放声部。 */
     handle: BackendVoiceHandle | null;
-    /** 冷加载等待期间持有的作用域。 */
-    loadScope?: ScopeContract;
-    /** 当前曲目的资源租约。 */
-    lease: AssetLease<AssetTypeMap['AudioClip']> | null;
-    /** 解除使用方作用域的清理关联。 */
-    detachOwner: () => void;
+    /** 持有曲目租约和声部，保证在资源归还前停止播放。 */
+    readonly scope: ScopeContract;
 }

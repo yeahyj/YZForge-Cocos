@@ -20,6 +20,11 @@ export function createDiscoveryFeatures(
     | 'storeFeedReadyAt'
     | 'reportFeedReady'
 > {
+    const shortcut = platform === 'douyin' && supportsDouyinShortcut(host);
+    const feed =
+        platform === 'douyin' &&
+        (host.checkFeedSubscribeStatus || host.requestFeedSubscribe) &&
+        host.canIUse?.('checkFeedSubscribeStatus.object.allScene');
     return {
         checkSidebar:
             platform === 'douyin' && host.checkScene && host.navigateToScene
@@ -38,28 +43,26 @@ export function createDiscoveryFeatures(
                       );
                   }
                 : undefined,
-        checkShortcut:
-            platform === 'douyin' && supportsDouyinShortcut(host)
-                ? async (signal) => {
-                      if (!host.checkShortcut) return false;
-                      const os = (host.getSystemInfoSync?.().platform ?? '').toLowerCase();
-                      if (os.includes('ios')) return false;
-                      try {
-                          const res = await callbackCall<{ status?: { exist?: boolean; needUpdate?: boolean } }>(
-                              signal,
-                              (callbacks) => host.checkShortcut!(callbacks),
-                          );
-                          return res?.status?.exist === true && !res?.status?.needUpdate;
-                      } catch (error) {
-                          if (isScopeDisposedError(error) || signal.aborted) throw error;
-                          return false;
-                      }
+        checkShortcut: shortcut
+            ? async (signal) => {
+                  if (!host.checkShortcut) return false;
+                  const os = (host.getSystemInfoSync?.().platform ?? '').toLowerCase();
+                  if (os.includes('ios')) return false;
+                  try {
+                      const res = await callbackCall<{ status?: { exist?: boolean; needUpdate?: boolean } }>(
+                          signal,
+                          (callbacks) => host.checkShortcut!(callbacks),
+                      );
+                      return res?.status?.exist === true && !res?.status?.needUpdate;
+                  } catch (error) {
+                      if (isScopeDisposedError(error) || signal.aborted) throw error;
+                      return false;
                   }
-                : undefined,
-        addShortcut:
-            platform === 'douyin' && supportsDouyinShortcut(host)
-                ? (signal) => callbackCall(signal, (callbacks) => host.addShortcut!(callbacks)).then(() => undefined)
-                : undefined,
+              }
+            : undefined,
+        addShortcut: shortcut
+            ? (signal) => callbackCall(signal, (callbacks) => host.addShortcut!(callbacks)).then(() => undefined)
+            : undefined,
         openGameStation:
             platform === 'douyin' && host.navigateToMiniProgram
                 ? (appId, signal) =>
@@ -97,18 +100,14 @@ export function createDiscoveryFeatures(
                   }
                 : undefined,
         checkFeedSubscription:
-            platform === 'douyin' &&
-            host.checkFeedSubscribeStatus &&
-            host.canIUse?.('checkFeedSubscribeStatus.object.allScene')
+            feed && host.checkFeedSubscribeStatus
                 ? (signal) =>
                       callbackCall<{ status: boolean }>(signal, (cb) =>
                           host.checkFeedSubscribeStatus!({ ...cb, type: 'play', allScene: true }),
                       ).then((result) => result.status === true)
                 : undefined,
         requestFeedSubscription:
-            platform === 'douyin' &&
-            host.requestFeedSubscribe &&
-            host.canIUse?.('checkFeedSubscribeStatus.object.allScene')
+            feed && host.requestFeedSubscribe
                 ? (signal) =>
                       callbackCall<{ success: boolean }>(signal, (cb) =>
                           host.requestFeedSubscribe!({ ...cb, type: 'play', allScene: true }),

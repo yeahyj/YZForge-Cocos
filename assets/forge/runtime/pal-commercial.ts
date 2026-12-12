@@ -72,6 +72,7 @@ export class MemoryGovernor<TNode = unknown> implements Disposable {
 
     /** 登记清理闲置节点池的函数，返回句柄可注销。 */
     registerPoolTrimmer(trimmer: () => number): Disposable {
+        forgeInvariant(!this.disposed, 'FORGE_GOVERNOR_DISPOSED', 'MemoryGovernor is disposed');
         this.nodePoolTrimmers.add(trimmer);
         return Object.freeze({
             dispose: () => {
@@ -82,6 +83,7 @@ export class MemoryGovernor<TNode = unknown> implements Disposable {
 
     /** 登记回收未使用分包的函数，返回句柄可注销。 */
     registerUnusedBundleCollector(collector: () => readonly string[]): Disposable {
+        forgeInvariant(!this.disposed, 'FORGE_GOVERNOR_DISPOSED', 'MemoryGovernor is disposed');
         this.bundleCollectors.add(collector);
         return Object.freeze({
             dispose: () => {
@@ -206,6 +208,32 @@ export interface TelemetryQueueOptions {
     readonly nowMs?: () => number;
 }
 
+function isSpoolRecord(record: unknown): record is TelemetryEventRecord {
+    if (!record || typeof record !== 'object') return false;
+    const { seq, event, timestampMs, props, deviceContext } = record as Partial<TelemetryEventRecord>;
+    return (
+        typeof seq === 'number' &&
+        Number.isSafeInteger(seq) &&
+        seq > 0 &&
+        seq < Number.MAX_SAFE_INTEGER &&
+        typeof event === 'string' &&
+        event.trim().length > 0 &&
+        Number.isFinite(timestampMs) &&
+        !!props &&
+        typeof props === 'object' &&
+        !Array.isArray(props) &&
+        Object.values(props).every(
+            (value) =>
+                value === null || typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value),
+        ) &&
+        (deviceContext === undefined ||
+            (!!deviceContext &&
+                typeof deviceContext === 'object' &&
+                !Array.isArray(deviceContext) &&
+                Object.values(deviceContext).every((value) => typeof value === 'string')))
+    );
+}
+
 /** 收集业务事件、分批上传并可将未完成事件写到本地以供恢复。 */
 export class TelemetryQueue implements Disposable {
     private readonly buffer: TelemetryEventRecord[] = [];
@@ -236,27 +264,34 @@ export class TelemetryQueue implements Disposable {
                 return () => clearTimeout(handle);
             });
 
-        // Restore any unsent crash/hide spool from disk
-        const rawSpool = opts.storage?.getItem(this.storageKey);
-        if (rawSpool) {
-            try {
-                const parsed = JSON.parse(rawSpool) as TelemetryEventRecord[];
-                if (Array.isArray(parsed)) {
-                    for (
-                        let i = 0;
-                        i < parsed.length && this.buffer.length < this.maxQueueSize + this.maxBatchSize;
-                        i++
-                    ) {
-                        this.buffer.push(parsed[i]);
-                        if (parsed[i].seq > this.seq) this.seq = parsed[i].seq;
-                    }
+        // 损坏或暂不可读的离线缓存不能阻塞游戏启动，也不能让未验证数据进入发送队列。
+        let raw: string | null | undefined;
+        try {
+            raw = opts.storage?.getItem(this.storageKey);
+        } catch {
+            return;
+        }
+        if (!raw) return;
+        this.hasSpool = true;
+        let records: unknown;
+        try {
+            records = JSON.parse(raw);
+        } catch {
+            records = [];
+        }
+        if (Array.isArray(records)) {
+            for (const record of records) {
+                if (!isSpoolRecord(record)) {
+                    this.droppedEvents++;
+                    continue;
                 }
-                this.hasSpool = true;
-                this.armEndOfFrameFlush();
-            } catch {
-                opts.storage?.removeItem(this.storageKey);
+                this.buffer.push(record);
+                if (record.seq > this.seq) this.seq = record.seq;
+                if (this.buffer.length >= this.maxQueueSize + this.maxBatchSize) break;
             }
         }
+        if (this.buffer.length) this.armEndOfFrameFlush();
+        else this.spoolToDiskSync();
     }
 
     /** 记录一条事件及简单业务字段，返回是否成功接收。 */
@@ -296,7 +331,7 @@ export class TelemetryQueue implements Disposable {
     }
 
     private armEndOfFrameFlush(): void {
-        if (this.disposed || this.flushScheduled || this.buffer.length === 0) return;
+        if (this.disposed || this.sending || this.flushScheduled || this.buffer.length === 0) return;
         this.flushScheduled = true;
         const cancel = this.scheduleEndOfFrame(() => {
             this.flushScheduled = false;
@@ -309,14 +344,17 @@ export class TelemetryQueue implements Disposable {
     /** 立即发送等待中的事件，返回本次成功发送的记录数。 */
     async flushNow(): Promise<number> {
         if (this.disposed || this.sending || this.buffer.length === 0) return 0;
-        if (this.opts.privacy && !this.opts.privacy.consented) return 0;
 
         this.sending = true;
         let flushedCount = 0;
+        let retryNewEvents = false;
         try {
             while (this.buffer.length > 0 && !this.disposed) {
+                // 上一批等待网络期间，用户可能已经撤回授权。
+                if (this.opts.privacy && !this.opts.privacy.consented) break;
                 const batch = this.buffer.splice(0, this.maxBatchSize);
                 this.inFlight = batch;
+                const startedAtSeq = this.seq;
                 let ok = false;
                 try {
                     ok = await this.opts.transport(batch);
@@ -328,6 +366,8 @@ export class TelemetryQueue implements Disposable {
                 if (!ok) {
                     this.buffer.unshift(...batch);
                     this.droppedEvents += this.buffer.splice(this.maxQueueSize).length;
+                    // 在途时新增事件未登记帧末任务。只为这些事件补调度一次，避免持续失败时空转。
+                    retryNewEvents = this.seq !== startedAtSeq;
                     break;
                 }
                 if (this.hasSpool) this.spoolToDiskSync();
@@ -338,13 +378,14 @@ export class TelemetryQueue implements Disposable {
             return flushedCount;
         } finally {
             this.sending = false;
+            if (retryNewEvents) this.armEndOfFrameFlush();
         }
     }
 
     /** 同步将尚未送达的记录保存到配置的后端，返回保存条数。 */
     spoolToDiskSync(): number {
-        const pending = [...this.inFlight, ...this.buffer];
         if (!this.opts.storage) return 0;
+        const pending = [...this.inFlight, ...this.buffer];
         try {
             if (!pending.length) {
                 if (this.hasSpool) this.opts.storage.removeItem(this.storageKey);

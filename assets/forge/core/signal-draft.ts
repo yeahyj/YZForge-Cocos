@@ -5,7 +5,7 @@ interface Writable<T> {
 }
 
 /** 同一次事务中按信号对象暂存的最终值与发布操作。 */
-type Draft = Map<object, { value: unknown; publish(): void }>;
+type Draft = Map<Writable<unknown>, { value: unknown }>;
 let draft: Draft | undefined;
 let effects: { start(): void; discard(): void }[] | undefined;
 /** 在事务内暂存新建副作用，提交后启动、回滚时丢弃。返回是否已由事务接管。 */
@@ -40,7 +40,9 @@ export function readSignalDraft<T>(target: Writable<T>, fallback: T): T {
 /** 将本次写入保存在当前事务，返回 false 表示调用方应直接写入。 */
 export function stageSignalWrite<T>(target: Writable<T>, value: T): boolean {
     if (!draft) return false;
-    draft.set(target, { value, publish: () => target.write(value) });
+    const entry = draft.get(target);
+    if (entry) entry.value = value;
+    else draft.set(target, { value });
     return true;
 }
 
@@ -62,8 +64,15 @@ export function collectSignalWrites(apply: () => void): () => void {
         effects = previousEffects;
     }
     return () => {
-        for (const entry of writes.values()) entry.publish();
         let failure: { error: unknown } | undefined;
+        // 持久化已成功。单个自定义比较器失败不能阻止其他信号发布或留下未启动的副作用。
+        for (const [target, entry] of writes) {
+            try {
+                target.write(entry.value);
+            } catch (error) {
+                failure ??= { error };
+            }
+        }
         for (const item of created) {
             try {
                 item.start();

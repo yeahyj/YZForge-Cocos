@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import XlsxPopulate from 'xlsx-populate';
 import { createCliReport, createDiagnostic, toPosixPath } from './diagnostics.mjs';
-import { compileLuban } from './luban.mjs';
 
 function isChild(dir, path) {
     const from = relative(dir, path);
@@ -50,10 +49,11 @@ async function commitWorkbook(path, original, bytes) {
     }
 }
 
-/** @returns {Promise<{ok:boolean, command:string, status:string, diagnostics:Array<{code:string, message:string, file?:string, hint?:string}>, summary:{file?:string, sheet?:string, change?:object, written?:boolean, row?:Record<string, unknown>}}>} */
+/** @returns {Promise<{ok:boolean, command:string, status:string, diagnostics:Array<{code:string, message:string, file?:string, hint?:string}>, summary:{tables?:Record<string, unknown>[],dataDir?:string,file?:string, sheet?:string, change?:object, written?:boolean, row?:Record<string, unknown>}}>} */
 export async function tableCommand(root, config, flags) {
     try {
-        if (typeof flags.name !== 'string' || typeof flags.key !== 'string')
+        const list = Object.keys(flags).length === 0;
+        if (!list && (typeof flags.name !== 'string' || typeof flags.key !== 'string'))
             throw Error('Usage: table --name <table> --key <key> [--set <field> --value <value> [--write]]');
         const editing = flags.set !== undefined || flags.value !== undefined || flags.write !== undefined;
         if (
@@ -75,6 +75,15 @@ export async function tableCommand(root, config, flags) {
         const registries = schemas.filter((f) => f.type === 'table' && f.fileName.endsWith('.xlsx'));
         if (registries.length !== 1) throw Error('Expected one .xlsx table registry in luban.conf.');
         const registry = rowsOf(await XlsxPopulate.fromFileAsync(registries[0].fileName));
+        if (list) {
+            const fields = ['full_name', 'input', 'index', 'mode'];
+            const tables = registry.rows
+                .filter((row) => !row[0] && row[registry.fields.indexOf('full_name')])
+                .map((row) =>
+                    Object.fromEntries(fields.map((key) => [key, row[registry.fields.indexOf(key)] ?? null])),
+                );
+            return createCliReport('table', [], { tables, dataDir: toPosixPath(relative(root, dataDir)) });
+        }
         const entry = registry.rows[uniqueRow(registry.rows, registry.fields.indexOf('full_name'), flags.name)];
         const get = (name) => entry[registry.fields.indexOf(name)];
         const input = get('input');
@@ -137,6 +146,7 @@ export async function tableCommand(root, config, flags) {
                 }),
             );
             await writeFile(staged(path), bytes);
+            const { compileLuban } = await import('./luban.mjs');
             const { diagnostics } = await compileLuban(root, config, { stagedConf });
             if (diagnostics.length)
                 return createCliReport('table', diagnostics, { ...summary, change, written: false });

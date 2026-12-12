@@ -62,7 +62,13 @@ export async function scanAssetMetadata(assetsDir) {
         const meta = JSON.parse(await readFile(metaPath, 'utf8'));
         const sourcePath = metaPath.slice(0, -'.meta'.length);
         function register(entry, subKey) {
-            if (entry.uuid)
+            if (entry.uuid) {
+                const duplicate = assets.get(entry.uuid);
+                if (duplicate)
+                    throw Object.assign(
+                        Error(`Duplicate UUID ${entry.uuid} in ${duplicate.sourcePath}.meta and ${metaPath}`),
+                        { code: 'FORGE_ASSET_UUID_DUPLICATE' },
+                    );
                 assets.set(entry.uuid, {
                     sourcePath,
                     importer: entry.importer,
@@ -70,6 +76,7 @@ export async function scanAssetMetadata(assetsDir) {
                     isSubAsset: subKey !== undefined,
                     subKey,
                 });
+            }
             for (const [key, child] of Object.entries(entry.subMetas ?? {})) {
                 if (child && typeof child === 'object') register(child, key);
             }

@@ -85,10 +85,10 @@ function fieldFor(node, path, target, components) {
 
 function validateViewRoles(node, comp, owned, script, report) {
     const mask = comp.references.get('forgeMaskHost');
-    if (mask && mask !== node) report('forgeMaskHost must reference the view root');
+    if (comp.references.has('forgeMaskHost') && mask !== node) report('forgeMaskHost must reference the view root');
     for (const name of ['forgeContent', 'forgePanel']) {
         const role = comp.references.get(name);
-        if (!role && !(name === 'forgePanel' && script.defaultTransition)) continue;
+        if (!comp.references.has(name) && !(name === 'forgePanel' && script.defaultTransition)) continue;
         if (!owned.has(role) || role === node)
             report(name + ' must reference a child of this view, separate from the mask host');
     }
@@ -98,6 +98,7 @@ function validateViewRoles(node, comp, owned, script, report) {
 function fieldsFor(instance, components, describe, report) {
     const { node, comp, script, asset } = instance;
     const fields = new Map(),
+        indexes = new Map(),
         owned = new Set([node]);
     const target = script.path.slice(0, -3) + 'Binding.ts';
     function visit(child, path) {
@@ -106,7 +107,7 @@ function fieldsFor(instance, components, describe, report) {
         try {
             const field = fieldFor(child, path, target, components);
             if (field) {
-                const hit = selectPrefabNode(node, path);
+                const hit = selectPrefabNode(node, path, indexes);
                 if (hit.node !== child) throw Error(hit.problem ?? 'Path does not identify this node');
                 if (fields.has(field.name))
                     throw Error('Duplicate field ' + field.name + ' also bound at ' + fields.get(field.name).path);

@@ -25,7 +25,7 @@ export async function closeTop<TNode extends RuntimeNode>(
         const latest = Array.from(stack.preparing.values())
             .reverse()
             .find((request) => request.entry.layer === layer);
-        latest?.scope.dispose();
+        if (latest) stack.cleanup(() => latest.scope.dispose());
         return Boolean(latest);
     };
     if (!targetLayer || targetLayer === 'popup') {
@@ -67,7 +67,7 @@ export async function closeView<TNode extends RuntimeNode, P, R>(
         .reverse()
         .find((request) => request.entry.viewId === key.id);
     if (pending) {
-        pending.scope.dispose();
+        stack.cleanup(() => pending.scope.dispose());
         return true;
     }
     const all = stack.allActiveRecords();
@@ -105,11 +105,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
 
     const fail = (error: unknown) => {
         if (record.settledResult?.status !== 'failed') record.settledResult = { status: 'failed', error };
-        try {
-            stack.opts.onError?.(error);
-        } catch {
-            // An error reporter must not strand a window or its resources.
-        }
+        stack.report(error);
     };
     const attempt = (operation: () => void) => {
         try {
@@ -236,7 +232,7 @@ export function beginTwoPhaseClose<TNode extends RuntimeNode, P, R>(
 export function dispose<TNode extends RuntimeNode>(stack: WindowStackState<TNode>): void {
     if (stack.disposed) return;
     stack.disposed = true;
-    stack.detachLowMemory();
+    stack.cleanup(stack.detachLowMemory);
 
     stack.popupQueue.dispose();
 
@@ -245,6 +241,10 @@ export function dispose<TNode extends RuntimeNode>(stack: WindowStackState<TNode
     }
 
     stack.purgeIdlePool();
-    stack.rootScope.dispose();
-    for (const root of Object.values<TNode>(stack.layerRoots)) stack.opts.host.destroyNode(root);
+    stack.cleanup(() => stack.rootScope.dispose());
+    for (const root of Object.values<TNode>(stack.layerRoots)) stack.cleanup(() => stack.opts.host.destroyNode(root));
+    stack.descriptors.clear();
+    stack.bundleLoaders.clear();
+    stack.inFlightBundleLoads.clear();
+    stack.publishStack(true);
 }

@@ -256,6 +256,7 @@ export function createMemoryNodeHost(): NodeHostAdapter<MockRuntimeNode> {
         setLabelText: (node, text) => {
             node.labelText = text;
         },
+        getSpriteAsset: (node) => node.spriteAsset,
         setSpriteAsset: (node, spriteAsset) => {
             node.spriteAsset = spriteAsset;
         },
