@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "view": "lobby.start"
+    },
+    {
+      "click": "btn_open"
+    },
+    {
+      "view": "lobby.info"
+    },
+    {
+      "screenshot": "info"
+    },
+    {
+      "click": "btn_close"
+    },
+    {
+      "absent": "lobby.info"
+    },
+    {
+      "view": "lobby.start"
+    },
+    {
+      "frames": 3
+    },
+    {
+      "checkpoint": "warm"
+    },
+    {
+      "repeat": 3,
+      "steps": [
+        {
+          "click": "btn_open"
+        },
+        {
+          "view": "lobby.info"
+        },
+        {
+          "click": "btn_close"
+        },
+        {
+          "absent": "lobby.info"
+        },
+        {
+          "view": "lobby.start"
+        },
+        {
+          "frames": 3
+        },
+        {
+          "balanced": "warm"
+        }
+      ]
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import type { RuntimeNode } from './node-host';
 import { OVERLAY_ORDER, type UIManagerOptions } from './ui-manager-options';
 import { forgeInvariant } from '../core/errors';
 import { PopupQueue } from './window-popup-queue';
+import { WindowBundles } from './window-bundles.ts';
 import { beginTwoPhaseClose } from './window-closing';
 
 function toEntrySnapshot<TNode extends RuntimeNode>(
@@ -44,14 +45,8 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     /** 按视图标识检索窗口注册。 */
     readonly descriptors = new Map<string, ViewRegistration<TNode>>();
 
-    /** 按前缀登记的代码分包懒加载函数。 */
-    readonly bundleLoaders = new Map<string, () => Promise<void>>();
-
-    /** 同前缀请求共享安装任务。安装成功前，已发布的视图仍可打开，新注册仅在本批次可见。 */
-    readonly inFlightBundleLoads = new Map<
-        string,
-        { task: Promise<void>; staged: Map<string, ViewRegistration<TNode>> }
-    >();
+    /** 按注册身份隔离的代码分包。 */
+    readonly bundles = new WindowBundles(this);
 
     /** 可按注册版本复用的闲置视图。 */
     readonly idlePool = new Map<string, PooledViewEntry<TNode>>();
@@ -184,8 +179,8 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
 
     /** 入场完成后标成活动状态，返回是否仍可进入交互。 */
     markEntered(record: ActiveViewRecord<unknown, unknown, TNode>): boolean {
-        record.entered = true;
         if (record.state !== 'entering' || record.businessScope.disposed) return false;
+        record.entered = true;
         record.state = 'active';
         record.timestamps.interactiveAtMs = this.opts.clock.deviceNowMs();
         if (record === this.candidateScene) {
@@ -206,10 +201,13 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
         record.timestamps.closingAtMs = this.opts.clock.deviceNowMs();
     }
     /** 登记一个具体视图描述并返回可撤销句柄。 */
-    register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable {
+    register<P, R, L extends UILayer, Data = unknown>(
+        descriptor: ViewDescriptor<P, R, L, TNode, Data>,
+        staged?: Map<string, ViewRegistration<TNode>>,
+    ): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_UI_DISPOSED', 'UIManager is disposed');
         const id = descriptor.key.id;
-        const staged = this.inFlightBundleLoads.size ? this.stagingFor(id) : undefined;
+        if (!staged && this.bundles.installing) return this.bundles.installing.register(descriptor);
         forgeInvariant(
             !this.descriptors.has(id) && !staged?.has(id),
             'FORGE_UI_DUPLICATE_VIEW',
@@ -239,66 +237,6 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
                 }
             },
         };
-    }
-
-    /** 登记按前缀匹配的分包加载器。 */
-    registerBundleLoader(viewIdPrefix: string, loader: () => Promise<void>): Disposable {
-        forgeInvariant(!this.disposed, 'FORGE_UI_DISPOSED', 'UIManager is disposed');
-        forgeInvariant(viewIdPrefix.length > 0, 'FORGE_UI_BUNDLE_PREFIX_INVALID', 'viewIdPrefix must be non-empty');
-        this.bundleLoaders.set(viewIdPrefix, loader);
-        return {
-            dispose: () => {
-                if (this.bundleLoaders.get(viewIdPrefix) === loader) {
-                    this.bundleLoaders.delete(viewIdPrefix);
-                }
-            },
-        };
-    }
-
-    /** 选择与视图标识匹配的最长前缀加载器。 */
-    findBundleLoader(viewId: string): { readonly prefix: string; readonly loader: () => Promise<void> } | null {
-        let bestPrefix = '';
-        let bestLoader: (() => Promise<void>) | null = null;
-        for (const [prefix, loader] of this.bundleLoaders) {
-            if (viewId.startsWith(prefix) && prefix.length > bestPrefix.length) {
-                bestPrefix = prefix;
-                bestLoader = loader;
-            }
-        }
-        return bestLoader ? { prefix: bestPrefix, loader: bestLoader } : null;
-    }
-
-    private stagingFor(viewId: string) {
-        // 加载器被撤销或替换后，原安装任务仍可能迟到注册。按在途任务归组，已占用的键继续参与查重。
-        let longest = 0;
-        let result: Map<string, ViewRegistration<TNode>> | undefined;
-        for (const [prefix, { staged }] of this.inFlightBundleLoads) {
-            if (staged.has(viewId)) return staged;
-            if (prefix.length > longest && viewId.startsWith(prefix)) {
-                longest = prefix.length;
-                result = staged;
-            }
-        }
-        return result;
-    }
-
-    /** 整批安装成功后一起发布，失败时丢弃临时注册并允许重试。 */
-    startBundleLoad(prefix: string, loader: () => Promise<void>): Promise<void> {
-        const staged = new Map<string, ViewRegistration<TNode>>();
-        const task = Promise.resolve().then(async () => {
-            try {
-                if (this.disposed) return;
-                await loader();
-                if (!this.disposed) {
-                    for (const [id, registration] of staged) this.descriptors.set(id, registration);
-                }
-            } finally {
-                staged.clear();
-                this.inFlightBundleLoads.delete(prefix);
-            }
-        });
-        this.inFlightBundleLoads.set(prefix, { task, staged });
-        return task;
     }
 
     /** 按层插入当前实例，完成场景替换或页面覆盖等操作。 */
@@ -365,6 +303,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
             const newTop = this.pageStack[this.pageStack.length - 1];
             if (newTop && newTop.state === 'suspended') {
                 newTop.state = newTop.entered ? 'active' : 'entering';
+                newTop.resumeEntrance?.();
                 this.opts.host.setActive(newTop.node, true);
                 this.updateInput();
                 newTop.view.onResume?.();

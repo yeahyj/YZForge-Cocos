@@ -11,6 +11,11 @@ import { forgeInvariant } from './errors';
 import { NamespaceJournal, type PreferenceRevision } from './storage-journal';
 import { hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
 
+/** 仅供事务协调器创建草稿，草稿由事务同步写出并丢弃。 */
+export const transactionDraft = Symbol('transactionDraft');
+export const revokePreferences = Symbol('revokePreferences');
+const releaseStore = Symbol('releaseStore');
+
 /** 普通存档的帧末调度与刷盘失败通知。 */
 export interface PersistStoreOptions {
     /** 登记一次帧末回调，合并同帧的多次写入。 */
@@ -45,16 +50,19 @@ export class PersistStore implements PersistStoreContract {
     private flushScheduled = false;
     private cancelScheduled: (() => void) | null = null;
     private disposed = false;
+    private closing = false;
     private readonly scheduleEndOfFrame: (cb: () => void) => (() => void) | void;
 
     /** 先传命名空间前缀，再传同步后端。可在第三个参数提供帧末调度及刷盘失败回调。 */
     constructor(
         private readonly prefix: string,
         private readonly backend: StorageBackend,
-        private readonly options: PersistStoreOptions = {},
+        private readonly options: PersistStoreOptions & { [transactionDraft]?: true } = {},
     ) {
         assertSessionStorageBackend(backend);
-        this.journal = NamespaceJournal.open(backend, prefix);
+        this.journal = options[transactionDraft]
+            ? NamespaceJournal.draft(prefix)
+            : NamespaceJournal.open(backend, prefix);
         this.scheduleEndOfFrame =
             options.scheduleEndOfFrame ??
             ((cb) => {
@@ -71,9 +79,20 @@ export class PersistStore implements PersistStoreContract {
         return count;
     }
 
+    private assertOpen(): void {
+        forgeInvariant(!this.disposed && !this.closing, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
+    }
+
+    /** 玩家已退出。停止接收业务读写，仍允许刷出清理阶段留下的进度。 */
+    [revokePreferences](): void {
+        if (this.closing) return;
+        this.closing = true;
+        for (const child of this.children.values()) child[revokePreferences]();
+    }
+
     /** 打开隔离的子命名空间，例如按玩家或功能分组。 */
     in(namespace: string): PersistStore {
-        forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
+        this.assertOpen();
         forgeInvariant(
             typeof namespace === 'string' && namespace.length > 0 && namespace.length <= 128,
             'FORGE_STORAGE_NAMESPACE_INVALID',
@@ -124,6 +143,7 @@ export class PersistStore implements PersistStoreContract {
 
     /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
     read<T>(key: PersistKey<T>): PersistReadResult<T> {
+        this.assertOpen();
         this.journal.assertPreference(key.id);
         const pending = this.pending(key.id);
         if (pending) {
@@ -143,6 +163,7 @@ export class PersistStore implements PersistStoreContract {
 
     /** 便捷取值，普通键损坏时回退默认值，版本过新时抛错。 */
     get<T>(key: PersistKey<T>): T {
+        this.assertOpen();
         const cached = this.current(key);
         if (cached !== undefined) {
             return cached.value as T;
@@ -164,7 +185,7 @@ export class PersistStore implements PersistStoreContract {
 
     /** 立即更新内存，安排帧末刷盘。同一键可多次修改。 */
     set<T>(key: PersistKey<T>, value: T): void {
-        forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
+        this.assertOpen();
         forgeInvariant(key.validate(value), 'FORGE_STORAGE_INVALID', `Invalid value for PersistKey "${key.id}"`);
         const existingSeq = this.current(key)?.seq ?? this.resolveDiskSeq(key);
         const token = this.journal.cacheToken(key.id);
@@ -252,7 +273,7 @@ export class PersistStore implements PersistStoreContract {
 
     /** 移除该键的主槽、备份与本地待写值。 */
     remove<T>(key: PersistKey<T>): void {
-        forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'PersistStore is disposed');
+        this.assertOpen();
         this.journal.assertPreference(key.id);
         this.journal.replay(this.backend);
         const paths = slotPaths(this.prefix, key.id);
@@ -268,13 +289,16 @@ export class PersistStore implements PersistStoreContract {
         if (this.disposed) return;
         const [failure] = this.flush().failures;
         if (failure) throw failure.error;
-        this.release();
+        this[releaseStore]();
     }
 
-    private release(): void {
-        for (const child of this.children.values()) child.release();
+    [releaseStore](): void {
+        for (const child of this.children.values()) child[releaseStore]();
         this.parent?.children.delete(this.prefix);
         this.parent = undefined;
+        this.cache.clear();
+        this.dirty.clear();
+        if (!this.options[transactionDraft]) this.journal.release(this.backend);
         this.disposed = true;
     }
 }
@@ -323,7 +347,9 @@ export class ImmediatePersistStore implements PersistStoreContract {
         this.store.set(key, value);
         const report = this.store.flush();
         if (report.failures.length > 0) {
+            const previous = this.store;
             this.store = new PersistStore(this.prefix, this.backend, { scheduleEndOfFrame: () => {} });
+            previous[releaseStore]();
             throw report.failures[0].error;
         }
     }

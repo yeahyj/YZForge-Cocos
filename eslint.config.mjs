@@ -33,7 +33,7 @@ export default defineConfig(
             '.agents/**',
             '.creator/**',
             'tools/luban/**',
-            'assets/code/shared/contracts/cfg/**',
+            '**/assets/code/shared/contracts/cfg/**',
         ],
     },
     {

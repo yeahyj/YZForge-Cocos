@@ -9,6 +9,7 @@ import type {
 } from '../contracts';
 import { ForgeView, createCocosPrefabViewFactory } from './cocos-bridge';
 import { acquireLubanTable } from './luban-loader';
+import { featureViews } from './feature-loader.ts';
 
 /** 注册切片视图所需的公共上下文。 */
 interface ViewContext {
@@ -69,7 +70,7 @@ function declareView<
         key: view.key,
         /** 将本声明安装到指定 UI 管理器，返回可撤销注册的句柄。 */
         register(ctx: C) {
-            return ctx.ui.register<P, R, L, ViewData<V>>({
+            return featureViews(ctx.scope, ctx.ui).register<P, R, L, ViewData<V>>({
                 key: view.key,
                 prefab: view.prefab,
                 cachePolicy: view.cache,

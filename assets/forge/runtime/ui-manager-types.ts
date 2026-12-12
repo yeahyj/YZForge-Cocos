@@ -1,12 +1,4 @@
-import type {
-    ManagedViewInstance,
-    OpenResult,
-    ScopeContract,
-    UILayer,
-    ViewCachePolicy,
-    ViewDescriptor,
-    ViewKey,
-} from '../contracts';
+import type { ManagedViewInstance, OpenResult, UILayer, ViewCachePolicy, ViewDescriptor } from '../contracts';
 import type { Scope } from '../core/scope';
 import type { RuntimeNode } from './node-host';
 
@@ -34,6 +26,8 @@ export interface ViewRegistration<TNode> {
 export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
     /** 当前打开的唯一编号。 */
     readonly instanceId: number;
+    /** 当前打开的参数，页面挂起时保留，供导航历史读取。 */
+    readonly params: P;
     /** 创建该实例时使用的视图注册记录。 */
     readonly registration: ViewRegistration<TNode>;
     /** 本次使用物理实例的代数，用于标记每轮打开的视觉作用域。 */
@@ -60,6 +54,8 @@ export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
     state: 'preparing' | 'entering' | 'active' | 'suspended' | 'closing';
     /** 是否已经走到入场完成。 */
     entered: boolean;
+    /** 初次入场被上层页面挂起时，恢复后唤醒原有入场流程。 */
+    resumeEntrance?: () => void;
     /** 窗口当前是否锁定输入。 */
     inputLocked: boolean;
     /** 已确定的关闭结果。 */
@@ -81,22 +77,4 @@ export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
         closingAtMs?: number;
         disposedAtMs?: number;
     };
-}
-
-/** 一项排队中的弹窗请求，包含顺序、取消归属及结果出口。 */
-export interface QueuedPopupTask {
-    /** 出队优先级。 */
-    readonly priority: number;
-    /** 待打开的弹窗键。 */
-    readonly key: ViewKey<unknown, unknown, 'popup'>;
-    /** 打开时传入的业务参数。 */
-    readonly params: unknown;
-    /** 请求所属作用域，释放即取消本次排队。 */
-    readonly owner?: ScopeContract;
-    /** 完成该请求等待的窗口结果。 */
-    readonly resolve: (result: OpenResult<unknown>) => void;
-    /** 排队期间是否已被取消。 */
-    cancelled: boolean;
-    /** 移除与调用方作用域的关联。 */
-    detachOwner: () => void;
 }

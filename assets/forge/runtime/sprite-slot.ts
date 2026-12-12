@@ -43,7 +43,8 @@ export class SpriteSlotBinder<TNode extends RuntimeNode = RuntimeNode> implement
             !this.requestScope.disposed
         )
             return;
-        const req = owner.child(`sprite:${key.id}:g${++this.generation}`);
+        const kind = key.type === 'Font' ? 'font' : 'sprite';
+        const req = owner.child(`${kind}:${key.id}:g${++this.generation}`);
         let warm: AssetLease | undefined;
         try {
             warm = this.cache.acquireSync(key, req);
@@ -84,11 +85,11 @@ export class SpriteSlotBinder<TNode extends RuntimeNode = RuntimeNode> implement
                     .then(attach)
                     .catch((error: unknown) => {
                         if (req.disposed) return;
-                        console.error('[Forge] Sprite binding failed', key.id, error);
+                        console.error('[Forge] Asset binding failed', key.type, key.id, error);
                         try {
                             req.dispose();
                         } catch (cleanupError) {
-                            console.error('[Forge] Sprite cleanup failed', key.id, cleanupError);
+                            console.error('[Forge] Asset cleanup failed', key.type, key.id, cleanupError);
                         }
                     });
             }

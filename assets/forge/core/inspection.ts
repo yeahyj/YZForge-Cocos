@@ -26,6 +26,12 @@ interface TimingInspection {
 }
 /** 资源缓存诊断快照，显示租约、内存估值和命中情况。 */
 export interface AssetCacheStats extends TimingInspection {
+    /** 正等待宿主并发名额的物理加载数，已包含在 inFlightCount 内。 */
+    readonly queuedCount?: number;
+    /** 已经交给宿主的物理加载数。 */
+    readonly runningCount?: number;
+    /** 当前资源估算字节，包括有租约与闲置的条目。 */
+    readonly residentBytes?: number;
     /** 当前驻留的资源条目数。 */
     readonly residentCount: number;
     /** 正在持有资源的租约总数。 */

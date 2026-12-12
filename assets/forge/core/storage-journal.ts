@@ -22,6 +22,7 @@ export interface PreferenceRevision {
 /** 在同一物理后端和命名空间共享写前日志，确保事务提交后各持有者都读到已提交值。 */
 export class NamespaceJournal {
     private static readonly namespaces = new WeakMap<object, Map<string, NamespaceJournal>>();
+    private handles = 0;
     private writes?: ReadonlyMap<string, string | null>;
     private unverified = false;
     private readonly key: PersistKey<WalEntries>;
@@ -77,19 +78,29 @@ export class NamespaceJournal {
         let journals = this.namespaces.get(identity);
         if (!journals) this.namespaces.set(identity, (journals = new Map()));
         const existing = journals.get(prefix);
-        if (existing) {
-            if (refresh) existing.restore(disk);
-            return existing;
-        }
-        const journal = new NamespaceJournal(prefix, disk);
-        journals.set(prefix, journal);
+        const journal = existing ?? new NamespaceJournal(prefix);
+        if (!existing || refresh) journal.restore(disk);
+        if (!existing) journals.set(prefix, journal);
+        journal.handles++;
         return journal;
     }
 
-    private constructor(
-        private readonly prefix: string,
-        disk: StorageBackend,
-    ) {
+    /** 最后一个句柄退出时移除缓存。持久日志始终留在物理后端，下一次打开时重新校验。 */
+    release(disk: StorageBackend): void {
+        if (--this.handles === 0) NamespaceJournal.namespaces.get(disk.storageIdentity ?? disk)?.delete(this.prefix);
+    }
+
+    /** 单次事务的偏好草稿只在内存分配序号。持久日志由事务协调器统一管理。 */
+    static draft(prefix: string): NamespaceJournal {
+        return new NamespaceJournal(prefix);
+    }
+
+    /** 只读检查物理日志。使用独立实例执行与启动完全相同的校验，不发布到活跃会话或写回磁盘。 */
+    static inspectLog(prefix: string, raw: string): ReadonlyMap<string, string | null> {
+        return new NamespaceJournal(prefix).decodeLog(raw);
+    }
+
+    private constructor(private readonly prefix: string) {
         this.key = {
             id: 'transaction',
             version: 2,
@@ -105,7 +116,6 @@ export class NamespaceJournal {
                         (entry[1] === null || typeof entry[1] === 'string'),
                 ),
         };
-        this.restore(disk);
     }
 
     private restore(disk: StorageBackend): void {
@@ -115,14 +125,19 @@ export class NamespaceJournal {
             this.writes = undefined;
             return;
         }
+        this.publish(this.decodeLog(saved));
+    }
+
+    private decodeLog(saved: string) {
         try {
             const { value } = decodeEnvelope(this.key, saved);
             for (const [slot, raw] of value) {
                 if (raw !== null) JSON.parse(parseEnvelope(raw, slot).payload);
             }
             const writes = new Map(value);
+            forgeInvariant(writes.size === value.length, 'FORGE_STORAGE_CORRUPT', 'Duplicate slot in journal');
             this.mirror(writes);
-            this.publish(writes);
+            return writes;
         } catch (error) {
             if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') throw error;
             // 重放可能只写完了余额或收据之一。保留现场并拒绝打开，避免在半笔交易上继续发奖。
@@ -134,7 +149,15 @@ export class NamespaceJournal {
     ownsSlot(key: string, allowLedger = false): boolean {
         if (!key.startsWith(this.prefix)) return false;
         const path = key.slice(this.prefix.length);
-        const id = path.startsWith('@backup/') ? decodeURIComponent(path.slice(8)) : path;
+        let id = path;
+        if (path.startsWith('@backup/')) {
+            try {
+                id = decodeURIComponent(path.slice(8));
+                if (encodeURIComponent(id) !== path.slice(8)) return false;
+            } catch {
+                return false;
+            }
+        }
         return (
             id.length > 0 &&
             !id.startsWith('@') &&
@@ -153,6 +176,11 @@ export class NamespaceJournal {
     /** 已提交的日志是否仍待回放。 */
     get pending(): boolean {
         return this.writes !== undefined || this.unverified;
+    }
+
+    /** 写入回执和回读同时失败。关闭旧会话时必须保留物理日志，交由新会话验证。 */
+    get requiresReopen(): boolean {
+        return this.unverified;
     }
 
     /** 判断当前已提交日志是否覆盖这个物理键。 */

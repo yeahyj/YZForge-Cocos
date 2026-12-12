@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -94,6 +95,20 @@ test('gates resolved aliases, type-only import equals, eager cycles, decorators 
     assert.equal(select('FORGE_MICRO_BUNDLE_FORBIDDEN')[0].file, 'assets/res/lobby/detail.meta');
     assert.equal(select('FORGE_BOOT_IMPORTS_FEATURE_BUNDLE').length, 0);
     assert.equal(found.length, 6);
+});
+
+test('matches resolved source casing on insensitive filesystems for sibling and transitive boot imports', async (t) => {
+    const { root, write, issues } = await fixture(t);
+    await write('assets/code/battle/Private.ts', 'export interface Hidden {} export const item = 1;');
+    if (!existsSync(join(root, 'assets/code/Battle/private.ts'))) return t.skip('Case-sensitive filesystem');
+    await write('tsconfig.json', { compilerOptions: { moduleResolution: 'bundler' } });
+    await write('assets/code/lobby/Caller.ts', "import type { Hidden } from '../Battle/private';");
+    await write('assets/code/Barrel.ts', "export { item } from './BATTLE/Private';");
+    await write('assets/boot/Boot.ts', "import '../CODE/barrel';");
+    assert.deepEqual((await issues()).map((d) => [d.code, d.file]).sort(), [
+        ['FORGE_BOOT_IMPORTS_FEATURE_BUNDLE', 'assets/boot/Boot.ts'],
+        ['FORGE_CROSS_BUNDLE_IMPORT', 'assets/code/lobby/Caller.ts'],
+    ]);
 });
 
 test('traces boot and shared value imports through barrels, skipping type-only and dynamic edges', async (t) => {

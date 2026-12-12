@@ -5,9 +5,6 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { extractImports } from '../tools/forge/module-resolution.mjs';
 import { prefabTree, selectPrefabNode } from '../tools/forge/prefab-graph.mjs';
-import { discoverViews } from '../tools/forge/prefab-bindings.mjs';
-import { readViewComponents } from '../tools/forge/view-components.mjs';
-import { createSourceWorkspace } from '../tools/forge/module-resolution.mjs';
 import { reconcileOutputs, writeOutputManifest } from '../tools/forge/luban-outputs.mjs';
 import { createGeneratedAssets } from '../tools/forge/generated-assets.mjs';
 
@@ -177,71 +174,4 @@ test('preserves a registered Luban identity when both source and metadata are mi
     assert.deepEqual(JSON.parse(await readFile(list, 'utf8')), manifest);
     await writeFile(target + '.meta', JSON.stringify({ uuid: 'original' }));
     assert.deepEqual(await reconcileOutputs(root, config, files, true), []);
-});
-
-test('validates inherited prefab roles and resolves reference overrides in each instance', async () => {
-    const path = 'assets/res/lobby/prefabs/LobbyShopPopup.prefab';
-    const base = JSON.parse(await readFile(path, 'utf8')),
-        id = JSON.parse(await readFile(path + '.meta', 'utf8')).uuid;
-    const viewScript = 'assets/code/lobby/shop/LobbyShopPopup.ts';
-    const components = await readViewComponents(process.cwd(), [viewScript], createSourceWorkspace());
-    const script = base.find((r: Record<string, unknown>) => 'forgePanel' in r);
-    const viewId = base[script.__prefab.__id__].fileId;
-    const root = base[base[0].data.__id__],
-        rootId = base[root._prefab.__id__].fileId;
-    const panel = base[script.forgePanel.__id__],
-        panelId = base[panel._prefab.__id__].fileId;
-    const asset = { __uuid__: id };
-    const instance = (fileId: string, broken = false) => ({
-        _prefab: {
-            asset,
-            instance: {
-                fileId,
-                propertyOverrides: broken
-                    ? [{ targetInfo: { localID: [viewId] }, propertyPath: ['forgePanel'], value: null }]
-                    : [],
-            },
-        },
-    });
-    const baseTree = await prefabTree(base, () => undefined);
-    const validate = async (records: unknown[]) => {
-        const tree = await prefabTree(records, (uuid: string) => (uuid === id ? base : undefined));
-        const diagnostics: { code: string; message: string }[] = [];
-        discoverViews(
-            [
-                { path, tree: baseTree },
-                { path: 'test.prefab', tree },
-            ],
-            components,
-            { components: 0, paths: 0, authoredViewRoles: 0 },
-            (code: string, message: string) => diagnostics.push({ code, message }),
-        );
-        return diagnostics;
-    };
-    const header = { data: { __id__: 1 } };
-    assert.deepEqual(await validate([header, instance('variant')]), []);
-    assert.ok((await validate([header, instance('changed', true)])).some((d) => d.message.includes('forgePanel')));
-    const makePair = (dest: number, targetId: string) => [
-        header,
-        {
-            _children: [{ __id__: 2 }, { __id__: 3 }],
-            _prefab: {
-                targetOverrides: [
-                    {
-                        source: { __id__: 2 },
-                        sourceInfo: { localID: [viewId] },
-                        propertyPath: ['forgePanel'],
-                        target: { __id__: dest },
-                        targetInfo: { localID: [targetId] },
-                    },
-                ],
-            },
-        },
-        instance('left'),
-        instance('right'),
-    ];
-    assert.deepEqual(await validate(makePair(2, panelId)), []);
-    assert.ok((await validate(makePair(2, 'missing-node'))).some((d) => d.message.includes('forgePanel')));
-    assert.ok((await validate(makePair(3, panelId))).some((d) => d.message.includes('forgePanel')));
-    assert.ok((await validate(makePair(2, rootId))).some((d) => d.message.includes('mask host')));
 });

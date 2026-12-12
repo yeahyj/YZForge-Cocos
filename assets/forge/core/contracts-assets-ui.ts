@@ -1,5 +1,5 @@
 import type { AssetCacheStats, UIStackSnapshot } from './inspection';
-import type { Disposable, NotPromise, ReadonlySignal, ScopeContract } from './contracts-lifecycle';
+import type { Disposable, ReadonlySignal, ScopeContract } from './contracts-lifecycle';
 
 // 资源键、缓存与租约
 
@@ -48,6 +48,9 @@ export interface AssetLease<T = unknown> {
     release(): void;
 }
 
+/** 只影响尚未进入宿主的加载，依次用于可交互首屏、普通请求和后台预热。 */
+export type AssetLoadPriority = 'critical' | 'normal' | 'background';
+
 /** 按资源键共享加载结果，通过租约跟踪使用者并回收闲置资源。 */
 export interface AssetCacheContract extends Disposable {
     /** 同步查看已驻留或仍在闲置缓存中的资源。未命中返回 undefined，也不会发起加载。要跨帧持有资产，请用 acquireSync 或 acquire 取得租约。 */
@@ -56,10 +59,14 @@ export interface AssetCacheContract extends Disposable {
     acquireSync<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): AssetLease<AssetTypeMap[K]> | undefined;
 
     /** 异步取得绑定到 owner 的租约。相同键共享在途加载。加载期间 owner 被释放时，以 FORGE_SCOPE_DISPOSED 结束等待。 */
-    acquire<K extends AssetKind>(key: AssetKey<K>, owner: ScopeContract): Promise<AssetLease<AssetTypeMap[K]>>;
+    acquire<K extends AssetKind>(
+        key: AssetKey<K>,
+        owner: ScopeContract,
+        priority?: AssetLoadPriority,
+    ): Promise<AssetLease<AssetTypeMap[K]>>;
 
     /** 并行获取首屏所需的一组资源，租约随 owner 一起释放。 */
-    preload(keys: readonly AssetKey[], owner: ScopeContract): Promise<void>;
+    preload(keys: readonly AssetKey[], owner: ScopeContract, priority?: AssetLoadPriority): Promise<void>;
 
     /** 按最近最少使用顺序回收零引用资源，直到达到目标字节数。省略目标时使用缓存预算，返回回收数量。 */
     trimLru(targetBytes?: number): number;
@@ -69,6 +76,9 @@ export interface AssetCacheContract extends Disposable {
 
     /** 等待正在进行的底层加载结束，适合关闭或测试时使用。 */
     whenIdle(): Promise<void>;
+
+    /** 从当前驻留量开始跟踪本次采样的资源占用峰值（字节）。owner 释放后读数冻结。 */
+    trackResidentPeak(owner: ScopeContract): () => number;
 
     /** 读取缓存持有数、在途加载和内存估值等诊断数据。 */
     inspect(): AssetCacheStats;
@@ -126,6 +136,59 @@ export interface OpenOptions {
 export interface PopupQueueOptions extends OpenOptions {
     /** 优先级越高越早打开，同级按入队顺序，默认 0。 */
     readonly priority?: number;
+}
+
+/** 页面入场即返回 ready，可单独等待它关闭。入场前结束则直接返回最终结果。 */
+export type NavigationResult<R> =
+    | OpenResult<R>
+    | {
+          /** 本次页面已经挂载并结束入场。 */
+          readonly status: 'ready';
+          /** 本次页面的实例编号，区分同一页面的多次打开。 */
+          readonly instanceId: number;
+          /** 关闭时交付的完成、取消或失败结果。 */
+          readonly result: Promise<OpenResult<R>>;
+      };
+
+/** 栈中仍然存活的一个页面，保留原始入参和实例编号。 */
+export interface PageEntry<P = unknown> {
+    /** 注册时使用的页面标识。 */
+    readonly viewId: string;
+    /** 页面实例编号。 */
+    readonly instanceId: number;
+    /** 调用方传入的参数引用，按只读方式使用。 */
+    readonly params: P;
+}
+
+const stepType = Symbol('popup-step');
+
+/** 通过 popupStep 将弹窗键与其入参配对，保留完成值的类型。 */
+export interface PopupStep<R = unknown> {
+    /** 弹窗键。 */
+    readonly key: ViewKey<never, R, 'popup'>;
+    /** 已通过键的参数类型检查的入参。 */
+    readonly params: unknown;
+    /** 仅通过 popupStep 创建步骤。 */
+    readonly [stepType]: true;
+}
+
+/** 按照步骤顺序推断每个弹窗的返回值。 */
+export type PopupValues<S extends readonly PopupStep[]> = {
+    readonly [K in keyof S]: S[K] extends PopupStep<infer R> ? R : never;
+};
+
+/** 弹窗序列共用优先级、归属及互斥规则。 */
+export interface SequenceOptions extends PopupQueueOptions {
+    /** 同组有排队或展示中的序列时，新的请求直接返回 cancelled。 */
+    readonly exclusiveGroup?: string;
+}
+
+/** 定义序列中的一个弹窗，入参为 void 时可以省略。 */
+export function popupStep<P, R>(
+    key: ViewKey<P, R, 'popup'>,
+    ...args: [P] extends [void] ? [params?: P] : [params: P]
+): PopupStep<R> {
+    return { key, params: args[0], [stepType]: true };
 }
 
 /** 根据窗口参数类型生成 open 的参数列表。参数类型为 void 的窗口可以省略 params。 */
@@ -219,8 +282,11 @@ export interface UIManagerContract<TNode = unknown> extends Disposable {
     /** 界面栈的只读信号，订阅后可跟随窗口开关更新。 */
     readonly stack: ReadonlySignal<UIStackSnapshot>;
 
-    /** 按视图标识前缀注册懒加载函数。第一次尝试打开对应窗口时加载分包。释放返回句柄可撤销注册。 */
-    registerBundleLoader(viewIdPrefix: string, loader: () => Promise<void>): Disposable;
+    /** 按视图标识前缀注册懒加载函数。使用传入的注册器提交本次安装的窗口。 */
+    registerBundleLoader(
+        viewIdPrefix: string,
+        loader: (views: Pick<UIManagerContract<TNode>, 'register'>) => Promise<void>,
+    ): Disposable;
 
     /** 注册一个窗口描述，返回可撤销注册的句柄。 */
     register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable;
@@ -238,11 +304,37 @@ export interface UIManagerContract<TNode = unknown> extends Disposable {
      */
     open<P, R>(key: ViewKey<P, R>, ...args: OpenArgs<P>): Promise<OpenResult<R>>;
 
+    /** 打开页面并等待入场。返回 ready 后可通过 result 读取最终结果。 */
+    navigate<P, R>(key: ViewKey<P, R, 'page'>, ...args: OpenArgs<P>): Promise<NavigationResult<R>>;
+
+    /** 按打开顺序读取当前页面历史。传入页面键时返回该页的强类型入参。 */
+    history<P = unknown>(key?: ViewKey<P, unknown, 'page'>): readonly PageEntry<P>[];
+
+    /** 遵循系统返回策略，优先取消弹窗，否则恢复前一页，保留根页面。 */
+    back(): Promise<boolean>;
+
+    /** 登记一个随 owner 失效的外部入口。decode 应在参数不合法时抛错。 */
+    registerLink<P, R>(
+        name: string,
+        key: ViewKey<P, R, 'page'>,
+        decode: (input: unknown) => NoInfer<P>,
+        owner: ScopeContract,
+    ): Disposable;
+
+    /** 精确匹配已登记入口，校验外部参数后再打开页面。 */
+    openLink(name: string, input: unknown): Promise<NavigationResult<unknown>>;
+
     /** 只关心选择结果时使用。正常完成返回结果，取消或失败返回 undefined。 */
     modal<P, R>(key: ViewKey<P, R>, ...args: OpenArgs<P>): Promise<R | undefined>;
 
     /** 将弹窗加入队列，按优先级从高到低依次打开，同级先进先出。 */
     enqueuePopup<P, R>(key: ViewKey<P, R, 'popup'>, params: P, options?: PopupQueueOptions): Promise<OpenResult<R>>;
+
+    /** 按序显示一组弹窗并收集结果。任一步取消或失败就停止。 */
+    sequence<const S extends readonly PopupStep[]>(
+        steps: S,
+        options?: SequenceOptions,
+    ): Promise<OpenResult<PopupValues<S>>>;
 
     /** 尝试关闭栈顶的弹窗或页面。可以指定层级，返回是否成功处理。 */
     closeTop(targetLayer?: 'popup' | 'page'): Promise<boolean>;
@@ -255,160 +347,4 @@ export interface UIManagerContract<TNode = unknown> extends Disposable {
 
     /** 读取当前栈快照，供调试、返回键策略或状态展示。 */
     inspect(): UIStackSnapshot;
-}
-
-// 虚拟列表的模板、布局和复用接口
-
-/** 列表项的稳定标识，排序或插入后应仍指向同一条数据。 */
-export type VirtualItemKey = string | number;
-
-/** 内嵌模式复用 Content 下的模板节点。分离模式通过 assets 加载独立的预制体。绑定完成后都使用同一套列表接口。 */
-export type VirtualTemplateSource<TNode = unknown> =
-    | {
-          /** 选择使用 Content 下的内嵌模板或独立预制体。 */
-          readonly mode: 'embedded-template';
-          /** Content 的直接子节点名称。未指定节点或名称时优先取未激活的子节点，否则取第一个子节点。 */
-          readonly templateNodeName?: string;
-          /** 已有的模板节点，给定时优先使用。 */
-          readonly templateNode?: TNode;
-      }
-    | {
-          /** 选择使用 Content 下的内嵌模板或独立预制体。 */
-          readonly mode: 'part-prefab';
-          /** 独立单元预制体的资源键，配合列表的 assets 选项使用。 */
-          readonly prefab: AssetKey<'Prefab'>;
-      };
-
-/** 定义列表方向、单元尺寸、内边距及可视区外预留行数，尺寸使用宿主布局坐标单位。 */
-export interface VirtualListLayoutConfig<T> {
-    /** 主轴滚动方向，默认竖向。 */
-    readonly direction?: 'vertical' | 'horizontal';
-    /** 竖向时每行的项数，横向时每列的项数。 */
-    readonly columns?: number;
-    /** 单元的物理宽度。 */
-    readonly itemWidth: number;
-    /** 单元物理高度，支持常量或按数据与索引计算高度。 */
-    readonly itemHeight: number | ((item: T, index: number) => number);
-    /** 横向相邻单元间距。 */
-    readonly spacingX?: number;
-    /** 纵向相邻单元间距。 */
-    readonly spacingY?: number;
-    /** 内容顶部内边距。 */
-    readonly paddingTop?: number;
-    /** 内容底部内边距。 */
-    readonly paddingBottom?: number;
-    /** 内容左侧内边距。 */
-    readonly paddingLeft?: number;
-    /** 内容右侧内边距。 */
-    readonly paddingRight?: number;
-    /** 可视区域前后额外保留的行数，默认 1。 */
-    readonly overscanRows?: number;
-}
-
-/** 描述一个可复用单元当前绑定的数据。异步请求应关联本次绑定的 scope。 */
-export interface VirtualSlotContext<T, TNode = unknown> {
-    /** 物理槽位编号，复用后保持不变。 */
-    readonly slotIndex: number;
-    /** 显示当前记录的节点。 */
-    readonly node: TNode;
-    /** 每次重新绑定时递增的版本号，可用于识别过期回调。 */
-    readonly generation: number;
-    /** 仅在此次绑定期间有效。换行或停放时立即释放。 */
-    readonly scope: ScopeContract;
-    /** 当前记录在数据列表中的索引，从 0 开始。 */
-    readonly index: number;
-    /** 本次绑定记录的稳定键。 */
-    readonly key: VirtualItemKey;
-    /** 传给 bindSlot 的当前业务数据。 */
-    readonly data: T;
-}
-
-/** 挂载虚拟列表需要的模板、布局和绑定回调。物理节点可反复对应不同记录。 */
-export interface VirtualListOptions<T, TNode = unknown, TCellState = void> {
-    /** 拥有整个列表的作用域，结束时回收列表。 */
-    readonly owner: ScopeContract;
-    /** 分离预制体模板所需的资源缓存。 */
-    readonly assets?: AssetCacheContract;
-    /** 选择内容节点里的模板或独立预制体。 */
-    readonly source: VirtualTemplateSource<TNode>;
-    /** 从记录提取稳定且唯一的键，供重排和复用时识别记录。 */
-    readonly keyOf: (item: T, index: number) => VirtualItemKey;
-    /** 控制尺寸、间距、排列和可见范围。 */
-    readonly layout: VirtualListLayoutConfig<T>;
-    /** 首次预建的物理槽位数，省略时由视口容量与缓冲行估算。 */
-    readonly warmupSlots?: number;
-    /** 预热时每帧最多新建的槽位数，默认 8。0 或 Infinity 表示立即创建。 */
-    readonly maxCreatePerFrame?: number;
-    /** 每个物理槽位只执行一次，可缓存组件引用供后续绑定使用。 */
-    readonly initSlot?: (node: TNode, slotIndex: number) => TCellState;
-    /**
-     * 每次槽位显示新记录时同步更新节点。异步资源请求可关联 ctx.scope，回调本身需同步返回。
-     *
-     * @example
-     * ```ts
-     * // 模板根节点挂有 Creator 的 Label 组件。
-     * const list = engine.mount({
-     *     owner,
-     *     source: { mode: 'embedded-template' },
-     *     layout: { itemWidth: 280, itemHeight: 48 },
-     *     keyOf: (item: { id: string; title: string }) => item.id,
-     *     initSlot: (node) => node.getComponent(Label)!,
-     *     bindSlot: ({ data }, label) => { label.string = data.title; },
-     * });
-     * list.setItems([{ id: 'daily', title: '每日补给' }]);
-     * ```
-     */
-    readonly bindSlot: (ctx: VirtualSlotContext<T, TNode>, state: TCellState) => NotPromise<void>;
-}
-
-/** 虚拟列表诊断快照，用来检查滚动范围、节点复用和绑定次数。 */
-export interface VirtualListSnapshot {
-    /** 数据记录总数。 */
-    readonly totalCount: number;
-    /** 当前已覆盖范围的起始索引，含预留行。 */
-    readonly visibleStartIndex: number;
-    /** 当前已覆盖范围的末项索引，含预留行。空列表为 -1。 */
-    readonly visibleEndIndex: number;
-    /** 列表持有的物理槽位总数。 */
-    readonly residentSlotCount: number;
-    /** 已绑定记录、正在使用的槽位数。 */
-    readonly activeSlotCount: number;
-    /** 已停放并等待复用的槽位数。 */
-    readonly parkedSlotCount: number;
-    /** 主轴方向当前滚动距离。 */
-    readonly scrollOffset: number;
-    /** 整段内容沿主轴的长度。 */
-    readonly contentExtent: number;
-    /** 累计执行数据绑定的次数。 */
-    readonly bindCount: number;
-    /** 本次使用的模板来源。 */
-    readonly templateMode: 'embedded-template' | 'part-prefab';
-}
-
-/** 操作一次挂载的虚拟列表。先 setItems，后续局部变化可用 updateItem。 */
-export interface VirtualListHandle<T> extends Disposable {
-    /** 当前数据记录数。 */
-    readonly count: number;
-    /** 替换整份数据。第二个参数为 true 时滚回起点，默认保留当前位置并按新范围调整。 */
-    setItems(items: readonly T[], resetScroll?: boolean): void;
-    /** 按从 0 开始的索引更新单条数据，按需重绑和更新尺寸。 */
-    updateItem(index: number, item: T): void;
-    /** 按主轴距离滚动到指定偏移量。 */
-    scrollToOffset(offset: number): void;
-    /** 将指定索引滚动到视口起点、中间或末端，默认起点。 */
-    scrollToIndex(index: number, align?: 'start' | 'center' | 'end'): void;
-    /** 更新主轴和可选的横轴视口尺寸，尺寸变化时调用。 */
-    setViewportSize(mainAxisSize: number, crossAxisSize?: number): void;
-    /** 按当前数据、滚动位置及视口重新计算显示内容。 */
-    refresh(): void;
-    /** 等待模板和列表预热准备完成。 */
-    whenReady(): Promise<void>;
-    /** 获取可视范围、节点数、滚动偏移及绑定次数的快照。 */
-    inspect(): VirtualListSnapshot;
-}
-
-/** 将列表模板与宿主节点连接的入口。 */
-export interface VirtualListContract<TNode = unknown> {
-    /** 挂载列表并返回操作句柄。用句柄设置数据、定位记录和回收列表。 */
-    mount<T, TCellState = void>(options: VirtualListOptions<T, TNode, TCellState>): VirtualListHandle<T>;
 }

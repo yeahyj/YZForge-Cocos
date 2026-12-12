@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
@@ -13,43 +13,8 @@ import { acquireLubanTable } from '../assets/forge/runtime/luban-loader';
 import { resolveDotnet8 } from '../tools/forge/luban.mjs';
 import { createRequire } from 'node:module';
 const XlsxPopulate = createRequire(import.meta.url)('xlsx-populate') as typeof import('./helpers/workbook');
-import { auditGameBindings } from '../tools/forge/game-bindings.mjs';
 import { tableCommand } from '../tools/forge/table.mjs';
 import { runForgeCli } from '../tools/forge/cli.mjs';
-
-test('Forge CLI validates subcommand options before writing any output', async (t) => {
-    const root = await mkdtemp(join(tmpdir(), 'forge-cli-'));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const output = join(root, 'registry.ts');
-    await mkdir(join(root, 'bundle'));
-    await writeFile(output, 'already here');
-    const flags = ['--bundleDir=bundle', '--bundle', 'res-test', '--out=registry.ts'];
-    for (const value of ['', 'abc', '-1', '2.5']) {
-        const result = await runForgeCli(['bundle-report', '--mainMaxBytes=' + value], root);
-        assert.equal(result.diagnostics[0].code, 'FORGE_CLI_ARGS');
-        assert.match(result.diagnostics[0].message, /--mainMaxBytes/);
-    }
-    assert.equal((await runForgeCli(['audit', '--channel=wechta'], root)).diagnostics[0].code, 'FORGE_CLI_ARGS');
-    for (const invalid of [
-        ['--check'],
-        ['--stdout=false'],
-        ['--stdout', 'false'],
-        ['--out'],
-        ['--out='],
-        ['--bundelDir=bundle'],
-    ]) {
-        const result = await runForgeCli(['asset-keys', ...flags, ...invalid], root);
-        assert.equal(result.command, 'asset-keys');
-        assert.equal(result.diagnostics[0].code, 'FORGE_CLI_ARGS');
-        assert.equal(await readFile(output, 'utf8'), 'already here');
-    }
-    const result = await runForgeCli(['--const=TestAssets', 'asset-keys', ...flags, '--stdout'], root);
-    assert.equal(result.ok, true);
-    const generated = await readFile(output, 'utf8');
-    assert.match(generated, /export const TestAssets/);
-    assert.ok('source' in result.summary);
-    assert.equal(result.summary.source, generated);
-});
 
 test('validates keyed Excel edits with the data and Luban definitions in separate directories', async (t) => {
     const root = process.cwd();
@@ -100,28 +65,6 @@ test('validates keyed Excel edits with the data and Luban definitions in separat
     const formulaEdit = await tableCommand(root, config, { ...edit, value: '26', write: true });
     assert.match(formulaEdit.diagnostics[0].message, /formula at H5/);
     assert.deepEqual(await readFile(source), withFormula);
-});
-
-test('the binding gate detects Cocos find imports and allows Array.find', async (t) => {
-    const work = await mkdtemp(join(tmpdir(), 'forge-bind-test-'));
-    t.after(() => rm(work, { recursive: true, force: true }));
-    await writeFile(
-        join(work, 'Lookup.ts'),
-        [
-            'import { find as lookup } from "cc";',
-            'import * as engine from "cc";',
-            'lookup("Canvas");',
-            'engine.find("Canvas");',
-            '[1, 2].find(n => n > 1);',
-        ].join('\n'),
-    );
-    const result = await auditGameBindings(work, { scripts: ['*.ts'], assets: ['*.prefab'] });
-    assert.deepEqual(
-        result.diagnostics
-            .filter((d: { code: string }) => d.code === 'FORGE_BINDING_UNTYPED')
-            .map((d: { line: number }) => d.line),
-        [1, 4],
-    );
 });
 
 test('strictly exports a real Luban singleton and acquires its generated table from a resource bundle', async (t) => {

@@ -105,6 +105,11 @@ export class ForgeComponent extends Component {
         this.bindings.bindSprite(sprite, source, assets, (target) => isValid(target, true));
     }
 
+    /** 切换语言或主题时更新字体，退场完成后恢复原字体并归还租约。 */
+    protected bindFont(label: Label, source: BindingSource<AssetKey<'Font'> | null>, assets: AssetCacheContract): void {
+        this.bindings.bindFont(label, source, assets, (target) => isValid(target, true));
+    }
+
     /** 显示 0 到 1 的进度，提供动效选项后平滑更新。 */
     protected bindProgress(bar: ProgressBar, source: BindingSource<number>, options?: MotionOptions): void {
         this.bindings.bindProgress(bar, source, options);

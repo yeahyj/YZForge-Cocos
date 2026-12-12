@@ -90,15 +90,10 @@ async function checkKeys(root, spec, diagnostics) {
     }
 }
 
-async function planFeature(root, project, spec, diagnostics) {
+async function planFeature(root, spec, diagnostics) {
     const scripts = renderFeatureScripts(spec);
     const files = Array.from(scripts.keys(), (path) => ({ path, action: 'create' }));
     if (spec.entry) files.push({ path: spec.prefab, action: 'prefab' }, { path: spec.entry, action: 'register' });
-    if (
-        project.layout?.features?.['assets/code/' + spec.domain] !== 'code-' + spec.domain ||
-        (spec.entry && project.layout?.resourceBundles?.['assets/res/' + spec.domain] !== 'res-' + spec.domain)
-    )
-        diagnostics.push(conflict('forge.config.json', 'Expected matching feature and resource bundle directories.'));
     await checkPaths(root, files, diagnostics);
     let original;
     if (spec.entry) {
@@ -283,17 +278,18 @@ async function applyPlan(root, project, spec, plan, connect, diagnostics, summar
 export async function generateFeature(root, project, args, flags = {}, connect = createClient) {
     let spec;
     try {
-        spec = describeFeature(args, flags);
+        spec = describeFeature(args, flags, project.layout);
     } catch (error) {
         return createCliReport('new', [createDiagnostic('FORGE_CLI_ARGS', error.message)]);
     }
     const diagnostics = [];
-    const plan = await planFeature(root, project, spec, diagnostics);
+    const plan = await planFeature(root, spec, diagnostics);
     const summary = {
         kind: spec.kind,
         id: spec.id,
         domain: spec.domain,
         store: spec.store,
+        empty: spec.empty,
         dryRun: !flags.write,
         written: false,
         files: plan.files.map((file) =>
@@ -313,6 +309,7 @@ export async function generateFeature(root, project, args, flags = {}, connect =
                   'npm run forge -- new ' +
                       args.join(' ') +
                       (flags.layer ? ' --layer ' + flags.layer : '') +
+                      (spec.empty ? ' --empty' : '') +
                       ' --write',
               ],
     };

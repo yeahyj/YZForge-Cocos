@@ -99,13 +99,34 @@ export class ViewBindings {
         cache: AssetCacheContract,
         valid: (object: unknown) => boolean = () => true,
     ): void {
-        const original = target.spriteFrame;
+        this.bindVisualAsset(target, 'spriteFrame', source, cache, valid);
+    }
+
+    /** 字体与精灵帧共用租约和迟到结果保护，退场结束后恢复初始字体。 */
+    bindFont<T>(
+        target: { readonly name: string; font: T | null },
+        source: BindingSource<AssetKey<'Font'> | null>,
+        cache: AssetCacheContract,
+        valid: (object: unknown) => boolean = () => true,
+    ): void {
+        this.bindVisualAsset(target, 'font', source, cache, valid);
+    }
+
+    private bindVisualAsset<K extends 'spriteFrame' | 'font', T>(
+        target: { readonly name: string } & Record<K, T | null>,
+        field: K,
+        source: BindingSource<AssetKey<'SpriteFrame' | 'Font'> | null>,
+        cache: AssetCacheContract,
+        valid: (object: unknown) => boolean,
+    ): void {
+        const slotTarget: Record<K, T | null> = target;
+        const original = slotTarget[field];
         let last = original;
         const visual = this.visualOwner;
         const restore = () => {
-            if (!valid(target) || target.spriteFrame !== last) return;
-            const frame = original !== null && valid(original) ? original : null;
-            if (target.spriteFrame !== frame) target.spriteFrame = frame;
+            if (!valid(target) || slotTarget[field] !== last) return;
+            const initial = original !== null && valid(original) ? original : null;
+            if (slotTarget[field] !== initial) slotTarget[field] = initial;
         };
         const slot = new SpriteSlotBinder(
             {
@@ -115,7 +136,7 @@ export class ViewBindings {
                     if (visual.disposed) return restore();
                     if (this.owner.disposed) return;
                     last = asset as T | null;
-                    if (target.spriteFrame !== last) target.spriteFrame = last;
+                    if (slotTarget[field] !== last) slotTarget[field] = last;
                 },
             },
             target,

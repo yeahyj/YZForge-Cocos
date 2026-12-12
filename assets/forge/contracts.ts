@@ -48,6 +48,7 @@ export type {
     AssetKind,
     AssetTypeMap,
     AssetKey,
+    AssetLoadPriority,
     AssetLease,
     AssetCacheContract,
     UILayer,
@@ -57,12 +58,19 @@ export type {
     OpenResult,
     OpenOptions,
     PopupQueueOptions,
+    PopupStep,
+    PopupValues,
+    SequenceOptions,
+    NavigationResult,
+    PageEntry,
     OpenArgs,
     ViewLifecycleTimestamps,
     ViewSessionHandle,
     ManagedViewInstance,
     ViewDescriptor,
     UIManagerContract,
+} from './core/contracts-assets-ui';
+export type {
     VirtualItemKey,
     VirtualTemplateSource,
     VirtualListLayoutConfig,
@@ -71,7 +79,7 @@ export type {
     VirtualListSnapshot,
     VirtualListHandle,
     VirtualListContract,
-} from './core/contracts-assets-ui';
+} from './core/contracts-virtual-list';
 export {
     defineViewKey,
     defineAssetKey,

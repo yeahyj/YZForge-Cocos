@@ -1,5 +1,6 @@
 import ts from 'typescript';
 import { renderViewBinding } from './view-bindings.mjs';
+import { featureDomains, layoutIssue } from './project-files.mjs';
 
 const pascalCase = (slug) =>
     slug
@@ -7,21 +8,30 @@ const pascalCase = (slug) =>
         .map((part) => part[0].toUpperCase() + part.slice(1))
         .join('');
 
-export function describeFeature([kind, name], flags) {
+export function describeFeature([kind, name], flags, layout) {
     if (!['page', 'popup', 'slice', 'store'].includes(kind)) throw Error('Expected page, popup, slice or store.');
     if (flags['dry-run'] && flags.write) throw Error('Choose either --dry-run or --write.');
     if (flags.layer !== undefined && (kind !== 'slice' || !['page', 'popup'].includes(flags.layer)))
         throw Error('Only new slice accepts --layer page|popup.');
+    const issue = layoutIssue(layout);
+    if (issue) throw Error(issue);
+    const domains = featureDomains(layout);
+    const defaultDomain = layout?.defaultDomain ?? domains.values().next().value;
+    if (!defaultDomain) throw Error('Declare feature domains in forge.config.json under layout.features.');
     const standalone = kind === 'store' && /^[A-Z][a-zA-Z0-9]*Store$/.test(name);
     const id = standalone
-        ? 'lobby.' +
+        ? defaultDomain +
+          '.' +
           name
               .slice(0, -5)
               .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
               .toLowerCase()
         : name;
-    if (!/^(lobby|battle)\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id) || id.length > 64)
-        throw Error('Expected lobby.name or battle.name (lowercase kebab-case, at most 64 characters).');
+    if (!/^[^.]+\.[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(id) || id.length > 64 || !domains.has(id.split('.')[0]))
+        throw Error(
+            'Expected <domain>.<name> (lowercase kebab-case, at most 64 characters). Configured domains: ' +
+                [...domains].join(', '),
+        );
     const [domain, slug] = id.split('.');
     if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(slug)) throw Error('Reserved path name ' + slug);
     const layer = kind === 'slice' ? (flags.layer ?? 'page') : kind;
@@ -31,10 +41,13 @@ export function describeFeature([kind, name], flags) {
     const className = base.endsWith(pascalCase(layer)) ? base : base + pascalCase(layer);
     const directory = `assets/code/${domain}/${slug}`;
     const test = `tests/${domain}-${slug}.test.ts`;
-    const common = { kind, id, domain, slug, directory, store, test };
+    const common = { kind, id, domain, slug, directory, store, test, empty: !!flags.empty };
     if (kind === 'store') return common;
+    const resourceBundle = layout.resourceBundles?.['assets/res/' + domain];
+    if (!resourceBundle) throw Error('Declare assets/res/' + domain + ' in layout.resourceBundles for a view.');
     return {
         ...common,
+        resourceBundle,
         layer,
         vm,
         className,
@@ -48,9 +61,9 @@ export function describeFeature([kind, name], flags) {
         prefab: `assets/res/${domain}/prefabs/${className}.prefab`,
         assetId: `${domain}/${slug}-prefab`,
         controls: [
-            { node: 'btn_add', type: 'Button', text: '+1', x: -100, y: -55 },
-            { node: 'btn_close', type: 'Button', text: '关闭', x: 100, y: -55 },
-            { node: 'lbl_title', type: 'Label', text: slug + ' · 0', x: 0, y: 50 },
+            ...(flags.empty ? [] : [{ node: 'btn_add', type: 'Button', text: '+1', x: -100, y: -55 }]),
+            { node: 'btn_close', type: 'Button', text: '关闭', x: flags.empty ? 0 : 100, y: -55 },
+            { node: 'lbl_title', type: 'Label', text: flags.empty ? '' : slug + ' · 0', x: 0, y: 50 },
         ],
     };
 }
@@ -70,6 +83,7 @@ export function renderFeatureScripts(spec) {
         assetId,
         declaration,
         test,
+        empty,
     } = spec;
     const scripts = new Map();
     scripts.set(
@@ -80,37 +94,48 @@ export function renderFeatureScripts(spec) {
 
         /** ${id} 的局部状态。外部通过只读信号观察变化。 */
         export class ${store} {
-            private readonly value = signal(0);
+            ${
+                empty
+                    ? `private readonly value = signal('');
+            /** 初始标题为空，由业务填充。 */
+            readonly title: ReadonlySignal<string> = this.value;
+
+            /** 更新当前标题。 */
+            setTitle(title: string): void { this.value.set(title); }`
+                    : `private readonly value = signal(0);
             /** 当前计数。 */
             readonly count: ReadonlySignal<number> = this.value;
 
             /** 响应一次用户操作。 */
-            increment():void { this.value.update(count => count + 1); }
+            increment():void { this.value.update(count => count + 1); }`
+            }
         }
     `,
     );
     const testDir = '../' + directory;
+    const subject = vm ? 'vm' : 'store';
+    const assertions = empty
+        ? `store.setTitle('Title');
+           assert.equal(${subject}.title(), 'Title');
+           assert.equal(other.title(), '');`
+        : `${vm ? `assert.equal(vm.title(), '${slug} · 0');` : ''}
+           ${subject}.increment();
+           ${vm ? `assert.equal(vm.title(), '${slug} · 1');` : ''}
+           assert.equal(store.count(), 1);
+           assert.equal(other.count(), 0);`;
     scripts.set(
         test,
         `
         import assert from 'node:assert/strict';
         import { test } from 'node:test';
-        import { ${store} } from '${testDir}/${store}';
-        ${vm ? `import { ${vm} } from '${testDir}/${vm}';` : ''}
+        import { ${store} } from '${testDir}/${store}.ts';
+        ${vm ? `import { ${vm} } from '${testDir}/${vm}.ts';` : ''}
 
         test('${id} updates a single instance and leaves other instances untouched', () => {
             const store = new ${store}();
             const other = new ${store}();
-            ${
-                vm
-                    ? `const vm = new ${vm}(store);
-            assert.equal(vm.title(), '${slug} · 0');
-            vm.increment();
-            assert.equal(vm.title(), '${slug} · 1');`
-                    : `store.increment();`
-            }
-            assert.equal(store.count(), 1);
-            assert.equal(other.count(), 0);
+            ${vm ? `const vm = new ${vm}(store);` : ''}
+            ${assertions}
         });`,
     );
     if (!layer) return scripts;
@@ -122,23 +147,29 @@ export function renderFeatureScripts(spec) {
         /** 打开 ${id} 使用的跨包视图键。 */
         export const ${key}=defineViewKey<void, void, '${layer}'>('${id}','${layer}');
         /** 视图根预制体。 */
-        export const ${className}Prefab=defineAssetKey<'Prefab'>('${assetId}','res-${domain}','prefabs/${className}','Prefab');`,
+        export const ${className}Prefab=defineAssetKey<'Prefab'>('${assetId}',${JSON.stringify(spec.resourceBundle)},'prefabs/${className}','Prefab');`,
     );
     scripts.set(
         `${directory}/${vm}.ts`,
         `
-        import { computed } from '@forge/core';
+        ${empty ? "import type { ReadonlySignal } from '@forge/contracts';" : "import { computed } from '@forge/core';"}
         import type { ${store} } from './${store}';
 
         /** 将 ${id} 状态转换成可直接绑定的界面值。 */
         export class ${vm} {
-            /** 随计数变化的标题。 */
+            ${
+                empty
+                    ? `/** 当前标题。 */
+            readonly title: ReadonlySignal<string>;
+            constructor(store: ${store}) { this.title = store.title; }`
+                    : `/** 随计数变化的标题。 */
             readonly title = computed(() => '${slug} · ' + this.store.count());
 
             constructor(private readonly store: ${store}) {}
 
             /** 处理加一按钮。 */
-            increment():void { this.store.increment(); }
+            increment():void { this.store.increment(); }`
+            }
         }`,
     );
     scripts.set(
@@ -159,10 +190,10 @@ export function renderFeatureScripts(spec) {
         import { _decorator } from 'cc';
         import type { ViewSessionHandle } from '@forge/contracts';
         import { ${define} } from '@forge/runtime/cocos-views';
-        import { ${key}, ${className}Prefab } from '../../shared/contracts/${domain}-${slug}';
-        import { ${store} } from './${store}';
-        import { ${vm} } from './${vm}';
-        import { ${className}Binding } from './${className}Binding';
+        import { ${key}, ${className}Prefab } from '../../shared/contracts/${domain}-${slug}.ts';
+        import { ${store} } from './${store}.ts';
+        import { ${vm} } from './${vm}.ts';
+        import { ${className}Binding } from './${className}Binding.ts';
 
         const { ccclass } = _decorator;
 
@@ -174,7 +205,7 @@ export function renderFeatureScripts(spec) {
             /** 绑定与监听均随本次会话释放。 */
             protected override onBind(session: ViewSessionHandle<void,void>, vm: ${vm}):void {
                 this.bindText(this.lblTitle, vm.title);
-                this.bindClick(this.btnAdd, () => vm.increment());
+                ${empty ? '' : 'this.bindClick(this.btnAdd, () => vm.increment());'}
                 this.bindClick(this.btnClose, () => { void session.finish(); });
             }
         }
@@ -231,6 +262,6 @@ export function registerFeature(spec, source) {
     const insertion = list.elements.at(-1)?.end ?? list.getStart() + 1;
     const added = (list.elements.length ? ', ' : '') + spec.declaration;
     const first = imports[0].getStart();
-    const line = `import { ${spec.declaration} } from './${spec.slug}/${spec.className}';\n`;
+    const line = `import { ${spec.declaration} } from './${spec.slug}/${spec.className}.ts';\n`;
     return source.slice(0, first) + line + source.slice(first, insertion) + added + source.slice(insertion);
 }

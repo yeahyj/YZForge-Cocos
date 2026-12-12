@@ -244,7 +244,6 @@ export function dispose<TNode extends RuntimeNode>(stack: WindowStackState<TNode
     stack.cleanup(() => stack.rootScope.dispose());
     for (const root of Object.values<TNode>(stack.layerRoots)) stack.cleanup(() => stack.opts.host.destroyNode(root));
     stack.descriptors.clear();
-    stack.bundleLoaders.clear();
-    stack.inFlightBundleLoads.clear();
+    stack.bundles.dispose();
     stack.publishStack(true);
 }

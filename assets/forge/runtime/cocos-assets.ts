@@ -60,14 +60,15 @@ function resolveCcAssetCtor(type: AssetKey['type']) {
     }
 }
 
-function estimateAssetBytes(asset: Asset, fallback = 64 * 1024): number {
+function estimateAssetBytes(asset: Asset): number | undefined {
     if (asset instanceof Texture2D) {
         return Math.max(4096, asset.width * asset.height * 4);
     }
     if (asset instanceof SpriteFrame && asset.texture) {
         return Math.max(4096, asset.texture.width * asset.texture.height * 4);
     }
-    return fallback;
+    // 其他资源交给 AssetCache 应用宿主配置的 defaultAssetBytes。
+    return undefined;
 }
 
 const pendingBundles = new Map<string, Promise<AssetManager.Bundle>>();

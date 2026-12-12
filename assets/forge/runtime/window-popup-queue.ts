@@ -1,67 +1,102 @@
-import type { OpenResult, PopupQueueOptions, ViewKey } from '../contracts';
-import { ForgeError } from '../core/errors';
-import type { QueuedPopupTask } from './ui-manager-types';
+import type {
+    OpenResult,
+    PopupQueueOptions,
+    PopupStep,
+    PopupValues,
+    SequenceOptions,
+    ScopeContract,
+    ViewKey,
+} from '../contracts';
+import { ForgeError } from '../core/errors.ts';
 import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
-import { open } from './window-opening';
+import { openInternal } from './window-opening.ts';
 
-/** 调度顺序弹窗：当前弹窗结束后才从等待队列选择下一个。 */
+import { popupStep } from '../core/contracts-assets-ui.ts';
+export { popupStep, type PopupStep, type PopupValues, type SequenceOptions } from '../core/contracts-assets-ui.ts';
+
+interface QueuedPopupTask {
+    readonly priority: number;
+    readonly steps: readonly PopupStep[];
+    readonly values: unknown[];
+    readonly owner?: ScopeContract;
+    readonly resolve: (result: OpenResult<unknown>) => void;
+    detachOwner: () => void;
+}
+
+/** 在同一窗口栈中协调单个弹窗和弹窗序列。 */
 export class PopupQueue<TNode extends RuntimeNode> {
     private readonly tasks: QueuedPopupTask[] = [];
+    private readonly groups = new Map<string, QueuedPopupTask>();
     private pumping = false;
     /** 使用同一个窗口栈协调排队及正在显示的弹窗。 */
     constructor(private readonly stack: WindowStackState<TNode>) {}
-    /** 尚在队列中等待的弹窗数。 */
+    /** 尚在队列中等待的请求数，一组序列计为一次请求。 */
     get size(): number {
         return this.tasks.length;
     }
     /** 取消全部等待中的请求，并通知打开方。 */
     dispose(): void {
-        for (const task of this.tasks.splice(0)) {
-            task.detachOwner();
-            task.resolve({ status: 'cancelled' });
-        }
+        for (const task of this.tasks.splice(0)) task.resolve({ status: 'cancelled' });
+        this.groups.clear();
     }
-    /** 按优先级和顺序登记请求，返回该弹窗最终的完成结果。 */
-    enqueue<P, R>(key: ViewKey<P, R, 'popup'>, params: P, options?: PopupQueueOptions): Promise<OpenResult<R>> {
-        if (this.stack.disposed) {
-            return Promise.resolve(
-                Object.freeze({
-                    status: 'failed',
-                    error: new ForgeError('FORGE_UI_DISPOSED', 'UIManager is disposed'),
-                }),
-            );
-        }
-        if (options?.owner?.disposed) {
-            return Promise.resolve(Object.freeze({ status: 'cancelled' }));
-        }
 
-        return new Promise<OpenResult<R>>((resolve) => {
+    /** 按优先级和顺序登记请求，返回单个弹窗的最终结果。 */
+    async enqueue<P, R>(key: ViewKey<P, R, 'popup'>, params: P, options?: PopupQueueOptions): Promise<OpenResult<R>> {
+        const step = popupStep(key, params);
+        const result = await this.sequence([step], options);
+        return result.status === 'completed' ? { status: 'completed', value: result.value[0] } : result;
+    }
+
+    /** 先按优先级选中序列，首个步骤开始后，后续步骤优先于新入队的请求。 */
+    sequence<const S extends readonly PopupStep[]>(
+        steps: S,
+        options?: SequenceOptions,
+    ): Promise<OpenResult<PopupValues<S>>> {
+        if (this.stack.disposed) {
+            return Promise.resolve({
+                status: 'failed',
+                error: new ForgeError('FORGE_UI_DISPOSED', 'UIManager is disposed'),
+            });
+        }
+        const owner = options?.owner;
+        const group = options?.exclusiveGroup;
+        if (owner?.disposed || (group !== undefined && this.groups.has(group))) {
+            return Promise.resolve({ status: 'cancelled' });
+        }
+        if (!steps.length) return Promise.resolve({ status: 'completed', value: [] as unknown as PopupValues<S> });
+
+        return new Promise((resolve) => {
+            const releaseGroup = () => {
+                if (group !== undefined && this.groups.get(group) === task) this.groups.delete(group);
+            };
             const task: QueuedPopupTask = {
                 priority: options?.priority ?? 0,
-                key: key as unknown as ViewKey<unknown, unknown, 'popup'>,
-                params,
-                owner: options?.owner,
-                resolve: resolve as (res: OpenResult<unknown>) => void,
-                cancelled: false,
+                steps: steps.slice(),
+                values: [],
+                owner,
+                resolve(result) {
+                    task.detachOwner();
+                    releaseGroup();
+                    resolve(result as OpenResult<PopupValues<S>>);
+                },
                 detachOwner: () => {},
             };
-
-            if (options?.owner) {
-                task.detachOwner = options.owner.onDispose(() => {
-                    if (task.cancelled) return;
-                    task.cancelled = true;
+            if (owner) {
+                task.detachOwner = owner.onDispose(() => {
+                    releaseGroup();
                     const idx = this.tasks.indexOf(task);
                     if (idx >= 0) {
                         this.tasks.splice(idx, 1);
                         this.stack.publishStack();
-                        task.resolve(Object.freeze({ status: 'cancelled' }));
+                        task.resolve({ status: 'cancelled' });
                     }
                 });
             }
+            if (group !== undefined) this.groups.set(group, task);
 
-            // 二分定位同优先级区间的右边界，同级请求按入队顺序展示。
-            let lo = 0,
+            // 首项若为已启动的序列则保留，其他项二分定位同优先级区间的右边界。
+            let lo = this.tasks[0]?.values.length ? 1 : 0,
                 hi = this.tasks.length;
             while (lo < hi) {
                 const mid = (lo + hi) >>> 1;
@@ -88,19 +123,26 @@ export class PopupQueue<TNode extends RuntimeNode> {
         try {
             while (this.canOpen) {
                 const next = this.tasks.shift()!;
-                next.detachOwner();
-                if (next.cancelled || next.owner?.disposed) {
-                    this.stack.publishStack();
-                    next.resolve(Object.freeze({ status: 'cancelled' }));
+                const step = next.steps[next.values.length];
+                let result: OpenResult<unknown>;
+                try {
+                    result = await openInternal(this.stack, step.key, step.params as never, { owner: next.owner });
+                } catch (error) {
+                    result = { status: 'failed', error };
+                }
+                if (result.status !== 'completed') {
+                    next.resolve(result);
                     continue;
                 }
-                const res = await open(
-                    this.stack,
-                    next.key,
-                    next.params,
-                    next.owner ? { owner: next.owner } : undefined,
-                );
-                next.resolve(res);
+                next.values.push(result.value);
+                if (next.values.length === next.steps.length) {
+                    next.resolve({ status: 'completed', value: next.values });
+                } else if (next.owner?.disposed || this.stack.disposed) {
+                    next.resolve({ status: 'cancelled' });
+                } else {
+                    this.tasks.unshift(next);
+                    if (!this.canOpen) this.stack.publishStack();
+                }
             }
         } finally {
             this.pumping = false;

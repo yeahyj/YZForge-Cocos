@@ -6,7 +6,9 @@ import { createCliReport, createDiagnostic, toPosixPath } from './diagnostics.mj
 import { auditGameBindings } from './game-bindings.mjs';
 import { resolveDotnet8 } from './luban.mjs';
 import { createClient } from './mcp.mjs';
-import { createSourceWorkspace, readProjectAliases } from './module-resolution.mjs';
+import { sourceGraph } from './source-graph.mjs';
+import { symbolCatalog } from './symbol-catalog.mjs';
+import { readProjectAliases } from './module-resolution.mjs';
 import { walkFiles } from './project-files.mjs';
 
 const local = (root, file) => toPosixPath(relative(root, file));
@@ -104,7 +106,13 @@ function sourceLandmarks(tree, source) {
     function visit(node) {
         if (positions.size >= 20) return;
         if (
-            (ts.isClassDeclaration(node) && node.name) ||
+            ((ts.isClassDeclaration(node) ||
+                ts.isFunctionDeclaration(node) ||
+                ts.isInterfaceDeclaration(node) ||
+                ts.isTypeAliasDeclaration(node) ||
+                ts.isEnumDeclaration(node)) &&
+                node.name) ||
+            (ts.isVariableStatement(node) && ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) ||
             ((ts.isMethodDeclaration(node) || ts.isPropertyAssignment(node)) &&
                 ['onBind', 'onReady', 'onMount', 'prepare'].includes(node.name.text)) ||
             (ts.isCallExpression(node) && ['definePage', 'definePopup'].includes(node.expression.getText())) ||
@@ -118,106 +126,158 @@ function sourceLandmarks(tree, source) {
     return [...positions].map((i) => ({ line: i + 1, text: lines[i].trim().slice(0, 160) }));
 }
 
-async function graph(root, project, target, command, diagnostics) {
-    const workspace = createSourceWorkspace();
-    const { importMap } = await readProjectAliases(root, diagnostics);
-    const result = await auditGameBindings(root, project.gameBindings, workspace, project.layout);
+async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
+    const { importMap, tsconfig } = await readProjectAliases(root, diagnostics);
+    const semantic = await sourceGraph(root, tsconfig, importMap);
+    const { modules, imports, aliasFor } = semantic;
+    const catalog = symbolCatalog(root, semantic, importMap);
+    if (catalogOnly) return { catalog };
+
+    const result = await auditGameBindings(root, project.gameBindings, undefined, project.layout);
     diagnostics.push(...result.diagnostics);
     const views = [...result.declarations.values()].sort((a, b) => a.id.localeCompare(b.id, 'en'));
     const entries = new Set(views.map((v) => v.entry).filter(Boolean));
-    const prefixes = Object.keys(importMap)
-        .filter((key) => key.endsWith('/'))
-        .sort((a, b) => b.length - a.length);
-    const aliasFor = (spec) => {
-        if (Object.hasOwn(importMap, spec)) return importMap[spec];
-        const prefix = prefixes.find((key) => spec.startsWith(key));
-        return prefix && importMap[prefix] + spec.slice(prefix.length);
-    };
-    const files = (await Promise.all(['assets', 'tests'].map((dir) => walkFiles(resolve(root, dir), '.ts'))))
-        .flat()
-        .map((path) => local(root, path))
-        .filter((file) => !file.endsWith('.d.ts'));
-    const known = new Set(files);
-    const testFiles = new Set(files.filter((file) => file.startsWith('tests/') && file.endsWith('.test.ts')));
+    const tests = [...modules.keys()].filter((file) => file.startsWith('tests/') && file.endsWith('.test.ts'));
     const forward = new Map(),
-        reverse = new Map(),
-        imports = new Map();
-    const add = (from, to) => {
-        if (!from || !to) return;
-        known.add(to);
+        reverse = new Map();
+    const add = (from, to, implicit = false) => {
+        if (!from || !to || from === to) return;
+        if (implicit) semantic.depend(from, to);
         if (!forward.has(from)) forward.set(from, new Set());
         if (!reverse.has(to)) reverse.set(to, new Set());
         forward.get(from).add(to);
         reverse.get(to).add(from);
     };
-    for (const file of files) {
-        const full = resolve(root, file);
-        const edges = workspace.imports(full, await workspace.text(full));
-        const resolved = [];
-        for (const { spec, typeOnly, dynamic, line } of edges) {
-            const alias = aliasFor(spec);
-            if (!alias && !spec.startsWith('.')) continue;
-            const path = local(root, alias ? resolve(root, alias) : resolve(dirname(full), spec));
-            const dep = [path, path + '.ts', path + '/index.ts'].find((item) => known.has(item));
-            if (!dep) continue;
-            add(file, dep);
-            resolved.push({ line, file: dep, typeOnly, dynamic });
-        }
-        imports.set(file, resolved);
-    }
+    for (const [file, edges] of imports) for (const edge of edges) add(file, edge.file);
     for (const view of views) {
-        add(view.entry, view.source);
+        add(view.entry, view.source, true);
         for (const dependency of [view.component, view.binding, view.prefab, ...view.tables.map((t) => t.path)])
-            if (dependency !== view.source) add(view.source, dependency);
-        for (const test of view.tests) if (known.has(test)) add(test, view.source);
+            add(view.source, dependency, true);
+        for (const test of view.tests) if (modules.has(test)) add(test, view.source, true);
     }
-    const alias = aliasFor(target);
-    const subject = alias || isAbsolute(target) ? local(root, resolve(root, alias ?? target)) : target;
-    const { file, view, choices } = resolveSubject(subject, [...known], views);
-    if (!file || (command === 'explain' && !view)) {
-        diagnostics.push(
-            createDiagnostic('FORGE_SUBJECT_UNKNOWN', 'No unique match for ' + target, {
-                hint: 'Use a full path or view ID. ' + (choices ?? views.map((v) => v.id)).slice(0, 16).join(', '),
-            }),
+    const known = [...modules.keys()];
+    function identify(target) {
+        const [subject, name] = target.split('#');
+        const alias = aliasFor(subject);
+        const result = resolveSubject(
+            alias || isAbsolute(subject) ? local(root, resolve(root, alias ?? subject)) : subject,
+            known,
+            views,
         );
-        return { target, choices };
+        if (target.includes('#')) {
+            const exports = modules.get(result.file)?.exports;
+            if (name && exports?.has(name) && !target.slice(subject.length + 1).includes('#'))
+                return { ...result, name };
+            return { choices: exports ? [...exports.keys()].map((n) => subject + '#' + n) : result.choices };
+        }
+        if (result.file || result.choices?.some((choice) => choice.endsWith('.ts'))) return result;
+        const matches = catalog.matches(target);
+        if (matches.length !== 1)
+            return matches.length ? { choices: matches.map(({ info }) => info.file + '#' + info.name) } : result;
+        const { info, target: symbol } = matches[0];
+        const definition = modules.get(info.file);
+        const exportedName = [...definition.exports].find(
+            ([, item]) => item.symbol === symbol || (item.owner && item.owner === definition.bindings.get(symbol)),
+        )?.[0];
+        return { file: info.file, name: exportedName };
     }
-    const affected = closure(file, reverse, entries);
-    const related =
-        view && command === 'explain' ? [view] : views.filter((v) => v.entry === file || affected.has(v.source));
-    const declared = related.flatMap((v) => v.tests).filter(Boolean);
-    const tests = unique([...affected, ...declared].filter((file) => testFiles.has(file)));
-    const preview = unique(declared.filter((f) => !f.endsWith('.test.ts')));
-    const plan = { target, file, views: related.map((v) => v.id), tests, preview };
-    if (command === 'test') return plan;
-    if (command === 'impact')
-        return {
-            ...plan,
-            imports: imports.get(file) ?? [],
-            direct: unique(reverse.get(file) ?? []),
-            affected: unique(affected),
+    function select(target, command) {
+        const { file, name, view, choices } = identify(target);
+        if (!file || (command === 'explain' && !view)) {
+            diagnostics.push(
+                createDiagnostic('FORGE_SUBJECT_UNKNOWN', 'No unique match for ' + target, {
+                    hint:
+                        'Use a full path, file#export or view ID. ' +
+                        (choices ?? views.map((v) => v.id)).slice(0, 16).join(', '),
+                }),
+            );
+            return { target, choices };
+        }
+        const affected = semantic.affectedBy(file, name, entries);
+        const related =
+            view && command === 'explain' ? [view] : views.filter((v) => v.entry === file || affected.has(v.source));
+        const declared = related.flatMap((v) => v.tests).filter(Boolean);
+        const preview = unique(declared.filter((f) => !f.endsWith('.test.ts')));
+        const plan = {
+            target,
+            file,
+            ...(name && { symbol: name }),
+            views: related.map((v) => v.id),
+            tests: tests.filter((f) => affected.has(f) || declared.includes(f)).sort(),
+            preview,
+            unresolved: semantic.unresolved,
         };
-    const full = resolve(root, file);
-    const source = await workspace.text(full);
-    const landmarks = sourceLandmarks(workspace.tree(full, source), source);
-    // Keep the context local to this slice. Following the barrel exports would pull in the entire engine.
-    const business = unique(
-        [...closure(file, forward, entries)].filter((f) => f.startsWith('assets/code/') && !f.endsWith('Binding.ts')),
-    );
-    return {
-        ...plan,
-        view,
-        landmarks,
-        imports: imports.get(file),
-        business: business.slice(0, 32),
-        generated: [view.binding, ...view.tables.map((t) => t.path)].filter(Boolean),
-        verify: [
-            'npm run forge -- test ' + view.id,
+        if (command === 'test') return plan;
+        const direct = unique(reverse.get(file) ?? []).filter((path) => affected.has(path));
+        if (command === 'impact')
+            return {
+                ...plan,
+                imports: imports.get(file) ?? [],
+                direct,
+                affected: unique(affected),
+            };
+        const definition = name && catalog.definition(file, name);
+        const source = definition?.file ?? file;
+        const tree = modules.get(source).tree;
+        const landmarks = tree ? sourceLandmarks(tree, tree.text) : [];
+        const business = unique(
+            [...closure(file, forward, entries)].filter(
+                (f) => f.startsWith('assets/code/') && !f.endsWith('Binding.ts'),
+            ),
+        );
+        const schema = project.luban?.codeOut && local(root, resolve(root, project.luban.codeOut, 'schema.ts'));
+        const generated = unique(
+            [
+                ...related.flatMap((v) => [v.binding, ...v.tables.map((t) => t.path)]),
+                ...(schema === file ? [file] : []),
+            ].filter(Boolean),
+        );
+        const testTarget = view?.id ?? file + (name ? '#' + name : '');
+        const verify = [
+            ...(plan.tests.length
+                ? ['npm run forge -- test ' + (/^[\w./-]+$/.test(testTarget) ? testTarget : JSON.stringify(testTarget))]
+                : []),
             'npm run generate',
             'npm run verify',
             ...(preview.length ? ['npm run test:preview'] : []),
-        ],
-    };
+        ];
+        if (command === 'plan') {
+            const generatedTarget = generated.includes(file);
+            const prefab = file.endsWith('.prefab');
+            const author = view
+                ? [view.source, ...business.filter((item) => dirname(item) === dirname(file))]
+                : generatedTarget
+                  ? file.endsWith('Binding.ts')
+                      ? related.filter((v) => v.binding === file).map((v) => v.prefab)
+                      : ['config-tables/']
+                  : [source];
+            return {
+                ...plan,
+                definition,
+                author: unique(author),
+                review: file === source ? direct : unique([file, ...direct]),
+                generated,
+                ...((generatedTarget || prefab) && {
+                    hint:
+                        prefab || file.endsWith('Binding.ts')
+                            ? 'Edit the prefab in Creator.'
+                            : 'Edit the source workbook in config-tables/.',
+                }),
+                verify,
+            };
+        }
+        return {
+            ...plan,
+            definition,
+            view,
+            landmarks,
+            imports: imports.get(file) ?? [],
+            business: business.slice(0, 32),
+            generated,
+            verify,
+        };
+    }
+    return { catalog, select, modules, tests, unresolved: semantic.unresolved };
 }
 
 function runTests(root, files) {
@@ -255,8 +315,25 @@ export async function runDeveloperCommand(root, project, command, extra, flags) 
         else if (command === 'inspect' || command === 'replay') {
             const { runPreview } = await import('./preview-replay.mjs');
             summary = await runPreview(root, extra[0], flags);
+        } else if (['api', 'symbols', 'examples'].includes(command)) {
+            const { catalog } = await buildAnalysis(root, project, diagnostics, true);
+            summary =
+                command === 'api' ? catalog.api(extra[0], diagnostics) : catalog.search(command, extra[0], diagnostics);
+        } else if (command === 'validate' || command === 'diagnose') {
+            const { validate, diagnose } = await import('./validation.mjs');
+            summary =
+                command === 'validate'
+                    ? await validate(
+                          root,
+                          flags,
+                          diagnostics,
+                          () => buildAnalysis(root, project, diagnostics),
+                          runTests,
+                      )
+                    : await diagnose(root, diagnostics, () => doctor(root, project, flags, diagnostics));
         } else {
-            summary = await graph(root, project, extra[0], command, diagnostics);
+            const index = await buildAnalysis(root, project, diagnostics);
+            summary = index.select(extra[0], command);
             if (command === 'test' && !diagnostics.some((d) => d.severity === 'error')) {
                 summary.dryRun = !!flags['dry-run'];
                 if (!summary.tests.length)

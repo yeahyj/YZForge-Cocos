@@ -101,3 +101,9 @@ export { TransformOwnership, type TransformLease, type TransformField } from './
 export { viewportInvalidator, type QueueLayout } from './viewport-layout';
 
 export { defineNodeBinding, findRuntimeChild, type RelativeNodeBinding } from './node-hierarchy';
+
+export { createPlayerSessions, type PlayerSession } from './player-session.ts';
+export { popupStep, type PopupStep, type PopupValues, type SequenceOptions } from './window-popup-queue.ts';
+export type { NavigationResult, PageEntry } from './navigation.ts';
+export { createResourcePolicy, type ResourcePolicyOptions } from './resource-policy.ts';
+export { DeviceProfiler, type DeviceProfileReport, type DeviceProfileContext } from './device-profiler.ts';

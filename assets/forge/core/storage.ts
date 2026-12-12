@@ -17,7 +17,7 @@ import {
     readDualSlot,
     writeDualSlot as writeSlots,
 } from './storage-envelope';
-import { PersistStore } from './storage-preferences';
+import { PersistStore, revokePreferences, transactionDraft } from './storage-preferences';
 import { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts';
 
 import { miniGameDisk } from './storage-minigame';
@@ -63,7 +63,9 @@ type TransactionStage = {
 export class TransactionalPersistStore implements PersistStoreContract, StorageBackend {
     private readonly identity = Symbol('storage transaction');
     private readonly children = new Map<string, TransactionalPersistStore>();
+    private detachParent?: () => void;
     private disposed = false;
+    private closing = false;
     private stage?: TransactionStage;
     private readonly ledgers = new Map<string, { version: number; ledger: unknown }>();
     private readonly changed = new Map<string, PersistKey<unknown>>();
@@ -124,6 +126,11 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         }
     }
 
+    /** 同一 JS 上下文是否正在执行存档事务。事务结束前不能切换玩家或释放存档。 */
+    get inTransaction(): boolean {
+        return transactionOwner !== undefined;
+    }
+
     /** 在同一同步事务中执行一组修改，失败时撤销本次暂存的写入。 */
     transaction<T>(apply: () => T): T {
         if (this.stage) {
@@ -143,7 +150,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         if (previous.failures.length) throw previous.failures[0].error;
         let result!: T;
         const writes: Writes = new Map();
-        const store = new PersistStore(this.prefix, this, { scheduleEndOfFrame: () => {} });
+        const store = new PersistStore(this.prefix, this, { [transactionDraft]: true, scheduleEndOfFrame: () => {} });
         const stage: TransactionStage = { writes, store, reads: new Map() };
         this.stage = stage;
         transactionOwner = this.identity;
@@ -229,19 +236,28 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     }
 
     private preferences(key: PersistKey<unknown>, writing = false): PersistStoreContract {
+        if (writing) this.assertWritable();
+        else this.assertOpen();
         const external = !(this.ordinary instanceof PersistStore);
         // 暂存区使用独立的缓存标记，第三方存储也不会自动检查当前物理后端的保留键。
         if (this.stage || external) this.journal.assertPreference(key.id);
         if (writing) {
-            this.assertWritable();
             if (this.stage && external) this.changed.set(key.id, key);
             this.finishCommit();
         }
         return this.stage && (writing || isDraftVisible()) ? this.stage.store : this.ordinary;
     }
 
+    private assertOpen(): void {
+        forgeInvariant(
+            !this.disposed && !this.closing,
+            'FORGE_STORAGE_DISPOSED',
+            'Storage namespace has been released',
+        );
+    }
+
     private assertWritable(): void {
-        forgeInvariant(!this.disposed, 'FORGE_STORAGE_DISPOSED', 'Storage namespace has been released');
+        this.assertOpen();
         forgeInvariant(
             !transactionOwner || transactionOwner === this.identity,
             'FORGE_STORAGE_TRANSACTION_NAMESPACE',
@@ -305,7 +321,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
         this.finishCommit();
         return (this.stage?.store ?? this.ordinary).flush(includeDescendants);
     }
-    /** 在开始事务前取得子命名空间的协调器，同一次事务只能写入一个命名空间。 */
+    /** 在事务外打开子命名空间。子级拥有对应的普通偏好句柄，释放后可通过父级重新打开。 */
     in(namespace: string): TransactionalPersistStore {
         this.assertWritable();
         forgeInvariant(
@@ -321,29 +337,58 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
             this.ordinary.in(namespace),
         );
         this.children.set(namespace, child);
+        child.detachParent = () => this.children.delete(namespace);
         return child;
     }
+    /** 会话切换前刷出普通进度。未确认的事务留待重开，其他失败仍阻止切换并保留原会话。 */
+    prepareSessionClose(): void {
+        this.assertWritable();
+        forgeInvariant(!this.stage, 'FORGE_STORAGE_TRANSACTION_NAMESPACE', 'Cannot close during a transaction');
+        if (!this.journal.requiresReopen) this.finishCommit();
+        const [failure] = this.ordinary.flush().failures;
+        if (failure) throw failure.error;
+    }
+
+    private revokeSession(): void {
+        if (this.closing) return;
+        this.closing = true;
+        if (this.ordinary instanceof PersistStore) this.ordinary[revokePreferences]();
+        for (const child of this.children.values()) child.revokeSession();
+    }
+
+    /** 登录已结束。先撤销整棵存档树的读写权限，最终刷盘失败时仍可重试关闭。 */
+    closeSession(): void {
+        if (this.disposed) return;
+        forgeInvariant(!transactionOwner, 'FORGE_STORAGE_TRANSACTION_NAMESPACE', 'Cannot close during a transaction');
+        this.revokeSession();
+        this.dispose();
+    }
+
     /** 释放协调器管理的存档与子命名空间。 */
     dispose(): void {
         if (this.disposed) return;
-        this.assertWritable();
-        forgeInvariant(!this.stage, 'FORGE_STORAGE_TRANSACTION_NAMESPACE', 'Cannot dispose during a transaction');
+        forgeInvariant(!transactionOwner, 'FORGE_STORAGE_TRANSACTION_NAMESPACE', 'Cannot dispose during a transaction');
         // A failed preference flush remains retryable with the same ledger instances.
-        if (this.ownsOrdinary) this.ordinary.dispose();
+        if (this.ownsOrdinary || this.detachParent) this.ordinary.dispose();
         const failures: unknown[] = [];
         for (const child of this.children.values()) {
             try {
                 child.dispose();
             } catch (error) {
+                if (!child.disposed) throw error;
                 failures.push(error);
             }
         }
         try {
-            this.finishCommit();
+            // 只有明确结束会话才允许把未确认日志交给下次打开处理。普通 dispose 仍报告未知提交。
+            if (!this.closing || !this.journal.requiresReopen) this.finishCommit();
         } finally {
             this.disposed = true;
             this.children.clear();
             this.ledgers.clear();
+            this.detachParent?.();
+            this.detachParent = undefined;
+            this.journal.release(this.disk);
             TransactionalPersistStore.namespaces.get(this.disk.storageIdentity ?? this.disk)?.delete(this.prefix);
         }
         if (failures.length) throw failures[0];
@@ -351,6 +396,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
 
     /** 读取物理槽位，依次查看当前事务、已提交日志和磁盘。缺键时返回 null。 */
     getItem(key: string): string | null {
+        this.assertOpen();
         const stage = this.stage;
         if (!stage) return this.journal.getItem(this.disk, key);
         // computed 核对已提交版本时，归档槽位和信号中的账本索引必须来自同一快照。

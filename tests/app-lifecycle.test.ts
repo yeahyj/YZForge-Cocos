@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { defineViewKey } from '@forge/contracts';
-import { Scope, signal, SystemClockDriver } from '@forge/core';
-import { AssetCache, UIManager, ViewBindings } from '@forge/runtime';
-import { createFeatureLoader } from '../assets/forge/runtime/feature-loader';
+import { Scope, signal, SystemClockDriver, TransactionalPersistStore } from '@forge/core';
+import { AssetCache, UIManager, ViewBindings, createPlayerSessions } from '@forge/runtime';
+import { createFeatureLoader, featureViews } from '../assets/forge/runtime/feature-loader';
+import { FaultStorage } from './helpers/fault-storage.ts';
 import { createMemoryNodeHost } from './helpers/memory-node-host';
 
 it('merges pending installations, cleans up failed registrations and allows retry', async () => {
@@ -203,10 +204,10 @@ it('discards late registrations from a failed loader even if its prefix was remo
     const { owner, host, ui } = setup();
     const key = defineViewKey<void, void, 'popup'>('demo.late', 'popup');
     let mounts = 0;
-    const loader = ui.registerBundleLoader('demo.', async () => {
+    const loader = ui.registerBundleLoader('demo.', async (views) => {
         loader.dispose();
         await Promise.resolve();
-        ui.register({
+        views.register({
             key,
             createView: () => ({
                 node: host.createNode('late'),
@@ -222,4 +223,187 @@ it('discards late registrations from a failed loader even if its prefix was remo
     assert.equal((await ui.open(key)).status, 'failed');
     assert.equal(mounts, 0);
     owner.dispose();
+});
+
+function gate() {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    return { release, promise };
+}
+
+const account = defineViewKey<void, string, 'popup'>('account.status.detail', 'popup');
+function loginFixture() {
+    const { ui, owner, host } = setup();
+    const storage = owner.own(TransactionalPersistStore.open(new FaultStorage(), 'login:'));
+    const sessions = createPlayerSessions(owner, storage, ui);
+    const popup = (value: string, key = account) => ({
+        key,
+        createView: () => ({
+            node: host.createNode(value),
+            onMount(session: { finish(result: string): Promise<void> }) {
+                void session.finish(value);
+            },
+        }),
+    });
+    return { ui, owner, popup, ...sessions };
+}
+
+for (const [before, after] of [
+    ['account.status.', 'account.'],
+    ['account.', 'account.status.'],
+    ['account.', 'account.'],
+    ['account.', ''],
+]) {
+    it('isolates a replacement installation ' + before + ' → ' + (after || 'direct registration'), async () => {
+        const { ui, owner, switchPlayer, popup } = loginFixture();
+        const a = switchPlayer('A');
+        const entered = gate(),
+            old = gate();
+        a.registerFeature(
+            before,
+            async () => ({
+                async install(scope: Scope) {
+                    entered.release();
+                    await old.promise;
+                    scope.own(featureViews(scope, ui).register(popup('A')));
+                },
+            }),
+            (scope) => scope,
+        );
+        const pending = a.open(account);
+        await entered.promise;
+        const b = switchPlayer('B');
+        assert.deepEqual(await pending, { status: 'cancelled' });
+        let installations = 0;
+        if (after) {
+            b.registerFeature(
+                after,
+                async () => ({
+                    install(scope: Scope) {
+                        installations++;
+                        scope.own(ui.register(popup('B')));
+                    },
+                }),
+                (scope) => scope,
+            );
+        } else b.scope.own(ui.register(popup('B')));
+        assert.deepEqual(await b.open(account), { status: 'completed', value: 'B' });
+        old.release();
+        await a.scope.whenSettled();
+        assert.deepEqual(await b.open(account), { status: 'completed', value: 'B' });
+        assert.equal(installations, after ? 1 : 0);
+        owner.dispose();
+    });
+}
+
+it('rejects delayed callbacks from the previous loader while the replacement is suspended', async () => {
+    const { ui, owner, popup } = loginFixture();
+    const first = gate(),
+        last = gate(),
+        old = gate(),
+        replacement = gate();
+    let attempts = 0;
+    const loader: Parameters<typeof ui.registerBundleLoader>[1] = async (views) => {
+        const a = ++attempts === 1;
+        (a ? first : last).release();
+        await (a ? old : replacement).promise;
+        views.register(popup(a ? 'A' : 'B'));
+    };
+    const obsolete = ui.registerBundleLoader('account.', loader);
+    const pending = ui.open(account);
+    await first.promise;
+    owner.own(ui.registerBundleLoader('account.', loader));
+    obsolete.dispose();
+    const current = ui.open(account);
+    await last.promise;
+    old.release();
+    const expired = await pending;
+    assert.equal(expired.status, 'failed');
+    assert.match(String(expired.error), /FORGE_UI_BUNDLE_REVOKED/);
+    replacement.release();
+    assert.deepEqual(await current, { status: 'completed', value: 'B' });
+    assert.equal(attempts, 2);
+    owner.dispose();
+});
+
+it('does not share a pending feature installation across two registrations of the same callback', async () => {
+    const { ui, owner, popup } = loginFixture();
+    const started = gate(),
+        resume = gate();
+    let attempts = 0;
+    const install = createFeatureLoader<Scope>(
+        owner,
+        'demo',
+        async () => {
+            const id = ++attempts;
+            if (id === 1) {
+                started.release();
+                await resume.promise;
+            }
+            return {
+                install(scope) {
+                    scope.own(ui.register(popup('batch-' + id)));
+                },
+            };
+        },
+        (scope) => scope,
+    );
+    owner.own(ui.registerBundleLoader('account.', install));
+    const first = ui.open(account);
+    await started.promise;
+    owner.own(ui.registerBundleLoader('account.', install));
+    assert.deepEqual(await ui.open(account), { status: 'completed', value: 'batch-2' });
+    resume.release();
+    assert.equal((await first).status, 'failed');
+    assert.deepEqual(await ui.open(account), { status: 'completed', value: 'batch-2' });
+    owner.dispose();
+});
+
+it('publishes async feature registrations together and rolls back conflicts with direct registrations', async () => {
+    const { owner, ui, popup, switchPlayer } = loginFixture();
+    const player = switchPlayer('current');
+    const sibling = defineViewKey<void, string, 'popup'>('account.notice', 'popup');
+    const entered = gate(),
+        finish = gate();
+    let attempts = 0,
+        cleanups = 0;
+    player.registerFeature(
+        'account.',
+        async () => ({
+            async install({ scope, views }) {
+                attempts++;
+                scope.onDispose(() => {
+                    cleanups++;
+                });
+                await Promise.resolve();
+                scope.own(views.register(popup('from feature')));
+                scope.own(featureViews(scope, ui).register(popup('sibling', sibling)));
+                if (attempts === 1) {
+                    entered.release();
+                    await finish.promise;
+                }
+            },
+        }),
+        (scope, views) => ({ scope, views }),
+    );
+    const opening = player.open(account);
+    await entered.promise;
+    const joined = player.open(account);
+    const direct = ui.register(popup('direct', sibling));
+    assert.deepEqual(await player.open(sibling), { status: 'completed', value: 'direct' });
+    finish.release();
+    for (const result of await Promise.all([opening, joined])) {
+        assert.equal(result.status, 'failed');
+        assert.match(String(result.error), /FORGE_UI_DUPLICATE_VIEW/);
+    }
+    assert.deepEqual([attempts, cleanups], [1, 1]);
+    assert.deepEqual(await player.open(sibling), { status: 'completed', value: 'direct' });
+    direct.dispose();
+    assert.deepEqual(await player.open(account), { status: 'completed', value: 'from feature' });
+    assert.deepEqual(await player.open(sibling), { status: 'completed', value: 'sibling' });
+    assert.equal(attempts, 2);
+    owner.dispose();
+    assert.equal(cleanups, 2);
 });

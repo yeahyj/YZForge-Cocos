@@ -43,5 +43,5 @@
 
 - 页面声明通过 `tables` 加载本分包数据，视图用 `bindText`、`bindProgress`、`bindEnabled` 等绑定信号。商店复用卡片时，`bindSprite` 负责在退场后恢复原图并释放租约。保留生成的 `*Binding.ts` 管线，调整节点后重新生成。
 - 旧关卡常量已移除。创建大厅模型时传入 `new LobbyHomeViewModel(account, stages)`。测试可用 `parseLubanTable(StageCatalog, rows)` 创建索引。
-- [GameRoot](../assets/boot/GameRoot.ts) 使用新的存档命名空间，旧存档不导入。接入自己的产品时为产品与账户选择独立的 `savePrefix`。
+- [Project](../assets/boot/Project.ts) 使用新的存档命名空间，旧存档不导入。接入自己的产品时为产品与账户选择独立的 `savePrefix`。
 - 当前收据损坏且无法恢复时，账本报告 `FORGE_RECEIPT_UNCERTAIN`。示例把未确认的战斗奖励连同原局号保存下来。取得独立到账证据后调用 `wallet.reconcileBattleReward(evidence)`。自定义订单可用 `receipts.reconcileOrder(order, evidence)` 核对。复用原订单号，避免重复发奖。

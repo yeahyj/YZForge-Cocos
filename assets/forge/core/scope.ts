@@ -62,7 +62,7 @@ export class Scope implements ScopeContract {
         };
     }
 
-    /** 托管只会同步释放的对象，返回原对象。 */
+    /** 托管同步资源并返回原对象。作用域已关闭时先归还迟到的资源，再拒绝托管。 */
     own<D extends Disposable>(resource: SyncDisposable<D>): D {
         forgeInvariant(
             resource !== null && typeof resource === 'object' && typeof resource.dispose === 'function',
@@ -70,6 +70,11 @@ export class Scope implements ScopeContract {
             'Scope.own requires an object with a synchronous dispose() method',
         );
         assertSyncFunction(resource.dispose, 'Scope.own');
+        if (this._disposed) {
+            // own(register(...)) 的实参已执行，必须撤销这次登记。
+            assertSyncValue(resource.dispose(), 'Scope.own late cleanup');
+            this.assertActive('own');
+        }
         this.onDispose(() => resource.dispose());
         return resource;
     }

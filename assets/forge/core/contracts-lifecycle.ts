@@ -200,6 +200,8 @@ export interface CalendarClockContract extends Disposable {
 export interface SimStepResult {
     /** 本帧需要执行的固定步次数。 */
     readonly steps: number;
+    /** 本帧因补算上限舍弃的整步数，不包含留到下一帧的不足一步部分。 */
+    readonly droppedSteps: number;
     /** 每个固定步代表的模拟毫秒数。 */
     readonly fixedDeltaMs: number;
     /** 两步之间的渲染插值比例，范围为 0（含）到 1（不含）。 */
@@ -224,10 +226,16 @@ export interface FixedStepClockContract {
     readonly elapsedSimMs: number;
     /** 累计固定步数。 */
     readonly tickCount: number;
+    /** 自重置以来累计舍弃的整步数。 */
+    readonly droppedSteps: number;
     /** 暂停或恢复模拟累积。 */
     setPaused(paused: boolean): void;
     /** 设置模拟时间倍率，0 表示停止推进。 */
     setTimeScale(scale: number): void;
+    /** 按作用域暂停该时钟，所有暂停方都解除后才可继续。返回提前解除函数。 */
+    pause(owner: ScopeContract): () => void;
+    /** 临时倍率叠乘到基础倍率上，最终不超过 32，返回提前解除函数。 */
+    multiplyTimeScale(factor: number, owner: ScopeContract): () => void;
     /** 冻结模拟指定的前台真实毫秒数，用于命中停顿。 */
     hitstop(durationMs: number): void;
     /** 传入本帧真实经过的毫秒数，得到需要执行的步数及插值比例。 */

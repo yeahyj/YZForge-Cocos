@@ -9,12 +9,9 @@ import { runInNewContext } from 'node:vm';
 import { encodeUuid } from '../../tools/forge/asset-metadata.mjs';
 import { generateFeature } from '../../tools/forge/new-feature.mjs';
 
-const project = {
-    layout: {
-        features: { 'assets/code/lobby': 'code-lobby', 'assets/code/battle': 'code-battle' },
-        resourceBundles: { 'assets/res/lobby': 'res-lobby', 'assets/res/battle': 'res-battle' },
-    },
-    gameBindings: { scripts: ['assets/code/**/*.ts'], assets: ['assets/res/**/*.prefab'] },
+const defaultLayout = {
+    features: { 'assets/code/lobby': 'code-lobby', 'assets/code/battle': 'code-battle' },
+    resourceBundles: { 'assets/res/lobby': 'res-lobby', 'assets/res/battle': 'res-battle' },
 };
 export const entry = 'assets/code/lobby/LobbyModuleEntry.ts';
 export const source = `import { registerViews as installViews } from '@forge/runtime/cocos-views';
@@ -79,7 +76,15 @@ function runScene(code: string, args: SceneOptions, uuid: string) {
     return runInNewContext('(' + code + ')', { cc, EditorExtends })({ args });
 }
 
-export async function fixture(t: TestContext) {
+export async function fixture(
+    t: TestContext,
+    layout: {
+        defaultDomain?: string;
+        features: Record<string, string>;
+        resourceBundles: Record<string, string>;
+    } = defaultLayout,
+) {
+    const project = { layout, gameBindings: { scripts: ['assets/code/**/*.ts'], assets: ['assets/res/**/*.prefab'] } };
     const root = await mkdtemp(join(tmpdir(), 'forge-new-'));
     t.after(() => rm(root, { recursive: true, force: true }));
     const path = (rel: string) => join(root, rel);
@@ -112,12 +117,17 @@ export async function fixture(t: TestContext) {
         'temp/declarations/cc.d.ts',
         `declare module 'cc' { export class Component {} export class Button extends Component {} export class Label extends Component {} }`,
     );
-    for (const domain of ['Lobby', 'Battle']) {
-        const file = entry.replaceAll('Lobby', domain).replaceAll('lobby', domain.toLowerCase());
-        await write(file, source.replaceAll('Lobby', domain).replaceAll('lobby', domain.toLowerCase()));
+    for (const directory of Object.keys(layout.features)) {
+        const slug = directory.slice('assets/code/'.length);
+        const domain = slug
+            .split('-')
+            .map((part) => part[0].toUpperCase() + part.slice(1))
+            .join('');
+        const file = entry.replaceAll('Lobby', domain).replaceAll('lobby', slug);
+        await write(file, source.replaceAll('Lobby', domain).replaceAll('lobby', slug));
         await writeMeta(file);
-        await mkdir(path('assets/res/' + domain.toLowerCase()), { recursive: true });
     }
+    for (const directory of Object.keys(layout.resourceBundles)) await mkdir(path(directory), { recursive: true });
     await mkdir(path('assets/code/shared/contracts'), { recursive: true });
     await mkdir(path('tests'));
     const operations: string[] = [];
@@ -190,6 +200,13 @@ export async function fixture(t: TestContext) {
         ok: boolean;
         diagnostics: { code: string; message: string }[];
         summary: unknown;
-    }> => generateFeature(root, project, args, { write: true }, connect);
+    }> =>
+        generateFeature(
+            root,
+            project,
+            args.filter((arg) => arg !== '--empty'),
+            { write: true, empty: args.includes('--empty') },
+            connect,
+        );
     return { root, path, read, exists, write, operations, hooks, generate };
 }

@@ -52,3 +52,11 @@ export { acquireWebStorageWriter } from './web-storage-writer';
 export { parseLubanTable, requireLubanRow, unwrapLubanJson } from './luban';
 
 export { RedDotEngine, type RedDotHost } from './red-dot';
+
+export {
+    inspectSave,
+    exportSave,
+    verifySaveMigration,
+    type SaveSnapshot,
+    type SaveInspection,
+} from './storage-audit.ts';

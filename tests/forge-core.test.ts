@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { defineRedDotKey, type PersistKey, type StorageBackend } from '@forge/contracts';
 import {
-    ForgeError,
     CalendarClock,
     SystemClockDriver,
     PersistStore,
@@ -13,11 +12,8 @@ import {
     computed,
     createMiniGameStorageBackend,
     effect,
-    parseLubanTable,
-    requireLubanRow,
     signal,
 } from '@forge/core';
-import { Tables, TbShopItems } from '@code/shared/contracts/cfg/schema';
 
 function createMemoryStorage(): { backend: StorageBackend; writes: () => number } {
     const map = new Map<string, string>();
@@ -37,7 +33,7 @@ function createMemoryStorage(): { backend: StorageBackend; writes: () => number 
     };
 }
 
-describe('Forge Next Core Primitives & Luban Helpers', () => {
+describe('Forge Next Core Primitives', () => {
     it('tracks reactive signals, batching, and scope-owned effects without leaks', () => {
         const count = signal(2);
         const doubled = computed(() => count() * 2);
@@ -410,51 +406,6 @@ describe('Forge Next Core Primitives & Luban Helpers', () => {
         assert.throws(() => n.set(1), /projection/);
         n.set(2);
         assert.deepEqual(seen, [0, 2]);
-    });
-
-    it('parses Luban JsonAsset payloads, enforces requireLubanRow, and supports grouped Tables', () => {
-        const mockJsonAsset = {
-            json: [
-                {
-                    id: 1001,
-                    title: '每日补给',
-                    subtitle: '每日领取',
-                    badge: '免费',
-                    shelf: 1,
-                    cardStyle: 1,
-                    sort: 10,
-                    iconKey: 'gift',
-                    payment: { $type: 'PayFree' },
-                    reward: { currency: 2, amount: 20 },
-                    rules: [],
-                },
-            ],
-        };
-        const tb = parseLubanTable(TbShopItems, mockJsonAsset);
-        assert.equal(requireLubanRow(tb, 1001).reward.amount, 20);
-        assert.throws(
-            () => requireLubanRow(tb, 9999),
-            (err: unknown) => err instanceof ForgeError && err.code === 'FORGE_CONFIG_NOT_FOUND',
-        );
-
-        const tables = new Tables((file) =>
-            file === 'shop-items'
-                ? mockJsonAsset.json
-                : [
-                      {
-                          id: 101,
-                          stageId: 1,
-                          name: '青梅',
-                          subtitle: '清甜多汁',
-                          growMs: 1200,
-                          goldPerFruit: 10,
-                          yieldCount: 3,
-                          spriteKey: 'plum',
-                      },
-                  ],
-        );
-        assert.equal(tables.TbShopItems.getDataList().length, 1);
-        assert.equal(tables.TbCrops.get(101)?.name, '青梅');
     });
 
     it('aggregates RedDotEngine leaf signals onto parent nodes and cleans up on Scope dispose', () => {

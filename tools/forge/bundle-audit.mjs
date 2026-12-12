@@ -3,7 +3,14 @@ import { resolve, relative } from 'node:path';
 import ts from 'typescript';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { auditEagerImports } from './module-cycles.mjs';
-import { FEATURE_BUNDLE_DOMAINS, walkFiles, computeDirectoryBytes, readForgeProjectConfig } from './project-files.mjs';
+import {
+    featureDomains as domainsOf,
+    codeDirectories,
+    layoutIssue,
+    walkFiles,
+    computeDirectoryBytes,
+    readForgeProjectConfig,
+} from './project-files.mjs';
 import { ccclassDecorators, createSourceWorkspace, readProjectAliases } from './module-resolution.mjs';
 import { auditBuildOutput } from './build-output-audit.mjs';
 export { readForgeProjectConfig } from './project-files.mjs';
@@ -53,10 +60,14 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     const { tsconfig, importMap } = await readProjectAliases(root, diagnostics);
     // 2. Coarse-grained code bundle physical check under assets/code/
     const codeRoot = resolve(root, 'assets/code');
-    const layout = projectCfg.layout;
-    const featureDomains = layout?.features
-        ? new Set(Object.keys(layout.features).map((path) => toPosixPath(relative(codeRoot, resolve(root, path)))))
-        : FEATURE_BUNDLE_DOMAINS;
+    const issue = layoutIssue(projectCfg.layout);
+    if (issue)
+        diagnostics.push(
+            createDiagnostic('FORGE_BUNDLE_LAYOUT_INVALID', issue, { root, file: resolve(root, 'forge.config.json') }),
+        );
+    const layout = issue ? undefined : projectCfg.layout;
+    const topCodeEntries = await codeDirectories(root);
+    const featureDomains = domainsOf(layout, topCodeEntries);
     const allowedDomains = new Set(['shared', ...featureDomains]);
     const builderPath = resolve(root, 'settings/v2/packages/builder.json');
     const builder =
@@ -134,24 +145,16 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
                 ),
             );
     }
-    let topCodeEntries = [];
-    try {
-        topCodeEntries = await readdir(codeRoot, { withFileTypes: true });
-    } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
-    }
-
-    for (const entry of topCodeEntries) {
-        if (!entry.isDirectory()) continue;
-        if (!allowedDomains.has(entry.name)) {
+    for (const domain of topCodeEntries) {
+        if (!allowedDomains.has(domain)) {
             diagnostics.push(
                 createDiagnostic(
                     'FORGE_MICRO_BUNDLE_FORBIDDEN',
-                    `Fine-grained top-level directory "assets/code/${entry.name}" violates coarse bundle rule`,
+                    `Fine-grained top-level directory "assets/code/${domain}" violates coarse bundle rule`,
                     {
                         root,
-                        file: resolve(codeRoot, entry.name),
-                        hint: `Place feature slices inside coarse domains (${Array.from(allowedDomains).join(', ')}), e.g. assets/code/lobby/${entry.name}/`,
+                        file: resolve(codeRoot, domain),
+                        hint: `Place feature slices inside configured domains (${Array.from(featureDomains).join(', ')}).`,
                     },
                 ),
             );
@@ -159,10 +162,16 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
     }
 
     const parsedTs = ts.parseJsonConfigFileContent(tsconfig, ts.sys, root);
-    const moduleCache = ts.createModuleResolutionCache(root, (name) => name, parsedTs.options);
+    const canonical = ts.createGetCanonicalFileName(ts.sys.useCaseSensitiveFileNames);
+    const moduleCache = ts.createModuleResolutionCache(root, canonical, parsedTs.options);
+    // TypeScript may preserve the spelling of an import on a case-insensitive filesystem.
+    // Use the same on-disk path for domain checks, transitive walks and cycle detection.
+    const paths = new Map(scripts.map((file) => [canonical(toPosixPath(file)), toPosixPath(file)]));
     const resolveTarget = (containingFile, spec) => {
         const res = ts.resolveModuleName(spec, containingFile, parsedTs.options, ts.sys, moduleCache);
-        return res.resolvedModule?.resolvedFileName ? toPosixPath(resolve(res.resolvedModule.resolvedFileName)) : null;
+        if (!res.resolvedModule) return null;
+        const path = toPosixPath(resolve(res.resolvedModule.resolvedFileName));
+        return paths.get(canonical(path)) ?? path;
     };
 
     const forgeDir = toPosixPath(resolve(root, 'assets/forge')) + '/';
@@ -453,11 +462,8 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         codeBundlesBytes: {},
         bootBytes: await computeDirectoryBytes(bootRoot),
     };
-    for (const entry of topCodeEntries) {
-        if (entry.isDirectory()) {
-            sourceFootprint.codeBundlesBytes[entry.name] = await computeDirectoryBytes(resolve(codeRoot, entry.name));
-        }
-    }
+    for (const domain of topCodeEntries)
+        sourceFootprint.codeBundlesBytes[domain] = await computeDirectoryBytes(resolve(codeRoot, domain));
     let buildReport = null;
     if (options.buildDir) {
         buildReport = await auditBuildOutput(resolve(root, options.buildDir), {

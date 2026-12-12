@@ -2,6 +2,20 @@
 
 通用游戏框架基于 **Cocos Creator 3.8.8** 和 **Luban 5.1.0**。框架能力位于 `assets/forge/`，果园、商店、钱包及弹窗是可替换的接入示例。
 
+## 创建新游戏
+
+在本仓库完成 `npm ci` 后执行以下三条命令之一。默认创建空白工程，三种模板使用独立的项目 UUID 和存档命名空间。
+
+```bash
+npm run forge -- create ../MyGame
+npm run forge -- create ../Lights --template puzzle
+npm run forge -- create ../Orchard --template orchard
+```
+
+- [工程创建和升级](docs/projects.md) 介绍模板边界、框架测试和升级冲突处理。
+- [AI 开发工具](docs/ai-tools.md) 可查符号、上下文、调用示例、修改计划和验证范围。
+- [会话与导航](docs/sessions.md)、[输入和时钟](docs/input-time.md)、[语言与主题](docs/localization.md) 介绍按需使用的运行时能力。
+- [存档故障与迁移](docs/resilience.md) 和 [性能验收](docs/performance.md) 给出故障测试、资源预算和测量方法。
 - [从新项目开始](docs/development.md) 包括 20 个常用入口、AI 定位代码、切片生成、实时面板与点击回放。
 - [视图绑定与动效](docs/view-bindings.md) 和 [玩法套件](docs/optional-kits.md) 介绍按需使用的能力。
 - [存档 v2](docs/save-v2.md) 和 [渠道接入与测试](docs/channel-testing.md) 说明故障处理和验证边界。
@@ -91,15 +105,19 @@ npm run check
 
 # 3. 运行纯 Node 单元测试 (无需启动 Cocos 编辑器即可测试 Store / ViewModel / Luban / Simulation)
 npm test
+npm run test:framework
 
 # 4. 完整门禁验收 (ESLint + Prettier + Forge Check + TypeScript + Node Tests)
 npm run verify
 
 # 5. 打开 Creator 的 Bootstrap 场景并启用浏览器预览，验证帧调度、遮罩命中、冷加载返回与果园结算
 npm run test:preview
+npm run test:devtools
+npm run test:input
 
 # 6. 运行会校验输出的性能基准，查看各场景耗时中位数和存档读写量
 npm run bench
+npm run bench -- --sample orchard
 ```
 
 ## 验收发布包
@@ -156,7 +174,7 @@ npm run forge -- table --name TbShopItems --key 1002 --set sort --value 25
 
 ### 结算与渠道接入
 
-`GameRoot.initialBattleStage` 默认为 0，启动大厅。设置为正数后直接进入对应关卡，启动层分配局号并持有 `WalletLedger`。大厅与战斗共用 `account.wallet`。通过 `wallet.settleBattle(reward)` 按局号结算，只有 `credited` 显示新增金币。收据损坏待核对时会保存局号、果实数和原始奖励，玩家可以返回大厅。重启后用 `wallet.listPendingBattles()` 查原局，有独立到账明细后调用 `wallet.reconcileBattleReward({ledgerId, orderId, delivery})`。收据、余额与待核对记录在同一事务内更新。
+`GameRoot.initialStage` 默认为 0，启动大厅。设置为正数后直接进入对应关卡，启动层分配局号并持有 `WalletLedger`。大厅与战斗共用 `account.wallet`。通过 `wallet.settleBattle(reward)` 按局号结算，只有 `credited` 显示新增金币。收据损坏待核对时会保存局号、果实数和原始奖励，玩家可以返回大厅。重启后用 `wallet.listPendingBattles()` 查原局，有独立到账明细后调用 `wallet.reconcileBattleReward({ledgerId, orderId, delivery})`。收据、余额与待核对记录在同一事务内更新。
 
 首购奖励倍率由商品规则决定。某一商品资格主备槽同时损坏时，只暂停该商品的新兑换。重试一笔带首购规则凭据的已到账订单可修复该商品资格。每日补给核对完成后，同一会话内的按钮与红点随该订单更新。
 

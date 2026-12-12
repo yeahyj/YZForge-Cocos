@@ -1,5 +1,5 @@
 import type { PersistKey, PersistReadResult, StorageBackend } from '../contracts';
-import { ForgeError, forgeInvariant } from './errors';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 import { miniGameDisk } from './storage-minigame';
 
 /** 为字符串计算确定性的 32 位 FNV-1a 十六进制校验值，用来检测存档或收据数据变化。 */
@@ -107,7 +107,8 @@ export function decodeEnvelope<T>(key: PersistKey<T>, raw: string): { value: T; 
     for (let v = env.version; v < key.version; v++) {
         const migrate = key.migrations?.[v];
         forgeInvariant(migrate, 'FORGE_STORAGE_MIGRATION_MISSING', `Missing migration ${key.id}: v${v} -> v${v + 1}`);
-        data = migrate(data);
+        assertSyncFunction(migrate, 'PersistKey.migrations');
+        data = assertSyncValue(migrate(data), 'PersistKey.migrations');
     }
     forgeInvariant(key.validate(data), 'FORGE_STORAGE_INVALID', `Decoded data failed validation for "${key.id}"`);
     return { value: data, seq: env.seq, migrated };

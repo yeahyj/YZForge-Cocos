@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { validateScenario, resourceCounts, runPreview } from '../tools/forge/preview-replay.mjs';
 import { localUrl } from '../tools/forge/preview-client.mjs';
 
@@ -14,16 +14,23 @@ it('keeps previews local and screenshot artifacts out of project assets', async 
         assert.throws(() => localUrl(address));
     assert.equal(localUrl('http://localhost:7457'), 'http://localhost:7457/');
     assert.equal(localUrl('http://[::1]:7457'), 'http://[::1]:7457/');
-    await assert.rejects(
-        runPreview(process.cwd(), 'tests/scenarios/shop.json', { screenshots: 'temp/../assets/res' }),
-        /inside temp/,
-    );
+    await assert.rejects(runPreview(process.cwd(), undefined, { screenshots: 'temp/../assets/res' }), /inside temp/);
 });
 
 it('limits replay operations and rejects ambiguous input before launching the browser', async () => {
-    const scenario = JSON.parse(await readFile('tests/scenarios/shop.json', 'utf8'));
-    const steps = validateScenario(scenario);
-    assert.equal(steps.length, 31);
+    for (const file of await readdir('tests/scenarios'))
+        if (file.endsWith('.json')) {
+            const scenario = JSON.parse(await readFile('tests/scenarios/' + file, 'utf8'));
+            assert.ok(validateScenario(scenario).length > 0);
+        }
+    const steps = validateScenario({
+        version: 1,
+        steps: [
+            { checkpoint: 'warm' },
+            { repeat: 3, steps: [{ click: 'btn_open' }, { click: 'btn_close' }, { balanced: 'warm' }] },
+        ],
+    });
+    assert.equal(steps.length, 10);
     assert.equal(steps.filter((v: { balanced?: string }) => v.balanced).length, 3);
     for (const step of [
         { click: 'x', frames: 3 },

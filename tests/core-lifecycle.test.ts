@@ -190,6 +190,22 @@ it('rejects asynchronous disposables before owning them', () => {
     owner.dispose();
 });
 
+it('releases a late resource once before rejecting ownership on a closed scope', () => {
+    const owner = new Scope();
+    owner.dispose();
+    const resource = {
+        releases: 0,
+        dispose() {
+            this.releases++;
+        },
+    };
+    assert.throws(() => owner.own(resource), { code: 'FORGE_SCOPE_DISPOSED' });
+    assert.equal(resource.releases, 1);
+    assert.equal(owner.inspect().cleanupCount, 0);
+    owner.dispose();
+    assert.equal(resource.releases, 1);
+});
+
 it('releases externally owned red dot sources and publishes zero on engine teardown', () => {
     const engine = new RedDotEngine();
     const owner = new Scope();

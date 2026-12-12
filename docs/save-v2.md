@@ -1,6 +1,6 @@
 # 存档 v2 接入与故障恢复
 
-[启动示例](../assets/boot/GameRoot.ts)使用独立前缀 `yzforge:v2:`。新项目请为自己分配稳定的项目名和格式版本。磁盘封装为 `forge-save-v2`，不会自动迁移或清除旧命名空间。旧数据仍占用宿主容量。已经上线的游戏切换前缀前，应先核对未结交易与服务端发放记录。
+[启动示例](../assets/boot/Project.ts)使用独立前缀 `yzforge:v2:`。新项目请为自己分配稳定的项目名和格式版本。磁盘封装为 `forge-save-v2`，不会自动迁移或清除旧命名空间。旧数据仍占用宿主容量。已经上线的游戏切换前缀前，应先核对未结交易与服务端发放记录。
 
 ## 选择写入方式
 
@@ -77,9 +77,11 @@ export function configureSave(api: MiniGameStorageApi) {
 ## 复跑与比较
 
 ```sh
-npm run bench
+npm run bench -- --sample orchard
 node --import ./tools/forge/register-tests.mjs --test tests/storage-archive.test.ts tests/storage-budget.test.ts tests/save-recovery.test.ts tests/storage-ledger.test.ts
 ```
+
+以下为果园模板的专项基准。其他工程直接运行 `npm run bench` 测试通用账本。
 
 [基准脚本](../tools/forge/bench.mjs)用空串模拟小游戏缺键，连续购买后重开并复核首、中、末三单。`storage.miniGame` 输出扫描、键数和常驻字节。`storage.bytes`、`walBytes` 是内存后端 1,000 次购买的累计写入量。封段时会集中读取和移除前 15 单，真机还需测该次提交耗时。以下为 Windows、Node v25.2.1 同一商品样本的结果。
 

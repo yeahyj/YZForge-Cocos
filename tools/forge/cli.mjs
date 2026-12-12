@@ -20,11 +20,21 @@ const commandOptions = {
     check: { ...auditFlags, fix: switchOption },
     doctor: { editor: switchOption },
     impact: {},
+    context: {},
+    symbols: {},
+    plan: {},
+    examples: {},
+    api: {},
+    validate: { changed: switchOption, 'dry-run': switchOption },
+    diagnose: {},
+    create: { template: stringOption, 'dry-run': switchOption },
+    upgrade: { write: switchOption, 'dry-run': switchOption },
+    version: {},
     test: { 'dry-run': switchOption },
     inspect: { url: stringOption },
     replay: { url: stringOption, screenshots: stringOption },
     explain: { context: switchOption },
-    new: { layer: stringOption, 'dry-run': switchOption, write: switchOption },
+    new: { layer: stringOption, empty: switchOption, 'dry-run': switchOption, write: switchOption },
     'ui-scaffold': {},
     config: checkOptions,
     luban: checkOptions,
@@ -47,12 +57,22 @@ const allOptions = Object.assign({ help: switchOption }, ...Object.values(comman
 const usage = {
     check: '检查架构、分包、表和绑定。--fix 补全映射并更新绑定',
     doctor: '检查项目环境，可加 --editor 检查 Creator 连接',
-    impact: '传入文件或视图 ID，分析影响范围',
+    impact: '传入符号、文件或视图 ID，分析影响范围',
+    context: '传入目标，提取实现、上下文和验证入口',
+    symbols: '按名称查询声明与引用',
+    plan: '传入目标，生成只读修改和验证计划',
+    examples: '按符号查询实际用例',
+    api: '列出公开入口，或传入入口或符号查询契约',
+    validate: '验证整个工程，--changed 按 Git 改动选择检查，--dry-run 预览',
+    diagnose: '聚合环境与工程诊断',
+    create: 'create <项目名或路径> [--template blank|orchard|puzzle] 创建独立工程，单个名称在仓库同级创建，--dry-run 只预览',
+    upgrade: 'upgrade <目标工程> 比较模板锁定的框架文件，--write 仅应用无冲突的升级',
+    version: '查询框架版本与工程锁定版本',
     test: '传入文件或视图 ID，运行关联测试。--dry-run 只列出计划',
     inspect: '读取运行中的预览状态，可传 --url 指定预览地址',
     replay: '传入场景 JSON 文件，在 --url 回放。--screenshots 指定截图目录',
     explain: '列出视图或传入 viewId 查看入口、脚本、绑定、Prefab、表和测试。--context 展开上下文',
-    new: 'new <popup|page|slice|store> <lobby|battle>.<name> 预览改动。slice 默认 page，可选 --layer popup。--write 在 Creator 中创建',
+    new: 'new <popup|page|slice|store> <domain>.<name> 预览改动。可选 --empty 清空示例逻辑，--layer popup 选择切片层级，--write 在 Creator 中创建',
     'ui-scaffold': '传入 viewId，在 Creator 中创建根 Prefab 和绑定',
     config: '生成 Luban 表和类型。--check 只校验',
     luban: 'config 的别名',
@@ -141,8 +161,21 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     if (flags.help) return helpReport(parsed.positionals[0]);
     const invalidFlag = Object.keys(flags).find((key) => !Object.hasOwn(commandOptions[command], key));
     const required =
-        { new: 2, 'ui-scaffold': 1, impact: 1, test: 1, replay: 1, explain: flags.context ? 1 : 0 }[command] ?? 0;
-    const maximum = command === 'explain' ? 1 : required;
+        {
+            new: 2,
+            create: 1,
+            upgrade: 1,
+            context: 1,
+            symbols: 1,
+            plan: 1,
+            examples: 1,
+            'ui-scaffold': 1,
+            impact: 1,
+            test: 1,
+            replay: 1,
+            explain: flags.context ? 1 : 0,
+        }[command] ?? 0;
+    const maximum = command === 'explain' || command === 'api' ? 1 : required;
     if (invalidFlag || extra.length > maximum) {
         const unexpected = invalidFlag ? '--' + invalidFlag : extra.at(-1);
         return createCliReport(command, [
@@ -182,11 +215,31 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     const auditOptions = { channel: flags.channel, buildDir: flags.buildDir, budgetOverrides };
     const project = await readForgeProjectConfig(root);
 
+    if (['create', 'upgrade', 'version'].includes(command)) {
+        const { projectCommand } = await import('./projects.mjs');
+        return projectCommand(root, command, extra[0], flags);
+    }
     if (command === 'new') {
         const { generateFeature } = await import('./new-feature.mjs');
         return generateFeature(root, project, extra, flags);
     }
-    if (flags.context || ['doctor', 'impact', 'test', 'inspect', 'replay'].includes(command)) {
+    if (
+        flags.context ||
+        [
+            'doctor',
+            'impact',
+            'test',
+            'inspect',
+            'replay',
+            'context',
+            'symbols',
+            'plan',
+            'examples',
+            'api',
+            'validate',
+            'diagnose',
+        ].includes(command)
+    ) {
         const { runDeveloperCommand } = await import('./developer.mjs');
         return runDeveloperCommand(root, project, command, extra, flags);
     }

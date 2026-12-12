@@ -21,7 +21,10 @@ import {
     onceCocosFrame,
 } from '@forge/runtime/cocos-bridge';
 
-import { createFeatureLoader } from './feature-loader';
+import { featureRegistrar } from './feature-loader.ts';
+import { createPlayerSessions } from './player-session.ts';
+import { createCocosResourcePolicy } from './cocos-resources.ts';
+import type { ResourcePolicyOptions } from './resource-policy.ts';
 import { installPreview } from './preview-inspector';
 
 /** 创建应用时的宿主配置。注入后端时由调用者保证该命名空间独占写入。 */
@@ -34,6 +37,8 @@ export interface CocosAppOptions {
     readonly savePrefix: string;
     /** 可以替换为自有的同步存储后端。 */
     readonly storageBackend?: StorageBackend;
+    /** 设备预算、预热与内存告警策略。 */
+    readonly resources?: ResourcePolicyOptions;
     /** 可替换默认的原生退出行为。 */
     readonly onExit?: () => void;
 }
@@ -89,8 +94,12 @@ export async function createCocosApp(options: CocosAppOptions) {
         const host = createCocosNodeHost();
         const clock = createCocosClockDriver(rootScope);
         const calendarClock = rootScope.own(new CalendarClock(clock));
-        const assets = rootScope.own(new AssetCache(createCocosAssetDriver(), { telemetry }));
+        const resources = createCocosResourcePolicy(options.resources);
+        const assets = rootScope.own(
+            new AssetCache(createCocosAssetDriver(), { ...resources.cacheOptions, telemetry }),
+        );
         const ui = rootScope.own(new UIManager<Node>({ rootNode: uiRoot, host, assets, clock, telemetry }));
+        const memory = resources.attach(rootScope, assets, ui);
         const redDots = rootScope.own(new RedDotEngine<Node>(host));
         const persist = rootScope.own(
             new PersistStore(savePrefix, storageBackend, {
@@ -119,15 +128,6 @@ export async function createCocosApp(options: CocosAppOptions) {
 
         const storage = rootScope.own(TransactionalPersistStore.open(storageBackend, savePrefix, persist));
 
-        function registerFeature<C>(
-            prefix: string,
-            load: () => Promise<FeatureBundleInstaller<C>>,
-            context: (scope: Scope) => C,
-        ) {
-            rootScope.own(
-                ui.registerBundleLoader(prefix, createFeatureLoader(rootScope, prefix + 'views', load, context)),
-            );
-        }
         const preview = PREVIEW ? installPreview(rootScope, ui, assets, storage) : undefined;
         return {
             scope: rootScope,
@@ -139,7 +139,9 @@ export async function createCocosApp(options: CocosAppOptions) {
             clock,
             calendarClock,
             redDots,
-            registerFeature,
+            registerFeature: featureRegistrar(rootScope, ui),
+            ...createPlayerSessions(rootScope, storage, ui),
+            memory,
             preview,
         };
     } catch (error) {

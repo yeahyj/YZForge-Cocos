@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "view": "lobby.start"
+    },
+    {
+      "click": "btn_open"
+    },
+    {
+      "view": "lobby.info"
+    },
+    {
+      "screenshot": "info"
+    },
+    {
+      "click": "btn_close"
+    },
+    {
+      "absent": "lobby.info"
+    },
+    {
+      "view": "lobby.start"
+    },
+    {
+      "frames": 3
+    },
+    {
+      "checkpoint": "warm"
+    },
+    {
+      "repeat": 3,
+      "steps": [
+        {
+          "click": "btn_open"
+        },
+        {
+          "view": "lobby.info"
+        },
+        {
+          "click": "btn_close"
+        },
+        {
+          "absent": "lobby.info"
+        },
+        {
+          "view": "lobby.start"
+        },
+        {
+          "frames": 3
+        },
+        {
+          "balanced": "warm"
+        }
+      ]
+    },
+    {
+      "click": "btn_a"
+    },
+    {
+      "click": "btn_e"
+    },
+    {
+      "click": "btn_h"
+    },
+    {
+      "label": {
+        "name": "lbl_note",
+        "text": "全部点亮！共 3 步"
+      }
+    },
+    {
+      "click": "btn_reset"
+    },
+    {
+      "label": {
+        "name": "lbl_note",
+        "text": "步数  0"
+      }
+    }
+  ]
+}

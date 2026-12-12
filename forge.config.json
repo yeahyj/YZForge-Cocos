@@ -1,5 +1,6 @@
 {
   "layout": {
+    "defaultDomain": "lobby",
     "boot": "assets/boot",
     "features": {
       "assets/code/lobby": "code-lobby",
@@ -23,11 +24,21 @@
       "crops": "assets/res/battle/config"
     },
     "projections": {
-      "stages": { "source": "crops", "fields": ["stageId", "name", "growMs"], "key": "stageId" }
+      "stages": {
+        "source": "crops",
+        "fields": ["stageId", "name", "growMs"],
+        "key": "stageId"
+      }
     }
   },
   "gameBindings": {
     "scripts": ["assets/boot/**/*.ts", "assets/code/**/*.ts"],
     "assets": ["assets/boot/**/*.scene", "assets/res/**/*.prefab"]
+  },
+  "template": "orchard",
+  "savePrefix": "yzforge:v2:",
+  "preview": {
+    "openButton": "btn_shop",
+    "home": "lobby.home-page"
   }
 }

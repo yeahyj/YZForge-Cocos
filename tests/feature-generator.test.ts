@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
+import { auditForgeProject } from '../tools/forge/bundle-audit.mjs';
 import { runForgeCli } from '../tools/forge/cli.mjs';
+import { auditGameBindings } from '../tools/forge/game-bindings.mjs';
 import { entry, source, fixture } from './helpers/feature-fixture';
 
 test('new previews both bundles, lists metadata and installer, and does not contact Creator', async (t) => {
@@ -139,6 +142,10 @@ test('new creates complete slices and a standalone store, and registration is di
     assert.match(await f.read(view.binding), /get btnClose\(\): Button/);
     assert.match(await f.read(view.source), /this.bindText\(this.lblTitle, vm.title\)/);
     assert(f.exists('assets/code/lobby/player/PlayerStore.ts'));
+    runGeneratedTests(tests);
+});
+
+function runGeneratedTests(tests: string[]) {
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
     const output = execFileSync(
@@ -152,7 +159,95 @@ test('new creates complete slices and a standalone store, and registration is di
         ],
         { env, encoding: 'utf8' },
     );
-    assert.match(output, /# pass 3\b/);
+    assert.match(output, new RegExp('# pass ' + tests.length + '\\b'));
+}
+
+test('new --empty follows configured domains and resource names, keeping the slice usable without counter code', async (t) => {
+    const f = await fixture(t, {
+        defaultDomain: 'town-hall',
+        features: { 'assets/code/world': 'world-scripts', 'assets/code/town-hall': 'town-scripts' },
+        resourceBundles: { 'assets/res/town-hall': 'town-art' },
+    });
+    const plan = await runForgeCli(['new', 'slice', 'town-hall.settings', '--layer', 'popup', '--empty'], f.root);
+    assert.deepEqual(plan.diagnostics, []);
+    assert.equal((plan.summary as any).empty, true);
+    assert.match((plan.summary as any).next[1], /--layer popup --empty --write$/);
+    for (const id of ['lobby.profile', 'world.profile']) {
+        const invalid = await f.generate('popup', id, '--empty');
+        assert.equal(invalid.diagnostics[0].code, 'FORGE_CLI_ARGS');
+    }
+    assert.deepEqual(f.operations, []);
+    const popup = await f.generate('popup', 'town-hall.settings', '--empty');
+    const store = await f.generate('store', 'PlayerStore', '--empty');
+    assert.deepEqual(popup.diagnostics, []);
+    assert.deepEqual(store.diagnostics, []);
+    assert(f.exists('assets/code/town-hall/player/PlayerStore.ts'));
+    const explain = await runForgeCli(['explain', 'town-hall.settings'], f.root);
+    assert.deepEqual(explain.diagnostics, []);
+    const view = (explain.summary as any).view;
+    assert.equal(view.entry, 'assets/code/town-hall/TownHallModuleEntry.ts');
+    assert.match(await f.read('assets/code/shared/contracts/town-hall-settings.ts'), /town-art/);
+    assert.match(await f.read(view.binding), /get btnClose/);
+    for (const path of [view.source, view.binding, view.prefab, 'assets/code/town-hall/player/PlayerStore.ts'])
+        assert.doesNotMatch(await f.read(path), /btnAdd|btn_add|increment|\.count\(/);
+    runGeneratedTests([f.path('tests/town-hall-player.test.ts'), f.path('tests/town-hall-settings.test.ts')]);
+});
+
+test('new refuses ambiguous bundle assignments and invalid default domains before writing', async (t) => {
+    const features = { 'assets/code/island': 'logic' };
+    for (const layout of [
+        { features, defaultDomain: 'other', resourceBundles: { 'assets/res/island': 'art' } },
+        { features, resourceBundles: { 'assets/res/island': 'logic' } },
+    ]) {
+        const f = await fixture(t, layout);
+        const invalid = await f.generate('store', 'PlayerStore');
+        assert.equal(invalid.diagnostics[0].code, 'FORGE_CLI_ARGS');
+        assert.deepEqual(f.operations, []);
+    }
+});
+
+test('blank domains accept only the bootstrap scene and empty installers while retaining cross-bundle checks', async (t) => {
+    const layout = {
+        boot: 'assets/boot',
+        features: { 'assets/code/world': 'world-logic', 'assets/code/town': 'town-logic' },
+        resourceBundles: { 'assets/res/world': 'world-art', 'assets/res/town': 'town-art' },
+    };
+    const f = await fixture(t, layout);
+    const gameBindings = {
+        scripts: ['assets/boot/**/*.ts', 'assets/code/**/*.ts'],
+        assets: ['assets/boot/**/*.scene', 'assets/res/**/*.prefab'],
+    };
+    await f.write('forge.config.json', JSON.stringify({ layout, gameBindings }));
+    await f.write('settings/v2/packages/builder.json', JSON.stringify({ bundleConfig: { custom: { local: {} } } }));
+    for (const [dir, bundleName] of Object.entries({ ...layout.features, ...layout.resourceBundles })) {
+        await f.write(
+            dir + '.meta',
+            JSON.stringify({ userData: { isBundle: true, bundleName, bundleConfigID: 'local' } }),
+        );
+    }
+    for (const suffix of ['', '.meta']) {
+        const path = 'assets/boot/Bootstrap.scene' + suffix;
+        await f.write(path, await readFile(new URL('../' + path, import.meta.url), 'utf8'));
+    }
+    await f.write(
+        'assets/boot/Project.ts',
+        "loadInstaller('world-logic','world.WorldModuleEntry'); loadInstaller('town-logic','town.TownModuleEntry');",
+    );
+    const audit = await auditGameBindings(f.root, gameBindings, undefined, layout);
+    assert.deepEqual(audit.diagnostics, []);
+    assert.equal(audit.declarations.size, 0);
+    assert.deepEqual((await auditForgeProject(f.root)).diagnostics, []);
+    const inferred = await runForgeCli(['new', 'store', 'SessionStore'], f.root);
+    assert.equal((inferred.summary as any).domain, 'world');
+    await f.write('assets/code/world/Head.ts', "import type { TownModuleEntry } from '../town/TownModuleEntry';");
+    await f.write('assets/boot/Bad.ts', "import '../code/town/TownModuleEntry';");
+    const broken = await auditForgeProject(f.root);
+    assert.deepEqual(broken.diagnostics.map((issue) => issue.code).sort(), [
+        'FORGE_BOOT_IMPORTS_FEATURE_BUNDLE',
+        'FORGE_CROSS_BUNDLE_IMPORT',
+    ]);
+    await f.write('forge.config.json', JSON.stringify({ layout: { ...layout, defaultDomain: 'missing' } }));
+    assert((await auditForgeProject(f.root)).diagnostics.some((issue) => issue.code === 'FORGE_BUNDLE_LAYOUT_INVALID'));
 });
 
 test('failed binding validation undoes the registration and every asset created during the operation', async (t) => {

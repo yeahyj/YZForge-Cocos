@@ -1,6 +1,8 @@
 # 从一个新项目开始
 
-Forge 提供宿主生命周期、响应式状态、分包、存档和可选的玩法套件。果园、商店、金币和所有界面风格都属于示例。新项目复用 `assets/forge/`，从 [GameRoot](../assets/boot/GameRoot.ts) 替换首屏、存档命名空间和分包上下文，在 [BootFeedback](../assets/boot/BootFeedback.ts) 替换提示样式。选用一项能力时可以直接导入对应入口。
+Forge 提供宿主生命周期、响应式状态、分包、存档和可选的玩法套件。果园、商店、金币和所有界面风格都属于示例。新项目复用 `assets/forge/`，从 [Project](../assets/boot/Project.ts) 替换首屏、存档命名空间和分包上下文，在 [BootFeedback](../assets/boot/BootFeedback.ts) 替换提示样式。选用一项能力时可以直接导入对应入口。
+
+可直接[创建空白、益智或果园工程](projects.md)，再用 [AI 开发工具](ai-tools.md) 查询当前项目中的真实符号和测试。下文以果园工程展示调用方法。
 
 ## 为人和 AI 定位代码
 

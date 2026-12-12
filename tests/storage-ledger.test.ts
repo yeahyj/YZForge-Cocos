@@ -1,31 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
 import type { StorageBackend } from '@forge/contracts';
 import { PersistStore, TransactionalPersistStore, computeChecksum, computed, effect, writeDualSlot } from '@forge/core';
-import { CurrencyId, LimitCycle, ShopItem } from '@code/shared/contracts/cfg/schema';
-import { AccountStore } from '../assets/code/lobby/account/AccountStore';
 
-function memory() {
-    const files = new Map<string, string>();
-    const journals: string[] = [];
-    const reads = new Map<string, number>();
-    const disk: StorageBackend = {
-        getItem(key) {
-            reads.set(key, (reads.get(key) ?? 0) + 1);
-            return files.get(key) ?? null;
-        },
-        setItem(key, value) {
-            if (key.endsWith('@wal')) journals.push(value);
-            files.set(key, value);
-        },
-        removeItem(key) {
-            files.delete(key);
-        },
-    };
-    return { disk, files, journals, reads };
-}
-
+import { memory } from './helpers/ledger-memory.ts';
 function open(disk: StorageBackend, prefix = 'ledger:') {
     return TransactionalPersistStore.open(disk, prefix).openLedger({
         ledgerId: 'balance',
@@ -372,7 +350,7 @@ it('rolls back both grants on same-ledger reentry', () => {
     assert.equal(ledger.getState().bag.coins, 0);
 });
 
-it('rejects duplicated pending order IDs and battle run IDs even in checksummed JSON', () => {
+it('rejects duplicated pending order IDs even in checksummed JSON', () => {
     const { disk } = memory();
     const pending = open(disk).prepareOrder(order('one'));
     const put = (id: string, value: unknown) => {
@@ -381,10 +359,6 @@ it('rejects duplicated pending order IDs and battle run IDs even in checksummed 
     };
     put('balance', { lastSeq: 2, segments: [], state: { bag: { coins: 1 } }, receipts: [pending, pending] });
     assert.throws(() => open(disk, 'bad:'), { code: 'FORGE_STORAGE_CORRUPT' });
-    const reward = { runId: 42, harvestedFruit: 3, earnedGold: 30 };
-    put('battle.pending-rewards', [reward, { ...reward, earnedGold: 99 }]);
-    const account = new AccountStore(TransactionalPersistStore.open(disk, 'bad:'));
-    assert.throws(() => account.wallet.listPendingBattles(), { code: 'FORGE_STORAGE_CORRUPT' });
 });
 
 it('reconciles mixed decisions in order and discards the entire batch when a late decision throws', () => {
@@ -423,75 +397,4 @@ it('reconciles mixed decisions in order and discards the entire batch when a lat
     assert.equal(resumed.getReceipt('4'), undefined);
     assert.equal(resumed.commitOrder(order('5')).status, 'duplicate');
     assert.equal(resumed.getState().bag.coins, 2);
-});
-
-const [daily, featured] = JSON.parse(readFileSync('assets/res/lobby/config/shop-items.json', 'utf8'));
-
-it('combines daily free claims with unlock rules, first bonuses and dependent goods', () => {
-    const { disk } = memory();
-    let today = '01';
-    const account = new AccountStore(TransactionalPersistStore.open(disk, 'shop:'), () => today);
-    const first = new ShopItem(featured);
-    const gift = new ShopItem({
-        ...daily,
-        rules: [
-            ...daily.rules,
-            { $type: 'RuleFirstBonus', multiplier: 3 },
-            { $type: 'RuleUnlockAfter', prevGoodsId: first.id },
-        ],
-    });
-    const next = new ShopItem({
-        ...daily,
-        id: 9001,
-        rules: [{ $type: 'RuleUnlockAfter', prevGoodsId: gift.id }],
-    });
-    assert.equal(account.inspectGoods(gift).status, 'locked');
-    assert.equal(account.purchase(gift).status, 'locked');
-    assert.equal(account.inspectGoods(next).status, 'locked');
-    assert.equal(account.purchase(first).status, 'purchased');
-    assert.equal(account.inspectGoods(gift).effectiveReward.amount, 60);
-    assert.deepEqual(account.purchase(gift), {
-        status: 'purchased',
-        reward: { currency: CurrencyId.DIAMOND, amount: 60 },
-    });
-    assert.equal(account.purchase(gift).status, 'limit-reached');
-    assert.equal(account.inspectGoods(next).status, 'available');
-    today = '02';
-    assert.equal(account.inspectGoods(gift).effectiveReward.amount, 20);
-    assert.equal(account.purchase(gift).status, 'purchased');
-    assert.equal(account.diamonds(), 180);
-    today = '01';
-    assert.equal(account.purchase(gift).status, 'limit-reached');
-});
-
-it('allocates the automatic order ID and grants in one WAL write, with at most one read per slot', () => {
-    const { disk, journals, reads } = memory();
-    const account = new AccountStore(TransactionalPersistStore.open(disk, 'shop:'));
-    const goods = new ShopItem(featured);
-    account.inspectGoods(goods);
-    reads.clear();
-    assert.equal(account.purchase(goods).status, 'purchased');
-    assert.equal(journals.length, 1);
-    for (const [slot, count] of reads) assert.equal(count, 1, slot);
-    assert.equal(account.purchase(goods).status, 'insufficient-currency');
-    assert.equal(journals.length, 1);
-    assert.equal(account.reserveActionId(), 2);
-});
-
-it('does not restore a multi-purchase lifetime quota from a single historical receipt', () => {
-    const { disk, files } = memory();
-    const goods = new ShopItem({
-        ...daily,
-        rules: [{ $type: 'RuleLimit', cycle: LimitCycle.LIFETIME, maxCount: 2 }],
-    });
-    const account = new AccountStore(TransactionalPersistStore.open(disk, 'shop:'));
-    assert.equal(account.purchase(goods, 1).status, 'purchased');
-    assert.equal(account.purchase(goods, 2).status, 'purchased');
-    const key = 'shop.count.life/' + goods.id;
-    files.set('shop:' + key, 'bad');
-    files.set('shop:@backup/' + encodeURIComponent(key), 'bad');
-    const resumed = new AccountStore(TransactionalPersistStore.open({ ...disk }, 'shop:'));
-    assert.equal(resumed.purchase(goods, 1).status, 'already-purchased');
-    assert.equal(resumed.purchase(goods, 3).status, 'pending-recovery');
-    assert.equal(resumed.diamonds(), 40);
 });

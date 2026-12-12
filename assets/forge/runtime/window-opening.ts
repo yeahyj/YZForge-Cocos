@@ -17,6 +17,19 @@ import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
 import { beginTwoPhaseClose } from './window-closing';
 
+// 只在被覆盖时挂起。关闭页面也会唤醒这里的等待，使挂载流程能正常退出。
+function waitForResume<TNode extends RuntimeNode>(record: ActiveViewRecord<unknown, unknown, TNode>) {
+    return new Promise<void>((resolve) => {
+        const resume = () => {
+            record.resumeEntrance = undefined;
+            detach();
+            resolve();
+        };
+        const detach = record.businessScope.onDispose(resume);
+        record.resumeEntrance = resume;
+    });
+}
+
 async function openMeasured<TNode extends RuntimeNode, P, R>(
     stack: WindowStackState<TNode>,
     key: ViewKey<P, R>,
@@ -25,6 +38,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     requestedAtMs: number,
     owner: ScopeContract,
     timing?: TimingSample,
+    onEntered?: (instanceId: number) => void,
 ): Promise<OpenResult<R>> {
     if (stack.disposed) {
         return Object.freeze({
@@ -38,18 +52,17 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
 
     let registration = stack.descriptors.get(key.id);
     timing?.cache(registration ? 'warm' : 'cold');
-    const lazyBundle = registration ? null : stack.findBundleLoader(key.id);
+    const lazyBundle = registration ? null : stack.bundles.load(key.id);
     if (lazyBundle) {
-        const pending = stack.inFlightBundleLoads.get(lazyBundle.prefix);
-        if (pending) timing?.cache('joined');
+        if (lazyBundle.joined) timing?.cache('joined');
         try {
-            await (pending?.task ?? stack.startBundleLoad(lazyBundle.prefix, lazyBundle.loader));
+            await lazyBundle.task;
         } catch (error) {
             if (owner.disposed || stack.disposed) return Object.freeze({ status: 'cancelled' });
             stack.report(error);
             return Object.freeze({ status: 'failed', error });
         }
-        if (owner.disposed || stack.disposed) return Object.freeze({ status: 'cancelled' });
+        if (owner.disposed || stack.disposed || !lazyBundle.current()) return Object.freeze({ status: 'cancelled' });
         registration = stack.descriptors.get(key.id);
     }
     if (!registration) {
@@ -167,6 +180,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
 
     const record: ActiveViewRecord<P, R, TNode> = {
         instanceId,
+        params,
         generation,
         registration,
         descriptor,
@@ -224,6 +238,8 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
             record.timestamps.mountedAtMs = stack.opts.clock.deviceNowMs();
             stack.publishStack();
 
+            // onMount 或栈观察者可以同步打开下一页。
+            while (layerRecord.state === 'suspended' && !businessScope.disposed) await waitForResume(layerRecord);
             if (viewInstance.playEnterTransition && record.state === 'entering') {
                 const enterScope = businessScope.child('enter-transition');
                 try {
@@ -233,10 +249,12 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
                 }
             }
 
-            // Hand over interactive input ONLY if close wasn't already requested during mount/enter!
+            // 动画在挂起期间结束时，恢复后继续交付，不再播放第二次。
+            while (record.state === 'suspended' && !businessScope.disposed) await waitForResume(layerRecord);
             if (stack.markEntered(layerRecord)) {
                 timing?.stage('interactive');
                 timing?.end('ok');
+                if (!businessScope.disposed) onEntered?.(instanceId);
             }
         } catch (error) {
             stack.report(error);
@@ -262,6 +280,7 @@ export function openInternal<TNode extends RuntimeNode, P, R>(
     key: ViewKey<P, R>,
     params: P,
     options?: OpenOptions,
+    onEntered?: (instanceId: number) => void,
 ): Promise<OpenResult<R>> {
     if (stack.disposed)
         return Promise.resolve({
@@ -271,7 +290,7 @@ export function openInternal<TNode extends RuntimeNode, P, R>(
     if (options?.owner?.disposed) return Promise.resolve({ status: 'cancelled' });
     const request = stack.startRequest(key, options?.owner);
     const timing = stack.opts.telemetry?.begin('ui.open', key.id);
-    const task = openMeasured(stack, key, params, request.id, request.requestedAtMs, request.scope, timing);
+    const task = openMeasured(stack, key, params, request.id, request.requestedAtMs, request.scope, timing, onEntered);
     return Promise.race([request.cancelled, task])
         .finally(request.finish)
         .then((result) => {

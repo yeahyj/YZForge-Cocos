@@ -2,9 +2,26 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { resolve, relative, basename } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { decodeUuid } from './asset-metadata.mjs';
-import { FEATURE_BUNDLE_DOMAINS, walkFiles, readForgeProjectConfig } from './project-files.mjs';
+import { featureDomains, codeDirectories, layoutIssue, walkFiles, readForgeProjectConfig } from './project-files.mjs';
 
 const BUNDLE_CONFIG_NAME = /^config(?:\.[\w-]+)?\.json$/;
+
+// Creator 可省略空资源包。只有确认源目录为空时才放行，缺少源目录的独立产物验收仍按全量清单执行。
+async function hasResources(directory) {
+    let entries;
+    try {
+        entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+        if (error.code === 'ENOENT') return true;
+        throw error;
+    }
+    for (const entry of entries) {
+        if (entry.isDirectory()) {
+            if (await hasResources(resolve(directory, entry.name))) return true;
+        } else if (!entry.name.endsWith('.meta') && entry.name !== '.gitkeep') return true;
+    }
+    return false;
+}
 
 export const CHANNEL_BUDGET_PROFILES = Object.freeze({
     wechat: Object.freeze({
@@ -77,9 +94,20 @@ export async function auditBuildOutput(buildDir, options = {}) {
         return invalid('Build budgets must be nonnegative byte counts.');
     if (typeof buildDir !== 'string' || !buildDir.trim()) return invalid('Expected a build directory path.');
     const { layout } = await readForgeProjectConfig(root);
+    const issue = layoutIssue(layout);
+    if (issue) return invalid(issue);
+    const expectedResources = {};
+    for (const [path, name] of Object.entries(layout?.resourceBundles ?? {})) {
+        if (await hasResources(resolve(root, path))) expectedResources[path] = name;
+    }
     if (channel === 'android-apk' || channel === 'ios-app') {
         const { auditNativePackage } = await import('./native-package-audit.mjs');
-        return auditNativePackage(buildDir, { channel, budget, layout, root });
+        return auditNativePackage(buildDir, {
+            channel,
+            budget,
+            layout: { ...layout, resourceBundles: expectedResources },
+            root,
+        });
     }
     const entry = await stat(resolve(buildDir, 'game.js')).catch(() => null);
     if (!entry?.isFile() || !entry.size) return invalid('Missing mini game entry game.js.');
@@ -111,8 +139,9 @@ export async function auditBuildOutput(buildDir, options = {}) {
         throw err;
     }
 
-    for (const name of Object.values(layout?.resourceBundles ?? {})) {
+    for (const [directory, name] of Object.entries(layout?.resourceBundles ?? {})) {
         const path = subpackageRoots.find((entry) => bundleNames.get(entry) === name);
+        if (!path && !(directory in expectedResources)) continue;
         const files = path ? await readdir(resolve(buildDir, path)).catch(() => []) : [];
         const config = files.find((file) => BUNDLE_CONFIG_NAME.test(file));
         const resource =
@@ -210,7 +239,9 @@ export async function auditBuildOutput(buildDir, options = {}) {
     const features = layout?.features ?? {};
     const folders = layout?.features
         ? Object.keys(features).map((path) => resolve(root, path))
-        : Array.from(FEATURE_BUNDLE_DOMAINS, (domain) => resolve(root, 'assets/code', domain));
+        : Array.from(featureDomains(layout, await codeDirectories(root)), (domain) =>
+              resolve(root, 'assets/code', domain),
+          );
     const excluded = new Set(layout?.excludedUuids ?? []);
     for (const folder of folders) {
         const metas = await walkFiles(folder, '.ts.meta');

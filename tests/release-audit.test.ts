@@ -10,6 +10,39 @@ import { auditBuildOutput } from '../tools/forge/build-output-audit.mjs';
 const layout = { features: {}, resourceBundles: { 'assets/res/lobby': 'res-lobby' }, preloadBundles: ['main'] };
 const startup = JSON.stringify({ assets: { preloadBundles: ['main'] } });
 
+test('allows an omitted blank resource bundle only while its source contains no actual assets', async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'forge-empty-bundle-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const output = join(root, 'build');
+    const apk = join(root, 'starter.apk');
+    await mkdir(join(output, 'src'), { recursive: true });
+    await writeFile(join(root, 'forge.config.json'), JSON.stringify({ layout }));
+    await writeFile(join(output, 'game.js'), 'start()');
+    await writeFile(join(output, 'game.json'), '{}');
+    await writeFile(join(output, 'src/settings.json'), startup);
+    await writeFile(
+        apk,
+        zipSync({
+            'AndroidManifest.xml': strToU8('binary manifest fixture'),
+            'lib/arm64-v8a/libcocos.so': strToU8('native library fixture'),
+            'assets/src/settings.json': strToU8(startup),
+        }),
+    );
+    const mini = () => auditBuildOutput(output, { root });
+    const native = () => auditBuildOutput(apk, { root, channel: 'android-apk' });
+    assert.equal((await mini()).diagnostics[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
+    assert.equal((await native()).diagnostics[0].code, 'FORGE_NATIVE_BUNDLE_MISSING');
+    const folder = join(root, 'assets/res/lobby/prefabs');
+    await mkdir(folder, { recursive: true });
+    await writeFile(folder + '.meta', '{}');
+    await writeFile(join(folder, '.gitkeep'), '');
+    assert.deepEqual((await mini()).diagnostics, []);
+    assert.deepEqual((await native()).diagnostics, []);
+    await writeFile(join(folder, 'Panel.prefab'), '[]');
+    assert.equal((await mini()).diagnostics[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
+    assert.equal((await native()).diagnostics[0].code, 'FORGE_NATIVE_BUNDLE_MISSING');
+});
+
 test('checks mini game resources against the delivered manifest', async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'forge-mini-test-'));
     t.after(() => rm(root, { recursive: true, force: true }));
