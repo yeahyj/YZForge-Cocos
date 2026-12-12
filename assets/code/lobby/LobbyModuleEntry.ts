@@ -1,6 +1,7 @@
 import { _decorator, type Node } from 'cc';
 import { registerViews } from '@forge/runtime/cocos-views';
-import type { FeatureBundleInstaller, LobbyInstallContext } from '@code/shared/contracts/app-contract';
+import type { FeatureBundleInstaller } from '@forge/contracts';
+import type { LobbyInstallContext } from '@code/shared/contracts/app-contract';
 import { LOBBY_ENTRY_CLASS } from '@code/shared/contracts/lobby-contract';
 import { AccountStore } from './account/AccountStore';
 import { HomePage } from './home/LobbyHomePage';

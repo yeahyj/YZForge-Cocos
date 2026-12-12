@@ -8,7 +8,7 @@ import type {
 } from '../contracts';
 import { foregroundDeadline } from '../core/clock';
 import type { ChannelSdkSession } from './channel-sdk-session';
-import { beginVideo } from './sdk-scheduling';
+import { createOperationController } from './http';
 import { Scope } from '../core/scope';
 import { signal } from '../core/signals';
 
@@ -95,7 +95,6 @@ export class RewardedAdController implements Disposable {
         if (this.opts.privacy && !this.opts.privacy.consented) {
             return Promise.resolve({ status: 'unavailable', placement, reason: 'privacy-not-consented' });
         }
-        // Anti-double-click & anti-rapid-retrigger guard
         if (this.stateSig.peek() !== 'idle') {
             return Promise.resolve({ status: 'busy', placement, reason: `busy:${this.stateSig.peek()}` });
         }
@@ -109,108 +108,121 @@ export class RewardedAdController implements Disposable {
 
         const adScope = this.rootScope.child('ad:' + placement);
         return new Promise<RewardedAdOutcome>((resolve) => {
-            let ended = false;
-            let settled = false;
-            let shown = false;
-            let started = false;
-            let abort: (() => void | PromiseLike<void>) | void;
+            // preparing 允许权限或 UI 回调在拿到宿主句柄前取消。settling 已给出业务结果，仍等待宿主退出。
+            let phase: RewardedAdState | 'preparing' | 'aborting' = 'preparing';
+            let abort: (() => void | PromiseLike<void>) | void | 'registering' = 'registering';
             let releaseAudio: (() => void) | undefined;
             let detachOwner = () => {};
             let cancelDeadline = () => {};
+            const accepting = () => phase === 'preparing' || phase === 'loading' || phase === 'showing';
             const settle = (outcome: RewardedAdOutcome) => {
-                if (settled) return;
-                settled = true;
+                if (!accepting()) return;
+                phase = 'settling';
                 detachOwner();
+                cancelDeadline();
                 resolve(outcome);
             };
             const finish = () => {
-                if (ended) return;
-                ended = true;
-                cancelDeadline();
+                if (phase === 'idle') return;
+                phase = 'idle';
                 this.cancelActive = undefined;
-                releaseAudio?.();
-                adScope.dispose();
-                this.stateSig.set('idle');
+                try {
+                    releaseAudio?.();
+                } catch (error) {
+                    console.error('[Forge] Ad audio release failed', error);
+                } finally {
+                    try {
+                        adScope.dispose();
+                    } finally {
+                        this.stateSig.set('idle');
+                    }
+                }
             };
-            const abortLoading = (): boolean => {
-                if (!started) return true;
-                if (shown || !abort) return false;
+            const waitForDismissal = () => {
+                if (phase === 'idle') return;
+                try {
+                    void this.opts.driver.waitForDismissal(placement, adScope).then(finish, () => {});
+                } catch {
+                    // 无法确认是否已离开原生界面时，保留占用直到收到真实关闭事件或关闭会话。
+                }
+            };
+            const abortHost = () => {
+                // 同步回调可能在 loadAndShow 返回前关闭页面。拿到句柄后再中断尚未展示的广告。
+                if (abort === 'registering') return;
                 const cancel = abort;
                 abort = undefined;
+                if (!cancel) return waitForDismissal();
                 try {
                     const result = cancel();
-                    if (result !== undefined) {
-                        void Promise.resolve(result).then(
-                            () => {
-                                if (!shown) finish();
-                            },
-                            () => {},
-                        );
-                        return false;
-                    }
-                    return !shown;
+                    if (result === undefined) finish();
+                    else void Promise.resolve(result).then(finish, waitForDismissal);
                 } catch {
-                    return false;
+                    waitForDismissal();
                 }
             };
-            const timeout = (outcome: RewardedAdOutcome) => {
-                if (ended || settled) return;
-                settle(outcome);
-                this.stateSig.set('settling');
-                if (abortLoading()) {
-                    finish();
-                    return;
+            const mustAbort = () => phase === 'aborting' || this.disposed;
+            const cancel = (outcome: RewardedAdOutcome, revoke = false) => {
+                if (revoke && phase === 'settling') {
+                    phase = 'aborting';
+                    return abortHost();
                 }
-                void this.opts.driver.waitForDismissal(placement, adScope).then(finish, () => {});
+                if (!accepting()) return;
+                const previous = phase;
+                settle(outcome);
+                if (previous === 'loading' || revoke) phase = 'aborting';
+                try {
+                    this.stateSig.set('settling');
+                } finally {
+                    if (previous === 'preparing') finish();
+                    else if (mustAbort()) abortHost();
+                    else waitForDismissal();
+                }
             };
             this.cancelActive = () => {
                 settle({ status: 'failed', placement, reason: 'disposed' });
-                try {
-                    const result = abort?.();
-                    if (result) void Promise.resolve(result).catch(() => {});
-                    abort = undefined;
-                } finally {
-                    finish();
-                }
+                abortHost();
+                finish();
             };
             if (owner)
                 detachOwner = owner.onDispose(() => {
-                    timeout({ status: 'failed', placement, reason: 'owner-disposed' });
+                    cancel({ status: 'failed', placement, reason: 'owner-disposed' });
                 });
             try {
+                const privacy = this.opts.privacy;
+                privacy?.status.subscribe(() => {
+                    if (!privacy.consented) cancel({ status: 'failed', placement, reason: 'privacy-revoked' }, true);
+                }, adScope);
                 this.stateSig.set('loading');
-                if (ended) return;
+                if (!accepting()) return;
                 releaseAudio = this.opts.audio?.acquireSuspensionHold('rewarded-ad:' + placement, adScope);
-                if (ended) {
+                if (!accepting()) {
                     releaseAudio?.();
                     return;
                 }
                 cancelDeadline = foregroundDeadline(
                     this.opts.clock,
                     this.loadTimeoutMs,
-                    () => timeout({ status: 'timeout', placement, reason: 'load-timeout' }),
+                    () => cancel({ status: 'timeout', placement, reason: 'load-timeout' }),
                     adScope,
                 );
-                if (ended) return;
-                started = true;
+                if (!accepting()) return;
+                phase = 'loading';
                 abort = this.opts.driver.loadAndShow(placement, {
                     onShown: () => {
-                        if (ended || shown) return;
-                        shown = true;
+                        if (phase !== 'loading') return;
+                        phase = 'showing';
                         cancelDeadline();
-                        if (settled) return;
                         this.stateSig.set('showing');
-                        if (ended) return;
+                        if (!accepting()) return;
                         cancelDeadline = foregroundDeadline(
                             this.opts.clock,
                             this.showTimeoutMs,
-                            () => timeout({ status: 'timeout', placement, reason: 'show-timeout' }),
+                            () => cancel({ status: 'timeout', placement, reason: 'show-timeout' }),
                             adScope,
                         );
                     },
                     onClosed: (completed, count) => {
-                        if (ended) return;
-                        if (completed && !settled) this.lastCompletedAtMs = this.opts.clock.monotonicMs();
+                        if (completed && accepting()) this.lastCompletedAtMs = this.opts.clock.monotonicMs();
                         settle({
                             status: completed ? 'completed' : 'skipped',
                             placement,
@@ -219,15 +231,11 @@ export class RewardedAdController implements Disposable {
                         finish();
                     },
                     onError: (reason) => {
-                        if (ended) return;
                         settle({ status: 'failed', placement, reason });
                         finish();
                     },
                 });
-                if (this.disposed) {
-                    const result = abort?.();
-                    if (result) void Promise.resolve(result).catch(() => {});
-                } else if (!ended && settled && abortLoading()) finish();
+                if (mustAbort()) abortHost();
             } catch (err) {
                 settle({ status: 'failed', placement, reason: String(err) });
                 finish();
@@ -263,7 +271,7 @@ export function channelRewardedAds(
             isAvailable(placement) {
                 return (
                     sdk.operations.phase === 'ready' &&
-                    !sdk.videoBusy &&
+                    !sdk.fullscreen.busy &&
                     Boolean(sdk.adapter.rewardedVideo) &&
                     Boolean(
                         (Object.prototype.hasOwnProperty.call(sdk.config.sdk.ads, placement) &&
@@ -273,19 +281,20 @@ export function channelRewardedAds(
                 );
             },
             loadAndShow(placement, callbacks) {
-                const operation = beginVideo(sdk, (signal) =>
+                const controller = createOperationController();
+                const request = sdk.fullscreen.run('rewarded', controller.signal, (onShown) =>
                     sdk.adapter.rewardedVideo!(
                         Object.prototype.hasOwnProperty.call(sdk.config.sdk.ads, placement)
                             ? sdk.config.sdk.ads[placement]
                             : '',
-                        signal,
-                        callbacks.onShown,
+                        controller.signal,
+                        () => {
+                            if (onShown()) callbacks.onShown();
+                        },
                     ),
                 );
-                sdk.videoBusy = true;
-                sdk.banners.refresh();
                 const physical = sdk.calls
-                    .track(operation.request, 'rewarded-video')
+                    .track(request, 'rewarded-video')
                     .then(
                         (result) => {
                             if (result.status === 'unknown') callbacks.onError('Unconfirmed ad completion');
@@ -294,13 +303,12 @@ export function channelRewardedAds(
                         (error) => callbacks.onError(String(error)),
                     )
                     .finally(() => {
-                        sdk.videoBusy = false;
-                        presentation = undefined;
-                        sdk.banners.refresh();
+                        controller.dispose();
+                        if (presentation === physical) presentation = undefined;
                     });
                 presentation = physical;
                 return () => {
-                    operation.abort(new Error('Rewarded video dismissed'));
+                    controller.abort(new Error('Rewarded video dismissed'));
                     return physical;
                 };
             },

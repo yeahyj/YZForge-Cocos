@@ -134,7 +134,7 @@ export class GameSdk implements Disposable {
 
     /** 全屏广告或收银流程当前是否占用。 */
     get fullscreenBusy(): boolean {
-        return this.sdk.videoBusy;
+        return this.sdk.fullscreen.busy;
     }
 
     /** 初始化已登记的适配器，完成后才能使用需要就绪状态的渠道能力。 */
@@ -156,8 +156,13 @@ export class GameSdk implements Disposable {
             targetPlatform: sdk.config.platform,
             runtime: sdk.runtime,
             capabilities: sdk.capabilities,
-            simulated: !!sdk.simulation,
-            videoBusy: sdk.videoBusy,
+            simulated: !!sdk.adapter.simulation,
+            visible: sdk.visible,
+            privacy: sdk.privacy?.status.peek() ?? null,
+            fullscreen: sdk.fullscreen.inspect(),
+            rewarded: sdk.rewarded.state.peek(),
+            requests: sdk.calls.inspect(),
+            banners: sdk.banners.inspect(),
             lastRewardedCompletedAt: sdk.lastRewardedCompletedAt,
         });
     }
@@ -220,4 +225,9 @@ export {
 } from './channel-ads';
 export type { MiniGameSdkHost } from './minigame-host';
 export { createMiniGameSdkAdapter } from './minigame-adapter';
-export { createMockSdkAdapter, createPlatformSdkAdapter } from './sdk-platforms';
+export {
+    createMockSdkAdapter,
+    createPlatformSdkAdapter,
+    createSdkScenario,
+    type SdkScenarioCall,
+} from './sdk-platforms';

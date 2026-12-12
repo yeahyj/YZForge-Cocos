@@ -31,6 +31,9 @@ interface WalletTicket extends PlatformIapTransaction {
     readonly verified: boolean;
 }
 
+// 平台回调可能晚于另一轮补单。仅在原付款尚未返回时，按账本和订单记住已确认的票据。
+const cashierConfirmations = new WeakMap<object, Map<string, Set<string>>>();
+
 /** 单次调起收银台的结果。paid 携带票据进入验单，cancelled 表示退出，pending-external 表示仍要查询渠道。 */
 export type CashierInvokeResult =
     | { readonly status: 'paid'; readonly channelToken: string }
@@ -139,17 +142,10 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         const journal = this.opts.store.journal;
         journal.transaction(() => {
             const saved = journal.get(this.tickets);
-            if (
-                saved.some(
-                    (item) =>
-                        item.orderId === tx.orderId &&
-                        item.channelToken === tx.channelToken &&
-                        item.productId === tx.productId &&
-                        (item.verified || !verified),
-                )
-            )
-                return;
-            journal.set(this.tickets, [...saved.filter((item) => item.orderId !== tx.orderId), { ...tx, verified }]);
+            const same = (item: WalletTicket) => item.orderId === tx.orderId && item.channelToken === tx.channelToken;
+            const existing = saved.find(same);
+            if (existing && (existing.verified || !verified)) return;
+            journal.set(this.tickets, [...saved.filter((item) => !same(item)), { ...tx, verified }]);
         });
     }
 
@@ -176,7 +172,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             try {
                 this.checkProduct(orderId, productId);
             } catch (error) {
-                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')
+                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN')
                     return this.result(orderId, 'pending-recovery');
                 throw error;
             }
@@ -189,7 +185,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         const task = Promise.resolve()
             .then(work)
             .catch((error: unknown) => {
-                if (!(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')) throw error;
+                if (!(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN')) throw error;
                 this.opts.onRecoveryError?.(orderId, error);
                 return this.result(orderId, 'pending-recovery');
             })
@@ -203,11 +199,12 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         privacy?.assertConsented('iap.purchase');
         if (this.checkProduct(orderId, productId)) {
             const platform = await driver.queryUnfinishedTransactions().catch(() => []);
-            const tx = this.pendingTickets(platform).get(orderId);
+            const tx = this.pendingTickets(platform).get(orderId)?.values().next().value;
             if (tx) this.checkProduct(orderId, tx.productId);
             return this.settle(orderId, productId, tx?.channelToken);
         }
         let invoked = false;
+        let savedToken: string | undefined;
         let cashier: CashierInvokeResult;
         try {
             cashier = await driver.presentCashier(async (pay) => {
@@ -215,7 +212,28 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
                 if (this.checkProduct(orderId, productId)) return { status: 'pending-external' };
                 store.prepareOrder({ orderId, productId, channel, payload, nowMs: this.opts.nowMs?.() });
                 invoked = true;
-                return pay(orderId, productId);
+                let waiting = cashierConfirmations.get(store);
+                if (!waiting) {
+                    waiting = new Map();
+                    cashierConfirmations.set(store, waiting);
+                }
+                const confirmed = new Set<string>();
+                waiting.set(orderId, confirmed);
+                try {
+                    const result = await pay(orderId, productId);
+                    if (
+                        result.status === 'paid' &&
+                        typeof result.channelToken === 'string' &&
+                        result.channelToken &&
+                        !confirmed.has(result.channelToken)
+                    ) {
+                        this.saveTicket({ orderId, productId, channelToken: result.channelToken }, false);
+                        savedToken = result.channelToken;
+                    }
+                    return result;
+                } finally {
+                    waiting.delete(orderId);
+                }
             });
         } catch (error) {
             if (invoked) return this.result(orderId, 'pending-recovery');
@@ -223,19 +241,31 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             throw error;
         }
         if (cashier.status === 'cancelled') return this.result(orderId, 'cancelled');
-        if (cashier.status !== 'paid' || typeof cashier.channelToken !== 'string' || !cashier.channelToken)
+        if (
+            cashier.status !== 'paid' ||
+            !savedToken ||
+            cashier.channelToken !== savedToken ||
+            privacy?.consented === false
+        )
             return this.result(orderId, 'pending-recovery');
-        this.saveTicket({ orderId, productId, channelToken: cashier.channelToken }, false);
-        return this.settle(orderId, productId, cashier.channelToken);
+        return this.settle(orderId, productId, savedToken);
     }
 
     private pendingTickets(platform: readonly PlatformIapTransaction[]) {
-        const { store } = this.opts;
-        const byId = new Map<string, PlatformIapTransaction>();
-        for (const tx of platform) if (isTransaction(tx)) byId.set(tx.orderId, tx);
-        for (const tx of store.journal.get(this.tickets)) {
-            if (tx.verified || !byId.has(tx.orderId)) byId.set(tx.orderId, tx);
-        }
+        // 同单不同票据都要核实并确认。优先清理已经验单但确认失败的票据。
+        const byId = new Map<string, Map<string, PlatformIapTransaction>>();
+        const add = (tx: PlatformIapTransaction) => {
+            let tickets = byId.get(tx.orderId);
+            if (!tickets) {
+                tickets = new Map();
+                byId.set(tx.orderId, tickets);
+            }
+            if (!tickets.has(tx.channelToken)) tickets.set(tx.channelToken, tx);
+        };
+        const saved = this.opts.store.journal.get(this.tickets);
+        for (const tx of saved) if (tx.verified) add(tx);
+        for (const tx of platform) if (isTransaction(tx)) add(tx);
+        for (const tx of saved) if (!tx.verified) add(tx);
         return byId;
     }
 
@@ -245,6 +275,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             const { journal } = this.opts.store;
             try {
                 await this.opts.driver.finishTransaction(orderId, token);
+                cashierConfirmations.get(this.opts.store)?.get(orderId)?.add(token);
                 journal.transaction(() => {
                     const saved = journal.get(this.tickets);
                     const kept = saved.filter((item) => item.orderId !== orderId || item.channelToken !== token);
@@ -327,22 +358,23 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             report(channel, error);
             return [];
         });
-        const pending = new Map<string, { orderId: string; productId: string; channelToken?: string }>();
+        const tickets = this.pendingTickets(platform);
+        const pending: { orderId: string; productId: string; channelToken?: string }[] = [];
         for (const receipt of store.listPending())
-            if (receipt.channel === channel) pending.set(receipt.orderId, receipt);
-        for (const [id, tx] of this.pendingTickets(platform)) pending.set(id, tx);
-        let count = 0;
-        for (const tx of pending.values()) {
+            if (receipt.channel === channel && !tickets.has(receipt.orderId)) pending.push(receipt);
+        for (const group of tickets.values()) for (const tx of group.values()) pending.push(tx);
+        const resolved = new Set<string>();
+        for (const tx of pending) {
             if (this.inFlightByOrder.has(tx.orderId)) continue;
             try {
                 const result = await this.runOrder(tx.orderId, () =>
                     this.settle(tx.orderId, tx.productId, tx.channelToken),
                 );
-                if (result.status === 'committed' || result.status === 'cancelled') count++;
+                if (result.status === 'committed' || result.status === 'cancelled') resolved.add(tx.orderId);
             } catch (error) {
                 report(tx.orderId, error);
             }
         }
-        return count;
+        return resolved.size;
     }
 }

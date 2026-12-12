@@ -21,22 +21,6 @@ export function readCurrencyBalance(state: WalletLedgerState, currency: Currency
     return currency === CurrencyId.DIAMOND ? state.diamonds : state.gold;
 }
 
-/** 生成发放指定货币后的新钱包快照。 */
-export function creditCurrency(state: WalletLedgerState, currency: CurrencyId, amount: number): WalletLedgerState {
-    return currency === CurrencyId.DIAMOND
-        ? { ...state, diamonds: state.diamonds + amount }
-        : { ...state, gold: state.gold + amount };
-}
-
-/** 生成扣除指定货币后的新钱包快照；余额不足时返回 null。 */
-export function debitCurrency(state: WalletLedgerState, currency: CurrencyId, cost: number): WalletLedgerState | null {
-    const balance = readCurrencyBalance(state, currency);
-    if (balance < cost) return null;
-    return currency === CurrencyId.DIAMOND
-        ? { ...state, diamonds: state.diamonds - cost }
-        : { ...state, gold: state.gold - cost };
-}
-
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 function validWalletState(raw: unknown): raw is WalletLedgerState {
@@ -150,7 +134,7 @@ export class WalletLedger {
                 } catch (error) {
                     if (
                         error instanceof ForgeError &&
-                        (error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS' ||
+                        (error.code === 'FORGE_RECEIPT_UNCERTAIN' ||
                             error.code === 'FORGE_STORAGE_CORRUPT' ||
                             error.code === 'FORGE_STORAGE_INCOMPATIBLE')
                     ) {
@@ -168,7 +152,7 @@ export class WalletLedger {
         });
     }
 
-    /** 按局号发放非零奖励，重复发放返回 false。旧归档存在歧义时抛错。 */
+    /** 按局号发放非零奖励，重复发放返回 false。收据损坏时抛错。 */
     settleBattleReward(runId: number, earnedGold: number): boolean {
         if (earnedGold === 0) return false;
         const outcome = this.journal.commitReceipt(this.receipts, battleOrder(runId, earnedGold));
@@ -218,7 +202,7 @@ export class WalletLedger {
                 );
                 return 'already-credited';
             }
-            const outcome = this.receipts.reconcileLegacyOrder(battleOrder(reward.runId, reward.earnedGold), evidence);
+            const outcome = this.receipts.reconcileOrder(battleOrder(reward.runId, reward.earnedGold), evidence);
             const remaining = pending.filter((row) => row.runId !== reward.runId);
             if (remaining.length) this.journal.set(pendingBattles, remaining);
             else this.journal.remove(pendingBattles);

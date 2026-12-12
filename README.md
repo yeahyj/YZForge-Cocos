@@ -1,6 +1,13 @@
 # YZForge-Cocos (Forge Next + Luban Starter Template)
 
-基于 **Cocos Creator 3.8.8**、**Forge Next** 与 **Luban 5.1.0** 提纯的零包袱标准新项目脚手架。
+通用游戏框架基于 **Cocos Creator 3.8.8** 和 **Luban 5.1.0**。框架能力位于 `assets/forge/`，果园、商店、钱包及弹窗是可替换的接入示例。
+
+- [从新项目开始](docs/development.md) 包括 20 个常用入口、AI 定位代码、切片生成、实时面板与点击回放。
+- [视图绑定与动效](docs/view-bindings.md) 和 [玩法套件](docs/optional-kits.md) 介绍按需使用的能力。
+- [存档 v2](docs/save-v2.md) 和 [渠道接入与测试](docs/channel-testing.md) 说明故障处理和验证边界。
+- [示例项目指南](docs/sample-game.md) 说明如何只改表新增关卡、配置商品与核对结算。
+
+示例从 `yzforge:v2:` 开始新档，旧档不迁移。已有项目接入前应先确定自己的存档命名空间。
 
 ## 找到要改的代码
 
@@ -8,8 +15,12 @@
 
 ```bash
 npm run --silent forge -- --help
+npm run --silent forge -- doctor
+npm run --silent forge -- new popup lobby.settings --dry-run
+npm run --silent forge -- impact AccountStore
+npm run --silent forge -- test lobby.shop --dry-run
 npm run --silent forge -- explain
-npm run --silent forge -- explain lobby.shop-popup
+npm run --silent forge -- explain lobby.shop-popup --context
 npm run --silent forge -- table
 npm run --silent forge -- table --name TbShopItems --key 1002
 ```
@@ -45,14 +56,14 @@ this.bindClick(card.btnAction, () => {
 ```text
 assets/
 ├── boot/                         # 启动壳 (Bootstrap.scene + GameRoot.ts, 首屏零业务战斗代码加载)
-├── forge/                        # 框架底座 (@forge/core 零引擎内核 + @forge/runtime 宿主桥与 Luban 加载器 + @forge/kits/simulation)
+├── forge/                        # 框架底座 (@forge/core 零引擎内核 + @forge/runtime 宿主桥与 Luban 加载器 + 可选的 @forge/kits/*)
 ├── code/
 │   ├── shared/contracts/         # 跨包轻量契约 + Luban 生成的零引擎强类型表定义 (cfg/schema.ts)
 │   ├── shared/wallet/            # 主包游戏钱包，大厅兑换与战斗结算共用一本账
 │   ├── lobby/                    # [code-lobby 分包] 主城示范切片 (AccountStore + LobbyHomePage + LobbyShopPopup)
 │   └── battle/                   # [code-battle 分包] 玩法示范切片 (OrchardSimSession + BattleStagePage)
 └── res/
-    ├── lobby/                    # [res-lobby 分包] 主城与商店 Prefab + Luban 导出的主城 JSON 配置 (shop-items.json)
+    ├── lobby/                    # [res-lobby 分包] 主城与商店 Prefab + Luban 导出的主城 JSON 配置 (shop-items.json、stages.json)
     └── battle/                   # [res-battle 分包] 玩法关卡 Prefab + Luban 导出的战斗 JSON 配置 (crops.json)
 config-tables/                    # 策划编辑的游戏配置表（shop_items.xlsx、crops.xlsx）
 project-settings/                 # Luban 导表配置、构建设置与发布配置
@@ -139,19 +150,19 @@ npm run forge -- table --name TbShopItems --key 1002 --set sort --value 25
 
 ### 接入约束
 
-- 每个 `PersistKey` 的 ID 与版本唯一确定一种数据结构。不要复用账本 ID 或 `receipt/`、`receipt.` 前缀。账本 JSON 快照只读，`applyState` 必须返回新的状态对象。事务成功后才通知观察者。
+- 每个 `PersistKey` 的 ID 与版本唯一确定一种数据结构。不要复用账本 ID 或 `receipt/` 前缀。账本 JSON 快照只读，`applyState` 必须返回新的状态对象。事务成功后才通知观察者。
 - 写前日志使用 v2。损坏或不兼容的待重放日志会保留现场并阻止打开，当前版本不执行旧日志迁移。缺少持久化能力时启动失败。支付恢复只读取带账本与收款人归属的票据。
 - `GameSdk` 使用命名参数。虚拟列表在视口变化时复用已测量的行高。若行高函数依赖外部宽度，宽度改变后重新调用 `setItems`。
 
 ### 结算与渠道接入
 
-`GameRoot.initialBattleStage` 默认为 0，启动大厅。设置为正数后直接进入对应关卡，启动层分配局号并持有 `WalletLedger`。大厅与战斗共用 `account.wallet`。通过 `wallet.settleBattle(reward)` 按局号结算，只有 `credited` 显示新增金币。旧单待核对时会保存局号、果实数和原始奖励，玩家可以返回大厅。重启后用 `wallet.listPendingBattles()` 查原局，有独立到账明细后调用 `wallet.reconcileBattleReward({ledgerId, orderId, delivery})`。收据、余额与待核对记录在同一事务内更新。
+`GameRoot.initialBattleStage` 默认为 0，启动大厅。设置为正数后直接进入对应关卡，启动层分配局号并持有 `WalletLedger`。大厅与战斗共用 `account.wallet`。通过 `wallet.settleBattle(reward)` 按局号结算，只有 `credited` 显示新增金币。收据损坏待核对时会保存局号、果实数和原始奖励，玩家可以返回大厅。重启后用 `wallet.listPendingBattles()` 查原局，有独立到账明细后调用 `wallet.reconcileBattleReward({ledgerId, orderId, delivery})`。收据、余额与待核对记录在同一事务内更新。
 
-首购双倍从升级后的首次成功兑换起计算。某一商品资格主备槽同时损坏时，只暂停该商品的新兑换。重试一笔带首购规则凭据的已到账订单可修复该商品资格。升级前的旧单沿用原单实发金额，保留升级后的首购机会。每日补给核对完成后，同一会话内的按钮与红点随该订单更新。
+首购奖励倍率由商品规则决定。某一商品资格主备槽同时损坏时，只暂停该商品的新兑换。重试一笔带首购规则凭据的已到账订单可修复该商品资格。每日补给核对完成后，同一会话内的按钮与红点随该订单更新。
 
-Web 使用同源共享存储时，先 `await acquireWebStorageWriter(localStorage, 'yzforge:', scope)`，再用返回的后端打开普通存档与事务账本。同一后端和前缀下，普通偏好的帧末写入与账本事务共用日志顺序，已提交但尚待重放的值可以直接读取。持锁会话退出并刷盘后，其他标签页重新进入即可接管。缺少 Web Locks 或已有持有者时，启动会显示原因。
+Web 使用同源共享存储时，先 `await acquireWebStorageWriter(localStorage, 'yzforge:v2:', scope)`，再用返回的后端打开普通存档与事务账本。同一后端和前缀下，普通偏好的帧末写入与账本事务共用日志顺序，已提交但尚待重放的值可以直接读取。持锁会话退出并刷盘后，其他标签页重新进入即可接管。缺少 Web Locks 或已有持有者时，启动会显示原因。
 
-旧归档键发生歧义会抛出 `FORGE_RECEIPT_LEGACY_AMBIGUOUS`。支付恢复将这笔订单保留为 `pending-recovery`。核对独立的到账明细后，调用 `ledger.reconcileLegacyOrder(input, {ledgerId, orderId, delivery})`。`already-granted` 补记幂等凭据，`not-granted` 将具备发放资格的奖励与凭据一次提交。缺少到账明细时继续保留票据。
+收据损坏且无法恢复时会抛出 `FORGE_RECEIPT_UNCERTAIN`。支付恢复将这笔订单保留为 `pending-recovery`。核对独立的到账明细后，调用 `ledger.reconcileOrder(input, {ledgerId, orderId, delivery})`。`already-granted` 补记幂等凭据，`not-granted` 将具备发放资格的奖励与凭据一次提交。缺少到账明细时继续保留票据。
 
 新建渠道会话可用 `new GameSdk({config, runtime, owner, adapter, clock})`，另可传入 `audio`、`integrations` 和 `privacy`。
 

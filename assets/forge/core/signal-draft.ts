@@ -20,6 +20,11 @@ export function hasDraftWrites(): boolean {
     return !!draft?.size;
 }
 
+/** 事务草稿（包括尚未写信号的阶段）在普通读取时可见，刷新已提交版本时隐藏。 */
+export function isDraftVisible(): boolean {
+    return draft !== undefined;
+}
+
 /** 临时从已提交信号视图中读取，用于维护对外可见的版本关系。 */
 export function withCommittedSignals<T>(read: () => T): T {
     const previous = draft;

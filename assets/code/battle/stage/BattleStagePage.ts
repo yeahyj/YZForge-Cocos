@@ -121,23 +121,17 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         this.glowOpacity = this.nodeRipeGlow.getComponent(UIOpacity);
 
         // 高频进度只触碰进度条，百分比标签、果篮和树形态各自按变化刷新。
-        effect(() => {
-            this.progressGrowth.progress = vm.progressRatio();
-        }, session.scope);
-        effect(() => {
-            this.lblProgress.string = vm.progressCaption();
-        }, session.scope);
-        effect(() => {
-            this.lblBasket.string = vm.basketCountText();
-            this.lblEstGold.string = vm.estimatedGoldText();
-        }, session.scope);
+        this.bindProgress(this.progressGrowth, vm.progressRatio);
+        this.bindText(this.lblProgress, vm.progressCaption);
+        this.bindText(this.lblBasket, vm.basketCountText);
+        this.bindText(this.lblEstGold, vm.estimatedGoldText);
+        this.bindText(this.lblStatus, vm.statusText);
+        this.bindText(this.lblHarvest, vm.harvestButtonCaption);
+        this.bindEnabled(this.btnHarvest, vm.canHarvest);
 
         effect(() => {
             const ripe = vm.canHarvest();
             this.isRipeNow = ripe;
-            this.lblStatus.string = vm.statusText();
-            this.lblHarvest.string = vm.harvestButtonCaption();
-            this.btnHarvest.interactable = ripe;
             if (harvestOpacity) harvestOpacity.opacity = ripe ? 255 : 168;
             if (!ripe) {
                 if (this.glowOpacity) this.glowOpacity.opacity = 0;
@@ -194,7 +188,12 @@ export const StagePage = definePage({
     key: BattleStagePageKey,
     prefab: BattleAssets.stagePrefab,
     component: BattleStagePage,
-    tests: ['tests/starter-slices.test.ts', 'tests/slice-reactivity.test.ts', 'tools/forge/preview-smoke.mjs'],
+    tests: [
+        'tests/starter-slices.test.ts',
+        'tests/slice-reactivity.test.ts',
+        'tests/sample-game.test.ts',
+        'tools/forge/preview-smoke.mjs',
+    ],
     cache: 'none',
     tables: { cropsTable: [BattleAssets.cropsTable, TbCrops] },
     prepare({ clock, assets, toasts, settleBattle }: BattleInstallContext<Node>, _params, tables) {

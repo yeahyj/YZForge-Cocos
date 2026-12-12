@@ -124,7 +124,7 @@ export function definePopup<C extends ViewContext, P, R, T extends TableMap, V e
 /** 在分包上下文注册一组页面和弹窗。注册随 ctx.scope 清理，中途失败会撤销本次已注册的视图。 */
 export function registerViews<C extends ViewContext>(
     ctx: C,
-    views: readonly { register(context: C): { dispose(): void } }[],
+    views: readonly { register: (context: NoInfer<C>) => { dispose(): void } }[],
 ): void {
     const registrations = ctx.scope.child('view-registrations');
     try {

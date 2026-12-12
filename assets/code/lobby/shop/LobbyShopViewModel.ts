@@ -110,6 +110,12 @@ export class LobbyShopViewModel {
                 return { ok: false, toast: '这笔兑换已到账' };
             case 'pending-recovery':
                 return { ok: false, toast: '这笔记录的到账状态待核对' };
+            case 'cancelled':
+                return { ok: false, toast: '这笔兑换已取消' };
+            case 'invalid-offer':
+                return { ok: false, toast: '该商品暂不可用' };
+            case 'balance-full':
+                return { ok: false, toast: '奖励超出余额上限' };
             case 'locked': {
                 const prevTitle = this.shopTable.get(res.requiredGoodsId)?.title ?? `商品 #${res.requiredGoodsId}`;
                 return { ok: false, toast: `请先兑换「${prevTitle}」后再解锁` };
@@ -169,7 +175,12 @@ export class LobbyShopViewModel {
         let actionTone: ShopButtonTone;
         let interactable: boolean;
 
-        if (info.status === 'pending-recovery') {
+        if (info.status === 'invalid-offer' || info.status === 'balance-full') {
+            actionLabel = info.status === 'invalid-offer' ? '暂不可用' : '余额已满';
+            hintText = info.status === 'invalid-offer' ? `商品 #${item.id} 的报价无效` : '奖励超出余额上限';
+            actionTone = 'disabled';
+            interactable = false;
+        } else if (info.status === 'pending-recovery') {
             actionLabel = '查询到账状态';
             actionTone = 'disabled';
             interactable = isFree;

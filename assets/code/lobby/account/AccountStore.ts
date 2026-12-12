@@ -1,62 +1,42 @@
-import type { PersistKey, ReadonlySignal, ReceiptRecord, Signal } from '@forge/contracts';
+import type { PersistKey, ReadonlySignal, ReceiptDeliveryEvidence, ReceiptRecord, Signal } from '@forge/contracts';
 import { ForgeError, TransactionalPersistStore, computed, forgeInvariant, signal, untracked } from '@forge/core';
-import { WalletLedger, creditCurrency, debitCurrency, readCurrencyBalance } from '@code/shared/wallet/WalletLedger';
+import { WalletLedger } from '@code/shared/wallet/WalletLedger';
 import {
     CurrencyId,
     LimitCycle,
     PayCurrency,
     PayFree,
-    RuleFirstBonus,
-    RuleLimit,
-    RuleUnlockAfter,
     type ShopItem,
     type TbShopItems,
 } from '@code/shared/contracts/cfg/schema';
+import {
+    evaluatePurchase,
+    rulesFor,
+    settleQuote,
+    type CountState,
+    type GoodsInspection,
+    type PurchaseOutcome,
+    type ShopOrderQuote,
+} from './ShopPurchase.ts';
 
-/** 持久化在订单收据中的货币数量快照。 */
-export interface CurrencyAmountSnapshot {
-    readonly currency: CurrencyId;
-    readonly amount: number;
-}
+export type { CurrencyAmountSnapshot, GoodsInspection, PurchaseOutcome, ShopOrderQuote } from './ShopPurchase';
 
-/** 保存在付费订单收据中的原始报价，重试同一订单时沿用该报价。 */
-export interface ShopOrderQuote {
-    readonly payment: CurrencyAmountSnapshot;
-    readonly reward: CurrencyAmountSnapshot;
-    readonly firstBonusApplied?: boolean;
-}
-
-/** 商品当前的可购资格与展示元数据（完全由配表规则与持久化记录派生）。 */
-export interface GoodsInspection {
-    readonly status: 'available' | 'insufficient-currency' | 'locked' | 'sold-out' | 'pending-recovery';
-    readonly effectiveReward: CurrencyAmountSnapshot;
-    readonly bonusMultiplier: number;
-    readonly isFirstBonusActive: boolean;
-    readonly limit: { readonly cycle: LimitCycle; readonly used: number; readonly max: number } | null;
-    readonly lockedByGoodsId: number | null;
-    readonly missingCurrency: { readonly currency: CurrencyId; readonly shortfall: number } | null;
-}
-
-/** 商店领取或购买的原子执行结果。 */
-export type PurchaseOutcome =
-    | { readonly status: 'purchased' | 'already-purchased'; readonly reward: CurrencyAmountSnapshot }
-    | { readonly status: 'insufficient-currency'; readonly currency: CurrencyId; readonly shortfall: number }
-    | { readonly status: 'locked'; readonly requiredGoodsId: number }
-    | { readonly status: 'limit-reached'; readonly cycle: LimitCycle }
-    | { readonly status: 'pending-recovery' };
-
-type CountState = number | 'pending-recovery';
+// 首次免费领取的收据损坏时，跨日保留核对入口，防止另一天再次按首购报价。
+type LifeRecord = number | { readonly pendingDay: string };
+type LifeState = LifeRecord | 'pending-recovery';
 type DailyCountRecord = { readonly day: string; readonly count: number };
 type DailyCountState = DailyCountRecord | 'pending-recovery';
 
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-function lifetimeCountKey(goodsId: number): PersistKey<number> {
+function lifetimeCountKey(goodsId: number): PersistKey<LifeRecord> {
     return {
         id: 'shop.count.life/' + goodsId,
         version: 1,
         defaultValue: () => 0,
-        validate: isNonNegInt,
+        validate: (v): v is LifeRecord =>
+            isNonNegInt(v) ||
+            (v != null && typeof v === 'object' && 'pendingDay' in v && typeof v.pendingDay === 'string'),
     };
 }
 
@@ -73,24 +53,14 @@ function dailyCountKey(goodsId: number): PersistKey<DailyCountRecord> {
     };
 }
 
-function findLimitRule(goods: ShopItem): RuleLimit | undefined {
-    return goods.rules.find((r): r is RuleLimit => r instanceof RuleLimit);
+function todayCount(record: DailyCountState, today: string, claimed: CountState): CountState {
+    if (record === 'pending-recovery' || claimed === 'pending-recovery') return 'pending-recovery';
+    return Math.max(record.day === today ? record.count : 0, claimed);
 }
 
-function findFirstBonusRule(goods: ShopItem): RuleFirstBonus | undefined {
-    return goods.rules.find((r): r is RuleFirstBonus => r instanceof RuleFirstBonus);
-}
-
-function findUnlockRule(goods: ShopItem): RuleUnlockAfter | undefined {
-    return goods.rules.find((r): r is RuleUnlockAfter => r instanceof RuleUnlockAfter);
-}
-
-function isDailySingleFree(goods: ShopItem, limit: RuleLimit | undefined): boolean {
-    return goods.payment instanceof PayFree && limit?.cycle === LimitCycle.DAILY && limit.maxCount === 1;
-}
-
-function firstMultiplier(rule: RuleFirstBonus | undefined, lifeCount: number): number {
-    return rule && lifeCount === 0 && rule.multiplier > 1 ? rule.multiplier : 1;
+function dailyClaimCount(receipt: ReceiptRecord | undefined): CountState {
+    if (!receipt) return 0;
+    return receipt.status === 'committed' ? 1 : 'pending-recovery';
 }
 
 /** 为每日单次免费商品生成确定性收据订单号，供测试与核单对齐。 */
@@ -111,12 +81,12 @@ export class AccountStore {
     /** 可订阅的钻石余额。 */
     readonly diamonds: ReadonlySignal<number>;
 
-    private static readonly lifeStore = new WeakMap<TransactionalPersistStore, Map<number, Signal<CountState>>>();
+    private static readonly lifeStore = new WeakMap<TransactionalPersistStore, Map<number, Signal<LifeState>>>();
     private static readonly dailyStore = new WeakMap<TransactionalPersistStore, Map<number, Signal<DailyCountState>>>();
 
-    private readonly lifeSignals: Map<number, Signal<CountState>>;
+    private readonly lifeSignals: Map<number, Signal<LifeState>>;
     private readonly dailySignals: Map<number, Signal<DailyCountState>>;
-    private readonly freeReceiptCache = new Map<string, ReadonlySignal<boolean | 'pending-recovery'>>();
+    private readonly freeReceiptCache = new Map<number, { orderId: string; count: ReadonlySignal<CountState> }>();
 
     /** 传入钱包或事务存档。currentDayKey 决定每日限购与每日补给的重置日期。 */
     constructor(
@@ -143,7 +113,7 @@ export class AccountStore {
         return this.wallet.settleBattleReward(runId, earnedGold);
     }
 
-    private readLifeRaw(goodsId: number): CountState {
+    private readLifeRaw(goodsId: number): LifeState {
         const res = this.wallet.journal.read(lifetimeCountKey(goodsId));
         return 'value' in res ? res.value : 'pending-recovery';
     }
@@ -153,7 +123,7 @@ export class AccountStore {
         return 'value' in res ? res.value : 'pending-recovery';
     }
 
-    private lifeSignal(goodsId: number): Signal<CountState> {
+    private lifeSignal(goodsId: number): Signal<LifeState> {
         let sig = this.lifeSignals.get(goodsId);
         if (!sig) {
             sig = signal(untracked(() => this.readLifeRaw(goodsId)));
@@ -165,118 +135,83 @@ export class AccountStore {
     private dailySignal(goodsId: number): Signal<DailyCountState> {
         let sig = this.dailySignals.get(goodsId);
         if (!sig) {
-            sig = signal(untracked(() => this.readDailyRaw(goodsId)));
+            sig = signal(
+                untracked(() => this.readDailyRaw(goodsId)),
+                {
+                    equals: (a, b) =>
+                        a === b ||
+                        (a !== 'pending-recovery' &&
+                            b !== 'pending-recovery' &&
+                            a.day === b.day &&
+                            a.count === b.count),
+                },
+            );
             this.dailySignals.set(goodsId, sig);
         }
         return sig;
     }
 
-    private readDailyFreeReceipt(orderId: string): boolean | 'pending-recovery' {
+    private readDailyFreeReceipt(orderId: string): CountState {
         try {
-            const receipt = this.wallet.receipts.observeReceipt(orderId);
-            if (!receipt) return false;
-            return receipt.status === 'committed' ? true : 'pending-recovery';
+            return dailyClaimCount(this.wallet.receipts.observeReceipt(orderId));
         } catch (error) {
-            if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS') {
+            if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN') {
                 return 'pending-recovery';
             }
             throw error;
         }
     }
 
-    private observeDailyFreeClaimed(goodsId: number, dayKey: string): boolean | 'pending-recovery' {
+    private observeDailyFreeClaimed(goodsId: number, dayKey: string): CountState {
         const orderId = dailyFreeOrderId(goodsId, dayKey);
-        let sig = this.freeReceiptCache.get(orderId);
-        if (!sig) {
-            sig = computed(() => this.readDailyFreeReceipt(orderId));
-            this.freeReceiptCache.set(orderId, sig);
+        let entry = this.freeReceiptCache.get(goodsId);
+        if (entry?.orderId !== orderId) {
+            entry = { orderId, count: computed(() => this.readDailyFreeReceipt(orderId)) };
+            this.freeReceiptCache.set(goodsId, entry);
         }
-        return sig();
+        return entry.count();
     }
 
-    private balanceOf(currency: CurrencyId): number {
-        return currency === CurrencyId.DIAMOND ? this.diamonds() : this.gold();
+    private lifeCount(goodsId: number, state: LifeState): CountState {
+        if (typeof state !== 'object') return state;
+        return this.readDailyFreeReceipt(dailyFreeOrderId(goodsId, state.pendingDay)) || 'pending-recovery';
     }
 
-    /** 响应式评估单个商品的当前资格、实发奖励与限购进度。 */
+    private setLife(goodsId: number, life: LifeRecord): void {
+        const marker = this.lifeSignal(goodsId);
+        this.wallet.journal.set(lifetimeCountKey(goodsId), life);
+        marker.set(life);
+    }
+
+    private setDaily(goodsId: number, day: string, count: number): void {
+        const marker = this.dailySignal(goodsId);
+        const record = { day, count };
+        this.wallet.journal.set(dailyCountKey(goodsId), record);
+        marker.set(record);
+    }
+
+    /** 同时观察付款能力和奖励币种的可用容量。 */
     inspectGoods(goods: ShopItem): GoodsInspection {
-        const today = this.currentDayKey();
-        const limitRule = findLimitRule(goods);
-        const bonusRule = findFirstBonusRule(goods);
-        const unlockRule = findUnlockRule(goods);
-        const baseReward: CurrencyAmountSnapshot = { currency: goods.reward.currency, amount: goods.reward.amount };
-        const build = (
-            status: GoodsInspection['status'],
-            overrides: Partial<Omit<GoodsInspection, 'status'>> = {},
-        ): GoodsInspection => ({
-            status,
-            effectiveReward: overrides.effectiveReward ?? baseReward,
-            bonusMultiplier: overrides.bonusMultiplier ?? 1,
-            isFirstBonusActive: overrides.isFirstBonusActive ?? false,
-            limit: overrides.limit ?? null,
-            lockedByGoodsId: overrides.lockedByGoodsId ?? null,
-            missingCurrency: overrides.missingCurrency ?? null,
+        const rules = rulesFor(goods);
+        let daily: CountState = 0;
+        if (rules.limit?.cycle === LimitCycle.DAILY) {
+            const day = this.currentDayKey();
+            const claimed = goods.payment instanceof PayFree ? this.observeDailyFreeClaimed(goods.id, day) : 0;
+            daily = todayCount(this.dailySignal(goods.id)(), day, claimed);
+        }
+        const previousId = rules.unlock?.prevGoodsId;
+        const payment = goods.payment instanceof PayCurrency ? goods.payment.currency : undefined;
+        const reward = goods.reward.currency;
+        const { inspection } = evaluatePurchase(goods, rules, {
+            life: this.lifeCount(goods.id, this.lifeSignal(goods.id)()),
+            previous: previousId === undefined ? undefined : this.lifeCount(previousId, this.lifeSignal(previousId)()),
+            daily,
+            wallet: {
+                gold: payment === CurrencyId.GOLD || reward === CurrencyId.GOLD ? this.gold() : 0,
+                diamonds: payment === CurrencyId.DIAMOND || reward === CurrencyId.DIAMOND ? this.diamonds() : 0,
+            },
         });
-
-        const emptyLimit = limitRule ? { cycle: limitRule.cycle, used: 0, max: limitRule.maxCount } : null;
-
-        // 前置商品解锁检查
-        let lockedByGoodsId: number | null = null;
-        if (unlockRule) {
-            const prevCount = this.lifeSignal(unlockRule.prevGoodsId)();
-            if (prevCount === 'pending-recovery') {
-                return build('pending-recovery', { limit: emptyLimit, lockedByGoodsId: unlockRule.prevGoodsId });
-            }
-            if (prevCount < 1) lockedByGoodsId = unlockRule.prevGoodsId;
-        }
-
-        // 所有商品都可能成为其他商品的前置条件。
-        const lifeCount = this.lifeSignal(goods.id)();
-        if (lifeCount === 'pending-recovery') {
-            return build('pending-recovery', { limit: emptyLimit, lockedByGoodsId });
-        }
-
-        // 每日单次免费商品以当日收据为准，保留其余规则。
-        let limit: GoodsInspection['limit'] = null;
-        if (limitRule?.cycle === LimitCycle.LIFETIME) {
-            limit = { cycle: LimitCycle.LIFETIME, used: lifeCount, max: limitRule.maxCount };
-        } else if (isDailySingleFree(goods, limitRule)) {
-            const claimed = this.observeDailyFreeClaimed(goods.id, today);
-            if (claimed === 'pending-recovery')
-                return build('pending-recovery', { limit: emptyLimit, lockedByGoodsId });
-            limit = { cycle: LimitCycle.DAILY, used: claimed ? 1 : 0, max: 1 };
-        } else if (limitRule?.cycle === LimitCycle.DAILY) {
-            const dailyState = this.dailySignal(goods.id)();
-            if (dailyState === 'pending-recovery') {
-                return build('pending-recovery', { limit: emptyLimit, lockedByGoodsId });
-            }
-            limit = {
-                cycle: LimitCycle.DAILY,
-                used: dailyState.day === today ? dailyState.count : 0,
-                max: limitRule.maxCount,
-            };
-        }
-
-        const bonusMultiplier = firstMultiplier(bonusRule, lifeCount);
-        const effectiveReward: CurrencyAmountSnapshot = {
-            currency: goods.reward.currency,
-            amount: goods.reward.amount * bonusMultiplier,
-        };
-        const common = { effectiveReward, bonusMultiplier, isFirstBonusActive: bonusMultiplier > 1, limit };
-
-        // 优先级：未解锁 → 已售罄 → 余额不足 → 可购
-        if (lockedByGoodsId !== null) return build('locked', { ...common, lockedByGoodsId });
-        if (limit && limit.used >= limit.max) return build('sold-out', common);
-        if (goods.payment instanceof PayCurrency) {
-            const balance = this.balanceOf(goods.payment.currency);
-            if (balance < goods.payment.amount) {
-                return build('insufficient-currency', {
-                    ...common,
-                    missingCurrency: { currency: goods.payment.currency, shortfall: goods.payment.amount - balance },
-                });
-            }
-        }
-        return build('available', common);
+        return inspection;
     }
 
     /** 检查商品表中是否存在当前可领取的免费商品，用于数据驱动大厅红点。 */
@@ -286,30 +221,83 @@ export class AccountStore {
             .some((goods) => goods.payment instanceof PayFree && this.inspectGoods(goods).status === 'available');
     }
 
+    /** 用原始免费报价与独立到账证据核对指定日期的固定订单。补发、修复标记和通知在同一事务完成。 */
+    reconcileDailyFree(
+        goodsId: number,
+        day: string,
+        quote: ShopOrderQuote,
+        evidence: ReceiptDeliveryEvidence,
+    ): PurchaseOutcome {
+        const { receipts, journal } = this.wallet;
+        const orderId = dailyFreeOrderId(goodsId, day);
+        forgeInvariant(quote.payment.amount === 0, 'SHOP_PRICE_INVALID', 'A free claim cannot debit the wallet');
+        return journal.transaction(() => {
+            const life = this.readLifeRaw(goodsId);
+            const daily = this.readDailyRaw(goodsId);
+            if (
+                life === 'pending-recovery' ||
+                daily === 'pending-recovery' ||
+                (typeof life === 'object' && life.pendingDay !== day)
+            ) {
+                return { status: 'pending-recovery' };
+            }
+            const count = typeof life === 'number' ? life : 0;
+            const result = receipts.reconcileOrder(
+                {
+                    orderId,
+                    channel: 'shop.free',
+                    productId: String(goodsId),
+                    payload: quote,
+                    applyState: (state) => {
+                        forgeInvariant(
+                            !quote.firstBonusApplied || count === 0,
+                            'FORGE_RECEIPT_CONFLICT',
+                            'First bonus already consumed',
+                        );
+                        const settlement = settleQuote(state, quote);
+                        forgeInvariant(
+                            settlement.status === 'available',
+                            'SHOP_PRICE_INVALID',
+                            'Cannot deliver daily reward',
+                        );
+                        return settlement.nextWallet;
+                    },
+                },
+                evidence,
+            );
+            const granted = result.status === 'committed' && evidence.delivery === 'not-granted';
+            if (granted || count === 0) this.setLife(goodsId, count + 1);
+            if ((day === this.currentDayKey() || !daily.day) && todayCount(daily, day, 0) === 0) {
+                this.setDaily(goodsId, day, 1);
+            }
+            return { status: granted ? 'purchased' : 'already-purchased', reward: quote.reward };
+        });
+    }
+
     /** 同一事务内分配操作编号、扣款、发奖并更新限购。重试时传回原先预留的编号。 */
     purchase(goods: ShopItem, orderSeq?: number): PurchaseOutcome {
         const { receipts, journal } = this.wallet;
         const productId = String(goods.id);
-        const limit = findLimitRule(goods);
-        const unlock = findUnlockRule(goods);
-        const dailyFree = isDailySingleFree(goods, limit);
+        const rules = rulesFor(goods);
+        const { limit, dailyFree, unlock } = rules;
         const channel = dailyFree ? 'shop.free' : 'shop.order';
-        const today = this.currentDayKey();
+        const today = limit?.cycle === LimitCycle.DAILY ? this.currentDayKey() : '';
         const fixedId = dailyFree
             ? dailyFreeOrderId(goods.id, today)
             : orderSeq === undefined
               ? undefined
               : channel + ':' + orderSeq;
-        const lifeKey = lifetimeCountKey(goods.id);
+
         const lifeSig = this.lifeSignal(goods.id);
-        const dailySig = !dailyFree && limit?.cycle === LimitCycle.DAILY ? this.dailySignal(goods.id) : undefined;
+        const dailySig = limit?.cycle === LimitCycle.DAILY ? this.dailySignal(goods.id) : undefined;
 
         return journal.transaction(() => {
             let existing: ReceiptRecord<ShopOrderQuote> | undefined;
             try {
                 if (fixedId) existing = receipts.getReceipt<ShopOrderQuote>(fixedId);
             } catch (error) {
-                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS') {
+                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN') {
+                    if (dailyFree && this.readLifeRaw(goods.id) === 0) this.setLife(goods.id, { pendingDay: today });
                     return { status: 'pending-recovery' };
                 }
                 throw error;
@@ -319,71 +307,45 @@ export class AccountStore {
                 'FORGE_RECEIPT_CONFLICT',
                 'Order belongs to another product',
             );
+
+            if (existing?.status === 'cancelled') return { status: 'cancelled' };
             if (existing?.status === 'committed') {
                 // 一张收据能证明至少购买一次，不能据此重建多次终身限购的剩余次数。
                 const multiLimit = limit?.cycle === LimitCycle.LIFETIME && limit.maxCount > 1;
-                if (!multiLimit && typeof existing.payload.firstBonusApplied === 'boolean') {
-                    const marker = journal.read(lifeKey);
-                    if (marker.status !== 'incompatible' && (!('value' in marker) || marker.value < 1)) {
-                        journal.set(lifeKey, 1);
-                        lifeSig.set(1);
+                if (!multiLimit) {
+                    const marker = journal.read(lifetimeCountKey(goods.id));
+                    if (marker.status !== 'incompatible' && (!('value' in marker) || marker.value === 0)) {
+                        this.setLife(goods.id, 1);
                     }
                 }
-                if (dailyFree) return { status: 'limit-reached', cycle: LimitCycle.DAILY };
-                return { status: 'already-purchased', reward: existing.payload.reward };
-            }
-            if (dailyFree && existing) return { status: 'pending-recovery' };
-
-            if (unlock) {
-                const previous = this.readLifeRaw(unlock.prevGoodsId);
-                if (previous === 'pending-recovery') {
-                    this.lifeSignal(unlock.prevGoodsId).set(previous);
-                    return { status: 'pending-recovery' };
-                }
-                if (previous < 1) return { status: 'locked', requiredGoodsId: unlock.prevGoodsId };
-            }
-            const lifeCount = this.readLifeRaw(goods.id);
-            if (lifeCount === 'pending-recovery') {
-                lifeSig.set(lifeCount);
-                return { status: 'pending-recovery' };
-            }
-            let dailyUsed = 0;
-            if (dailySig && limit) {
-                const dailyState = this.readDailyRaw(goods.id);
-                if (dailyState === 'pending-recovery') {
-                    dailySig.set(dailyState);
-                    return { status: 'pending-recovery' };
-                }
-                dailyUsed = dailyState.day === today ? dailyState.count : 0;
-                if (dailyUsed >= limit.maxCount) return { status: 'limit-reached', cycle: LimitCycle.DAILY };
-            } else if (limit?.cycle === LimitCycle.LIFETIME && lifeCount >= limit.maxCount) {
-                return { status: 'limit-reached', cycle: LimitCycle.LIFETIME };
+                if (!dailyFree) return { status: 'already-purchased', reward: existing.payload.reward };
             }
 
-            const multiplier = firstMultiplier(findFirstBonusRule(goods), lifeCount);
-            const quote: ShopOrderQuote = existing?.payload ?? {
-                payment:
-                    goods.payment instanceof PayCurrency
-                        ? { currency: goods.payment.currency, amount: goods.payment.amount }
-                        : { currency: CurrencyId.GOLD, amount: 0 },
-                reward: { currency: goods.reward.currency, amount: goods.reward.amount * multiplier },
-                firstBonusApplied: multiplier > 1,
-            };
-            const { payment, reward } = quote;
-            forgeInvariant(
-                isNonNegInt(payment.amount) && isNonNegInt(reward.amount) && reward.amount > 0,
-                'SHOP_PRICE_INVALID',
-                'Invalid shop quote',
-            );
-            const state = receipts.getState();
-            const debited = payment.amount > 0 ? debitCurrency(state, payment.currency, payment.amount) : state;
-            if (!debited) {
-                return {
-                    status: 'insufficient-currency',
-                    currency: payment.currency,
-                    shortfall: payment.amount - readCurrencyBalance(state, payment.currency),
-                };
+            const life = this.readLifeRaw(goods.id);
+            lifeSig.set(life);
+            const previous = unlock && this.readLifeRaw(unlock.prevGoodsId);
+            if (unlock && previous !== undefined) this.lifeSignal(unlock.prevGoodsId).set(previous);
+            let daily: CountState = 0;
+            if (dailySig) {
+                const record = this.readDailyRaw(goods.id);
+                dailySig.set(record);
+                // 变更免费额度时，单次固定收据和多次订单共用同一份当日计数。
+                const claimed = dailyFree
+                    ? dailyClaimCount(existing)
+                    : goods.payment instanceof PayFree
+                      ? this.readDailyFreeReceipt(dailyFreeOrderId(goods.id, today))
+                      : 0;
+                daily = todayCount(record, today, claimed);
             }
+            const decision = evaluatePurchase(goods, rules, {
+                life: this.lifeCount(goods.id, life),
+                previous: unlock && previous !== undefined ? this.lifeCount(unlock.prevGoodsId, previous) : undefined,
+                daily,
+                wallet: receipts.getState(),
+                reservedQuote: dailyFree ? undefined : existing?.payload,
+            });
+            if (decision.denied) return decision.denied;
+            const { quote, nextWallet, nextLife, nextDaily } = decision;
 
             // 自动编号只在资格与余额都满足后分配，与收据共用一次 WAL 提交。
             const orderId = fixedId ?? this.wallet.reserveOrderId(channel + ':');
@@ -395,20 +357,14 @@ export class AccountStore {
                     channel,
                     productId,
                     payload: quote,
-                    applyState: () => creditCurrency(debited, reward.currency, reward.amount),
+                    applyState: () => nextWallet,
                 },
                 () => {
-                    const nextLife = lifeCount + 1;
-                    journal.set(lifeKey, nextLife);
-                    lifeSig.set(nextLife);
-                    if (dailySig) {
-                        const nextDaily: DailyCountRecord = { day: today, count: dailyUsed + 1 };
-                        journal.set(dailyCountKey(goods.id), nextDaily);
-                        dailySig.set(nextDaily);
-                    }
+                    this.setLife(goods.id, nextLife);
+                    if (dailySig) this.setDaily(goods.id, today, nextDaily);
                 },
             );
-            return { status: outcome.status === 'committed' ? 'purchased' : 'already-purchased', reward };
+            return { status: outcome.status === 'committed' ? 'purchased' : 'already-purchased', reward: quote.reward };
         });
     }
 }

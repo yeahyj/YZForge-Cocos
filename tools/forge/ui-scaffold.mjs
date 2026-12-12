@@ -7,13 +7,13 @@ import { auditGameBindings } from './game-bindings.mjs';
 import { createClient } from './mcp.mjs';
 import { compileViewBindings, renderViewBinding } from './view-bindings.mjs';
 
-async function execute(client, context, code, args) {
+export async function execute(client, context, code, args) {
     const { data } = await client.call('execute_javascript', { context, code, args });
     if (data?.ok === false) throw Error(data.error?.message ?? JSON.stringify(data));
     return data?.result ?? data;
 }
 
-async function createAsset(client, path, source) {
+export async function createAsset(client, path, source) {
     return execute(
         client,
         'editor',
@@ -28,7 +28,7 @@ async function createAsset(client, path, source) {
 }
 
 /** Work on a detached node. The open scene, existing prefabs and their file IDs belong to the artist. */
-export async function createViewPrefab(client, view) {
+export async function serializeViewPrefab(client, view, controls = []) {
     let serialized;
     const end = Date.now() + 20000;
     do {
@@ -48,19 +48,50 @@ export async function createViewPrefab(client, view) {
                 root.addChild(panel);
                 panel.addComponent(cc.UITransform).setContentSize(600,400);
                 component.forgePanel=panel;
+                if(args.controls.length) {
+                    component.forgeMaskHost=root;
+                    component.forgeContent=panel;
+                }
+                for(const control of args.controls) {
+                    const child=new cc.Node(control.node);
+                    child.layer=root.layer;
+                    panel.addChild(child);
+                    child.setPosition(control.x,control.y,0);
+                    const button=control.type==='Button';
+                    const width=button ? 180 : 520;
+                    child.addComponent(cc.UITransform).setContentSize(width,72);
+                    let caption=child;
+                    if(button){
+                        child.addComponent(cc.Button).transition=cc.Button.Transition.NONE;
+                        caption=new cc.Node('Caption');
+                        caption.layer=root.layer;
+                        child.addChild(caption);
+                        caption.addComponent(cc.UITransform).setContentSize(width,72);
+                    }
+                    const label=caption.addComponent(cc.Label);
+                    label.fontSize=32;
+                    label.lineHeight=44;
+                    label.overflow=cc.Label.Overflow.SHRINK;
+                    label.string=control.text;
+                    if(button) label.color=new cc.Color(110,213,255,255);
+                }
                 prefab.name=args.className;
                 prefab.data=root;
                 EditorExtends.PrefabUtils.addPrefabInfo(root,root,prefab);
                 return EditorExtends.serialize(prefab);
             } finally {root.destroy();prefab.destroy();}
         }`,
-            { className: view.className, registeredName: view.registeredName },
+            { className: view.className, registeredName: view.registeredName, controls },
         );
         if (typeof serialized === 'string') break;
         await delay(250);
     } while (Date.now() < end);
     if (typeof serialized !== 'string') throw Error('Creator has not compiled ' + view.registeredName);
-    return createAsset(client, view.prefab, serialized);
+    return serialized;
+}
+
+export async function createViewPrefab(client, view) {
+    return createAsset(client, view.prefab, await serializeViewPrefab(client, view));
 }
 
 export async function scaffoldView(root, project, id) {

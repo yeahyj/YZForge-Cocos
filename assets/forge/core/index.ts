@@ -42,6 +42,9 @@ export {
     computeChecksum,
     createMiniGameStorageBackend,
     type MiniGameStorageApi,
+    type MiniGameStorageBackend,
+    type MiniGameStorageDiagnostics,
+    type MiniGameStorageOptions,
     type PersistStoreOptions,
     type ReceiptStoreOptions,
 } from './storage';

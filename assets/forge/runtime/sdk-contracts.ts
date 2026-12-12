@@ -340,8 +340,8 @@ export interface SdkLifecycle {
 
 /** 实现项目实际支持的渠道能力。上层通过 GameSdk 调用，平台方法可按能力选填。 */
 export interface SdkAdapter extends SdkLifecycle {
-    /** 预览模拟器的可控结果。 */
-    readonly simulation?: SdkSimulation;
+    /** 预览模拟器的可控结果。manual 表示由 createSdkScenario 的调用句柄逐步推进。 */
+    readonly simulation?: SdkSimulation | 'manual';
     /** 取得当前宿主的登录凭据。 */
     login?(signal: HttpAbortSignal): Promise<SdkCredential>;
     /** 动态检查当前能否发起登录。 */
@@ -356,8 +356,8 @@ export interface SdkAdapter extends SdkLifecycle {
     requestGamePayment?(options: SdkPaymentOptions, signal: HttpAbortSignal): Promise<GamePaymentResult>;
     /** 播放激励视频，实际展示时调用 onShown，结束时报告观看结果。 */
     rewardedVideo?(adUnitId: string, signal: HttpAbortSignal, onShown: () => void): Promise<RewardedResult>;
-    /** 加载并展示指定广告位的插屏。 */
-    interstitial?(adUnitId: string, signal: HttpAbortSignal): Promise<InterstitialResult>;
+    /** 加载并展示指定广告位的插屏，展示成功后通知 onShown。 */
+    interstitial?(adUnitId: string, signal: HttpAbortSignal, onShown?: () => void): Promise<InterstitialResult>;
     /** 为指定平台广告单元创建横幅控制句柄。 */
     banner?(adUnitId: string): BannerHandle;
     /** 按分享模板和已编码的 query 调起分享。 */

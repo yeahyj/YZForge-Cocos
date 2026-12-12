@@ -13,5 +13,10 @@
     "path": "assets/res/lobby/config/shop-items.json",
     "uuid": "e16885a3-9e08-40ba-a250-9730260e814f",
     "sha256": "377d3e0dcc00e0daa36bb62b6e62ab74b08d409f4deaa4a8ccfc65ff908f43e5"
+  },
+  "json/stages.json": {
+    "path": "assets/res/lobby/config/stages.json",
+    "uuid": "4dea69f9-2eb1-454f-8dbf-ed8a87f046be",
+    "sha256": "43d3192c00268e5a5b6da65d9a5933b93b7e244e914c0e5d15eb3f5f067c19c1"
   }
 }

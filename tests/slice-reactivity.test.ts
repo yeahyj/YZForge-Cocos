@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
-import { effect, parseLubanTable, Scope, TransactionalPersistStore, writeDualSlot } from '@forge/core';
+import { effect, parseLubanTable, Scope, TransactionalPersistStore } from '@forge/core';
 import { TbCrops, TbShopItems } from '@code/shared/contracts/cfg/schema';
-import { BattleAssets, ORCHARD_STAGES, resolveRipeTreeAsset } from '@code/shared/contracts/battle-contract';
+import { BattleAssets, resolveRipeTreeAsset } from '@code/shared/contracts/battle-contract';
 import { LobbyAssets, resolveShopIconAsset } from '@code/shared/contracts/lobby-contract';
 import { BattleStageViewModel } from '../assets/code/battle/stage/BattleStageViewModel';
 import { AccountStore } from '../assets/code/lobby/account/AccountStore';
-import { LobbyHomeViewModel } from '../assets/code/lobby/home/LobbyHomeViewModel';
+import { LobbyHomeViewModel, StageCatalog } from '../assets/code/lobby/home/LobbyHomeViewModel';
 import { LobbyShopViewModel } from '../assets/code/lobby/shop/LobbyShopViewModel';
 
+const stages = parseLubanTable(StageCatalog, JSON.parse(readFileSync('assets/res/lobby/config/stages.json', 'utf8')));
 const crops = parseLubanTable(TbCrops, JSON.parse(readFileSync('assets/res/battle/config/crops.json', 'utf8')));
 const shopRows = JSON.parse(readFileSync('assets/res/lobby/config/shop-items.json', 'utf8'));
 const shop = parseLubanTable(TbShopItems, shopRows);
@@ -80,57 +81,36 @@ it('explicit reservations skip paid orders even when the prior number was suppli
 it('does not reuse a settled run when both sequence slots are missing after restart', () => {
     const disk = new Map<string, string>();
     const first = createAccount(disk);
-    const original = new LobbyHomeViewModel(first).startBattle();
+    const original = new LobbyHomeViewModel(first, stages).startBattle();
     assert.equal(first.settleBattleReward(original.runId, 12), true);
     first.wallet.journal.dispose();
     disk.delete('shop:account.action_sequence');
     disk.delete('shop:@backup/account.action_sequence');
     const resumed = createAccount(disk);
-    const retry = new LobbyHomeViewModel(resumed).startBattle();
+    const retry = new LobbyHomeViewModel(resumed, stages).startBattle();
     assert.notEqual(retry.runId, original.runId);
     assert.equal(resumed.settleBattleReward(retry.runId, 12), true);
     assert.equal(resumed.gold(), 74);
 });
 
-it('reserves around pending orders, unresolved battles and ambiguous archives without changing them', () => {
+it('reserves around pending orders, unresolved battles and damaged receipts without changing them', () => {
     const account = createAccount();
     const wallet = account.wallet;
     wallet.receipts.prepareOrder({ orderId: 'shop.order:1', channel: 'shop.order', productId: '1002', payload: {} });
     const unresolved = { runId: 2, earnedGold: 30, harvestedFruit: 3 };
     const key = { id: 'battle.pending-rewards', version: 1, defaultValue: () => [unresolved], validate: Array.isArray };
     wallet.journal.set(key, [unresolved]);
-    const foreign = {
-        orderId: 'wallet.battle:3',
-        seq: 1,
-        channel: 'battle',
-        productId: 'stage_clear',
-        payload: 30,
-        status: 'committed',
-        createdAtMs: 1,
-        checksum: 'legacy',
-    };
-    writeDualSlot(
-        wallet.journal.disk,
-        wallet.journal.prefix,
-        {
-            id: 'receipt.account.wallet.battle%3A3',
-            version: 1,
-            defaultValue: () => foreign,
-            validate: (v): v is typeof foreign => !!v,
-        },
-        foreign,
-        1,
-    );
+    wallet.journal.disk.setItem('shop:receipt/account.wallet/battle%3A3', 'broken');
     assert.equal(wallet.reserveActionId(), 4);
     assert.equal(wallet.receipts.getReceipt('shop.order:1')?.status, 'pending');
     assert.deepEqual(wallet.listPendingBattles(), [unresolved]);
-    assert.throws(() => wallet.receipts.getReceipt('battle:3'), { code: 'FORGE_RECEIPT_LEGACY_AMBIGUOUS' });
+    assert.throws(() => wallet.receipts.getReceipt('battle:3'), { code: 'FORGE_RECEIPT_UNCERTAIN' });
 });
 
 it('retries the original battle if the outer transaction aborts after a successful settlement', () => {
     const account = createAccount();
     const wallet = account.wallet;
-    const stage = new BattleStageViewModel(crops, new LobbyHomeViewModel(account).startBattle(), (reward) =>
+    const stage = new BattleStageViewModel(crops, new LobbyHomeViewModel(account, stages).startBattle(), (reward) =>
         wallet.settleBattle(reward),
     );
     stage.advanceTo(1200);
@@ -316,11 +296,8 @@ it('derives bonus captions from Luban multipliers and stops advertising the bonu
 
 it('keeps lobby entries aligned with the battle table and resolves every configured sprite key', () => {
     assert.deepEqual(
-        crops
-            .getDataList()
-            .map((row) => row.stageId)
-            .sort(),
-        ORCHARD_STAGES.map((row) => row.stageId).sort(),
+        stages.rows,
+        crops.getDataList().map(({ stageId, name, growMs }) => ({ stageId, name, growMs })),
     );
     for (const row of crops.getDataList()) {
         assert.equal(resolveRipeTreeAsset(row.spriteKey).path, `textures/tree_ripe_${row.spriteKey}/spriteFrame`);

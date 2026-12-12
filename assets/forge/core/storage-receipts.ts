@@ -4,7 +4,6 @@ import type {
     PersistKey,
     PrepareOrderInput,
     ReadonlySignal,
-    Signal,
     ReceiptCommitOutcome,
     ReceiptDecision,
     ReceiptDeliveryEvidence,
@@ -15,7 +14,9 @@ import type {
 import type { TransactionalPersistStore } from './storage';
 import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 import { computed, signal, untracked } from './signals';
-import { computeChecksum, hasReadValue, readDualSlot, readStoredSlot, writeDualSlot } from './storage-envelope';
+import { ReceiptObservers } from './storage-observers';
+import { ReceiptArchive, type ArchiveIndex } from './storage-archive';
+import { computeChecksum, hasReadValue, readDualSlot, writeDualSlot } from './storage-envelope';
 
 /** 一次持久提交中的业务状态、收据序号与保留的订单记录。 */
 interface DurableReceiptLedger<TState> {
@@ -23,6 +24,8 @@ interface DurableReceiptLedger<TState> {
     readonly lastSeq: number;
     /** 已经确认的业务状态。 */
     readonly state: TState;
+    /** 按单号区间索引的完整归档段。 */
+    readonly segments: ArchiveIndex;
     /** 仍随账本保留的订单，已归档订单按单号独立读取。 */
     readonly receipts: readonly ReceiptRecord[];
 }
@@ -66,7 +69,8 @@ function validOrders(records: unknown, lastSeq: number): boolean {
     if (records.length === 0) return true;
     const ids = new Set<string>();
     for (const row of records) {
-        if (!isReceiptRecord(row) || row.seq > lastSeq || ids.has(row.orderId)) return false;
+        if (!isReceiptRecord(row) || row.status !== 'pending' || row.seq > lastSeq || ids.has(row.orderId))
+            return false;
         ids.add(row.orderId);
     }
     return true;
@@ -104,6 +108,7 @@ function receiptContents<T>({ orderId, channel, productId, payload }: PrepareOrd
 
 /** 通过 openLedger 取得的业务账本。按订单号将权益变化与收据一起持久化，可在重启后核对待确认订单。 */
 export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
+    private readonly archive: ReceiptArchive;
     private readonly key: PersistKey<DurableReceiptLedger<TState>>;
     private readonly ledgerSignal;
     private get ledger(): DurableReceiptLedger<TState> {
@@ -112,7 +117,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     private set ledger(next: DurableReceiptLedger<TState>) {
         this.ledgerSignal.set(next);
     }
-    private readonly observedOrders = new Map<string, Signal<number>>();
+    private readonly observedOrders = new ReceiptObservers();
     private readonly stateSig;
     private readonly readNow: () => number;
     /** 由事务存储和账本配置创建，业务通常用 journal.openLedger 取得共享实例。 */
@@ -122,6 +127,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         private readonly options: ReceiptStoreOptions<TState>,
         private readonly writer: StorageBackend,
     ) {
+        this.archive = new ReceiptArchive(writer, journal.prefix, options.ledgerId);
         this.readNow = options.nowMs ?? Date.now;
         this.key = {
             id: options.ledgerId,
@@ -131,6 +137,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                 lastSeq: 0,
                 state: options.initialState(),
                 receipts: [],
+                segments: [],
             }),
             validate: (raw: unknown): raw is DurableReceiptLedger<TState> => {
                 if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false;
@@ -140,21 +147,31 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                     Number.isSafeInteger(candidate.lastSeq) &&
                     candidate.lastSeq >= 0 &&
                     options.validateState(candidate.state) &&
+                    ReceiptArchive.validIndex(candidate.segments) &&
                     validOrders(candidate.receipts, candidate.lastSeq)
                 );
             },
         };
 
-        const loaded = readDualSlot(this.journal, this.journal.prefix, this.key);
+        const loaded = readDualSlot(this.journal, this.journal.prefix, this.key, 'newest');
         forgeInvariant(
             loaded.status !== 'incompatible',
             'FORGE_STORAGE_INCOMPATIBLE',
             `Receipt ledger "${options.ledgerId}" requires a newer client`,
         );
-        if (!hasReadValue(loaded)) {
+        if (!hasReadValue(loaded) || loaded.seq !== loaded.value.lastSeq) {
             throw new ForgeError(
                 'FORGE_STORAGE_CORRUPT',
                 `Receipt ledger "${options.ledgerId}" is corrupted with no valid backup; refusing to reset economy state`,
+            );
+        }
+        // 回退的挂单会绕过归档查询，还可被 reconcilePending 批量提交。两种状态并存时不能继续核销。
+        for (const pending of loaded.value.receipts) {
+            forgeInvariant(
+                !this.archive.read(pending.orderId, loaded.value),
+                'FORGE_STORAGE_CORRUPT',
+                'Pending order already has a terminal receipt',
+                { ledgerId: options.ledgerId, orderId: pending.orderId },
             );
         }
         this.ledgerSignal = signal<DurableReceiptLedger<TState>>(snapshot(loaded.value));
@@ -165,54 +182,17 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         return this.options.ledgerId;
     }
 
-    private archiveKeyFor(orderId: string): PersistKey<ReceiptRecord> {
-        return {
-            id: `receipt/${encodeURIComponent(this.options.ledgerId)}/${encodeURIComponent(orderId)}`,
-            version: 1,
-            defaultValue: () => {
-                throw new ForgeError('FORGE_RECEIPT_ARCHIVE_MISSING', `Missing archived receipt "${orderId}"`);
-            },
-            validate: (value): value is ReceiptRecord => isReceiptRecord(value) && value.orderId === orderId,
-        };
-    }
-
-    private readArchivedReceipt<TPayload = unknown>(
-        orderId: string,
-        legacy = false,
-    ): ReceiptRecord<TPayload> | undefined {
-        const archiveKey = this.archiveKeyFor(orderId);
-        let foreignOrder: string | undefined;
-        const legacyId = legacy ? `receipt.${encodeURIComponent(this.ledgerId)}.${encodeURIComponent(orderId)}` : '';
-        const key = legacy
-            ? {
-                  ...archiveKey,
-                  id: legacyId,
-                  validate: (value: unknown): value is ReceiptRecord => {
-                      if (!isReceiptRecord(value)) return false;
-                      if (value.orderId === orderId) return true;
-                      if (legacyId.slice('receipt.'.length).endsWith('.' + encodeURIComponent(value.orderId))) {
-                          foreignOrder = value.orderId;
-                      }
-                      return false;
-                  },
-              }
-            : archiveKey;
-        const res = readStoredSlot(this.journal, this.journal.prefix, key);
-        if (!res) return legacy ? undefined : this.readArchivedReceipt<TPayload>(orderId, true);
-        if (hasReadValue(res)) return snapshot(res.value) as ReceiptRecord<TPayload>;
-        if (res.status === 'incompatible') throw new ForgeError('FORGE_STORAGE_INCOMPATIBLE', key.id);
-        if (foreignOrder !== undefined) {
-            throw new ForgeError('FORGE_RECEIPT_LEGACY_AMBIGUOUS', 'Legacy archive belongs to another order', {
-                ledgerId: this.ledgerId,
-                orderId,
-                foreignOrder,
-            });
-        }
-        throw new ForgeError('FORGE_STORAGE_CORRUPT', `Archived receipt "${orderId}" is corrupted`);
-    }
     /** 可订阅的当前账户或库存状态。 */
     get state(): ReadonlySignal<TState> {
         return this.stateSig;
+    }
+    /** 当前存在活跃订阅的订单数。 */
+    get observedOrderCount(): number {
+        return this.observedOrders.size;
+    }
+    /** 已归档的完整段数，不读取磁盘。 */
+    get archiveSegmentCount(): number {
+        return ReceiptArchive.count(this.ledger.segments);
     }
     /** 最近一次账本写入的序号。 */
     get lastSeq(): number {
@@ -222,24 +202,23 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     getState(): TState {
         return this.ledger.state;
     }
-    /** 按订单号查收据，未找到返回 undefined，旧档有歧义时抛错。 */
+    /** 按订单号查收据，未找到返回 undefined，归档无法确认时抛错。 */
     getReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined {
-        const found = this.ledgerSignal().receipts.find((r) => r.orderId === orderId);
+        const ledger = this.ledgerSignal();
+        const found = ledger.receipts.find((r) => r.orderId === orderId);
         if (found !== undefined) {
             return found as ReceiptRecord<TPayload>;
         }
-        return this.readArchivedReceipt<TPayload>(orderId);
+        return snapshot(this.archive.read(orderId, ledger)) as ReceiptRecord<TPayload> | undefined;
     }
     /** 在 computed 或 effect 中观察指定订单，仅此订单变化才需重新查询。 */
     observeReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined {
-        let revision = this.observedOrders.get(orderId);
-        if (!revision) this.observedOrders.set(orderId, (revision = signal(0)));
-        revision();
+        this.observedOrders.track(orderId);
         return untracked(() => this.getReceipt<TPayload>(orderId));
     }
 
     private notifyOrder(orderId: string): void {
-        this.observedOrders.get(orderId)?.update((version) => version + 1);
+        this.observedOrders.notify(orderId);
     }
     /** 列出仍为 pending 的收据，用于启动或回前台时核对。 */
     listPending(): readonly ReceiptRecord[] {
@@ -277,6 +256,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             lastSeq: nextSeq,
             state: this.ledger.state,
             receipts: [...this.ledger.receipts, record],
+            segments: this.ledger.segments,
         };
         // Persist durably BEFORE mutating in-memory ledger so disk failure leaves clean state
         writeDualSlot(this.writer, this.journal.prefix, this.key, nextLedger, nextSeq);
@@ -288,22 +268,22 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     commitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload> {
         return this.journal.transaction(() => this.commit(input));
     }
-    /** 与 commitOrder 同样提交，有旧归档歧义时返回 pending-recovery，便于外围事务保存待核对数据。 */
+    /** 与 commitOrder 同样提交，收据无法确认时返回 pending-recovery，便于外围事务保存待核对数据。 */
     tryCommitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>) {
         return this.journal.transaction(() => {
             let receipt: ReceiptRecord<TPayload> | undefined;
             try {
                 receipt = this.getReceipt<TPayload>(input.orderId);
             } catch (error) {
-                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')
+                if (error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN')
                     return { status: 'pending-recovery' as const };
                 throw error;
             }
             return this.commit(input, undefined, { receipt });
         });
     }
-    /** 核对旧归档存在歧义的订单。传入同账本、同订单的独立到账证据，决定补记凭据还是发放权益。 */
-    reconcileLegacyOrder<TPayload>(
+    /** 核对归档损坏或缺段的订单。传入同账本、同订单的独立到账证据，决定补记凭据还是发放权益。 */
+    reconcileOrder<TPayload>(
         input: CommitOrderInput<TState, TPayload>,
         evidence: ReceiptDeliveryEvidence,
     ): ReceiptCommitOutcome<TState, TPayload> {
@@ -329,20 +309,20 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         assertSyncFunction(input.applyState, 'ReceiptStore.commitOrder applyState');
         const { identity, payload } = receiptContents(input);
         let existing: ReceiptRecord<TPayload> | undefined;
-        let ambiguous = false;
+        let uncertain = false;
         try {
             existing = checked ? checked.receipt : this.getReceipt<TPayload>(input.orderId);
         } catch (error) {
             if (
                 (recovery !== 'already-granted' && recovery !== 'not-granted') ||
-                !(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_LEGACY_AMBIGUOUS')
+                !(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN')
             )
                 throw error;
-            ambiguous = true;
+            uncertain = true;
         }
         if (recovery) {
             forgeInvariant(
-                ambiguous ||
+                uncertain ||
                     existing?.status === 'committed' ||
                     (recovery === 'restore-cancelled' && existing?.status === 'cancelled'),
                 'FORGE_RECEIPT_CONFLICT',
@@ -401,12 +381,13 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             `Updated economy state failed validation for order "${input.orderId}"`,
         );
 
-        writeDualSlot(this.writer, this.journal.prefix, this.archiveKeyFor(input.orderId), committedReceipt, nextSeq);
+        const segments = this.archive.write(committedReceipt, before.segments, recovery !== undefined);
         const filtered = this.ledger.receipts.filter((r) => r.orderId !== input.orderId);
         const nextLedger: DurableReceiptLedger<TState> = {
             lastSeq: nextSeq,
             state: snapshot(nextState),
             receipts: filtered,
+            segments,
         };
 
         writeDualSlot(this.writer, this.journal.prefix, this.key, nextLedger, nextSeq);
@@ -436,7 +417,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         let workingState = before.state;
         let workingSeq = before.lastSeq;
         const remaining: ReceiptRecord[] = [];
-        const committedNow: ReceiptRecord[] = [];
+        const finalized: ReceiptRecord[] = [];
         for (const pending of before.receipts) {
             if (pending.status !== 'pending') {
                 remaining.push(pending);
@@ -452,9 +433,8 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             this.notifyOrder(pending.orderId);
             if (decision.action === 'discard') continue;
 
-            let finalized: ReceiptRecord;
             if (decision.action === 'cancel') {
-                finalized = Object.freeze({ ...pending, seq: workingSeq, status: 'cancelled' });
+                finalized.push(Object.freeze({ ...pending, seq: workingSeq, status: 'cancelled' }));
             } else {
                 forgeInvariant(
                     this.options.validateState(decision.nextState),
@@ -462,27 +442,36 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
                     `Reconciled state failed validation for pending order "${pending.orderId}"`,
                 );
                 workingState = snapshot(decision.nextState);
-                finalized = Object.freeze({
-                    ...pending,
-                    seq: workingSeq,
-                    status: 'committed',
-                    committedAtMs: nowMs ?? this.readNow(),
-                });
-                committedNow.push(finalized);
+                finalized.push(
+                    Object.freeze({
+                        ...pending,
+                        seq: workingSeq,
+                        status: 'committed',
+                        committedAtMs: nowMs ?? this.readNow(),
+                    }),
+                );
             }
-            writeDualSlot(this.writer, this.journal.prefix, this.archiveKeyFor(pending.orderId), finalized, workingSeq);
         }
 
         if (workingSeq !== before.lastSeq) {
+            // 所有 resolver 都按原账本读取收据。最后再封段，避免后续回调查到已移除的单据。
+            let segments = before.segments;
+            let committed = 0;
+            for (const record of finalized) {
+                segments = this.archive.write(record, segments);
+                if (record.status === 'committed') finalized[committed++] = record;
+            }
+            finalized.length = committed;
             const nextLedger: DurableReceiptLedger<TState> = {
                 lastSeq: workingSeq,
                 state: workingState,
                 receipts: remaining,
+                segments,
             };
             writeDualSlot(this.writer, this.journal.prefix, this.key, nextLedger, workingSeq);
             this.ledger = nextLedger;
         }
 
-        return Object.freeze(committedNow);
+        return Object.freeze(finalized);
     }
 }

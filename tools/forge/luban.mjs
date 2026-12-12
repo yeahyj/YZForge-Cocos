@@ -129,7 +129,57 @@ async function syncAssetFiles(root, writes) {
     }
 }
 
-export async function compileLuban(root, lubanConfig, { write = true, stagedConf } = {}) {
+/** 从严格导出的单一数据源提取其他分包需要的列，保留表内顺序。 */
+export function projectLubanRows(rows, { fields, key }) {
+    if (!Array.isArray(rows)) throw Error('Expected a JSON array');
+    if (
+        !Array.isArray(fields) ||
+        !fields.length ||
+        fields.some((field) => typeof field !== 'string' || !field) ||
+        new Set(fields).size !== fields.length
+    )
+        throw Error('Expected a list of distinct field names');
+    if (key !== undefined && !fields.includes(key)) throw Error('Missing key in fields: ' + key);
+    const seen = new Set();
+    return rows.map((row, index) => {
+        const result = Object.fromEntries(
+            fields.map((field) => {
+                if (!row || !Object.hasOwn(row, field)) throw Error(`Missing ${field} at row ${index + 1}`);
+                return [field, row[field]];
+            }),
+        );
+        if (key !== undefined) {
+            const id = result[key];
+            if (typeof id !== 'number' && typeof id !== 'string') throw Error('Expected string or numeric key ' + key);
+            if (seen.has(id)) throw Error(`Duplicate ${key}=${id} at row ${index + 1}`);
+            seen.add(id);
+        }
+        return result;
+    });
+}
+
+async function projectTables(tmpData, projections) {
+    if (!projections || typeof projections !== 'object' || Array.isArray(projections))
+        throw Error('Expected luban.projections to map output names to source tables and fields');
+    const sources = new Set(await readdir(tmpData));
+    for (const [name, spec] of Object.entries(projections)) {
+        if (!/^[\w-]+$/.test(name) || sources.has(name + '.json')) throw Error('Invalid or duplicate table: ' + name);
+        if (typeof spec?.source !== 'string' || !spec.source) throw Error(`${name}: expected a source table name`);
+        const input = spec.source + '.json';
+        if (!sources.has(input)) throw Error(`${name}: missing source table ${input}`);
+        const rows = JSON.parse(await readFile(join(tmpData, input), 'utf8'));
+        try {
+            const projected = projectLubanRows(rows, spec);
+            await writeFile(join(tmpData, name + '.json'), JSON.stringify(projected), { flag: 'wx' });
+        } catch (error) {
+            throw Error(`${name} from ${input}: ${error.message}`, { cause: error });
+        }
+    }
+}
+
+/** @param {{write?: boolean, stagedConf?: string}} [options] */
+export async function compileLuban(root, lubanConfig, options = {}) {
+    const { write = true, stagedConf } = options;
     const diagnostics = [];
     if (!lubanConfig?.conf) {
         return { diagnostics, metrics: [] };
@@ -231,6 +281,19 @@ export async function compileLuban(root, lubanConfig, { write = true, stagedConf
             return { diagnostics, metrics: [] };
         }
 
+        if (lubanConfig.projections !== undefined) {
+            try {
+                await projectTables(tmpData, lubanConfig.projections);
+            } catch (error) {
+                diagnostics.push(
+                    createDiagnostic('FORGE_LUBAN_PROJECTION', error.message, {
+                        root,
+                        file: resolve(root, 'forge.config.json'),
+                    }),
+                );
+                return { diagnostics, metrics: [] };
+            }
+        }
         if (stagedConf) return { diagnostics, metrics: [] };
 
         const planned = [];

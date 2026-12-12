@@ -35,7 +35,11 @@ export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIMan
         return this.windows.register(descriptor);
     }
 
-    /** 按视图标识前缀注册懒加载函数。第一次尝试打开对应窗口时加载分包。释放返回句柄可撤销注册。 */
+    /**
+     * 按标识前缀加载尚未注册的视图。同前缀并发请求共享安装任务，已注册视图可直接打开。
+     * 加载期间同前缀的新注册在加载器成功返回后一起发布，失败时一起撤销。在安装结束后再打开这些新视图。
+     * 释放返回句柄可撤销加载器，不中断已经开始的任务。
+     */
     registerBundleLoader(viewIdPrefix: string, loader: () => Promise<void>): Disposable {
         return this.windows.registerBundleLoader(viewIdPrefix, loader);
     }
@@ -84,6 +88,11 @@ export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIMan
     /** 读取当前栈快照，供调试、返回键策略或状态展示。 */
     inspect(): UIStackSnapshot {
         return this.windows.inspect();
+    }
+
+    /** 查看窗口和请求持有的作用域树。 */
+    inspectScopes() {
+        return this.windows.rootScope.inspect();
     }
 
     /** 结束管理器，清理活跃窗口、队列与缓存池。 */

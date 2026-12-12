@@ -8,7 +8,7 @@ import type {
 import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
 import { assertSessionStorageBackend } from './web-storage-writer';
 import { batch } from './signals';
-import { collectSignalWrites } from './signal-draft';
+import { collectSignalWrites, isDraftVisible } from './signal-draft';
 import { NamespaceJournal } from './storage-journal';
 import {
     assertBusinessKey,
@@ -20,16 +20,20 @@ import {
 import { PersistStore } from './storage-preferences';
 import { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts';
 
+import { miniGameDisk } from './storage-minigame';
+
+export { readDualSlot, computeChecksum } from './storage-envelope';
 export {
-    readDualSlot,
-    computeChecksum,
     createMiniGameStorageBackend,
     type MiniGameStorageApi,
-} from './storage-envelope';
+    type MiniGameStorageBackend,
+    type MiniGameStorageDiagnostics,
+    type MiniGameStorageOptions,
+} from './storage-minigame';
 export { PersistStore, ImmediatePersistStore, type PersistStoreOptions } from './storage-preferences';
 export type { ReceiptStore, ReceiptStoreOptions } from './storage-receipts';
 
-/** 写入一份普通双槽快照。原始磁盘可用于导入历史点分归档，当前收据归档只能由账本生成。 */
+/** 写入一份普通双槽快照。收据归档只能由账本生成。 */
 export function writeDualSlot<T>(
     disk: StorageBackend,
     prefix: string,
@@ -37,7 +41,7 @@ export function writeDualSlot<T>(
     value: T,
     seq: number,
 ): void {
-    if (!key.id.startsWith('receipt.')) NamespaceJournal.assertSnapshotKey(disk, prefix, key.id);
+    NamespaceJournal.assertSnapshotKey(disk, prefix, key.id);
     writeSlots(disk, prefix, key, value, seq);
 }
 
@@ -46,7 +50,7 @@ let transactionOwner: symbol | undefined;
 type Writes = Map<string, string | null>;
 /** 一个同步事务尚未发布的键值改动、暂存读写视图和失败原因。 */
 type TransactionStage = {
-    /** 本次同步事务已读取的原始槽，包括缺键。小游戏后端查询缺键需要枚举宿主存储。 */
+    /** 本次同步事务已读取的原始槽，包括缺键。避免重复访问宿主。 */
     reads: Map<string, string | null>;
     /** 按物理键收集本次事务的修改。 */
     writes: Writes;
@@ -233,7 +237,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
             if (this.stage && external) this.changed.set(key.id, key);
             this.finishCommit();
         }
-        return this.stage?.store ?? this.ordinary;
+        return this.stage && (writing || isDraftVisible()) ? this.stage.store : this.ordinary;
     }
 
     private assertWritable(): void {
@@ -248,6 +252,27 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     /** 本命名空间及子空间等待刷盘的键数。 */
     get pendingCount(): number {
         return (this.stage?.store ?? this.ordinary).pendingCount;
+    }
+    /** 汇总本命名空间的账本、回放和刷盘状态，以及可用的宿主容量统计。 */
+    inspect() {
+        let pendingReceiptCount = 0,
+            observedOrderCount = 0,
+            archiveSegmentCount = 0;
+        for (const { ledger } of this.ledgers.values()) {
+            const receipts = ledger as ReceiptStore<unknown>;
+            pendingReceiptCount += receipts.listPending().length;
+            observedOrderCount += receipts.observedOrderCount;
+            archiveSegmentCount += receipts.archiveSegmentCount;
+        }
+        return Object.freeze({
+            pendingCount: this.pendingCount,
+            ledgerCount: this.ledgers.size,
+            pendingReceiptCount,
+            observedOrderCount,
+            archiveSegmentCount,
+            journalPending: this.journal.pending,
+            miniGame: miniGameDisk(this.disk)?.inspect(),
+        });
     }
     /** 便捷取值，普通键损坏时回退默认值，版本过新时抛错。 */
     get<T>(key: PersistKey<T>): T {
@@ -328,7 +353,8 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
     getItem(key: string): string | null {
         const stage = this.stage;
         if (!stage) return this.journal.getItem(this.disk, key);
-        if (stage.writes.has(key)) return stage.writes.get(key)!;
+        // computed 核对已提交版本时，归档槽位和信号中的账本索引必须来自同一快照。
+        if (stage.writes.has(key) && isDraftVisible()) return stage.writes.get(key)!;
         if (stage.reads.has(key)) return stage.reads.get(key)!;
         const value = this.journal.getItem(this.disk, key);
         stage.reads.set(key, value);

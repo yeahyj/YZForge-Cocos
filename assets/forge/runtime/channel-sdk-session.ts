@@ -1,5 +1,6 @@
-import { channelRewardedAds, type RewardedAdController } from './rewarded-ads';
+import { channelRewardedAds, type RewardedAdController, type RewardedAdOutcome } from './rewarded-ads';
 import type { AudioEngineContract, ClockDriver, PrivacyGateContract, ScopeContract } from '../contracts';
+import { ForgeError } from '../core/errors';
 import {
     type BannerHandle,
     type GameConfig,
@@ -20,7 +21,7 @@ import {
 } from './sdk-contracts';
 import { emptyLaunch } from './sdk-lifecycle';
 import { SdkInvocations } from './sdk-invocation';
-import { SessionBanners, adUnitId, assertActiveScope, beginVideo, unsupported } from './sdk-scheduling';
+import { SessionBanners, SessionFullscreen, adUnitId, assertActiveScope, unsupported } from './sdk-scheduling';
 import { SdkOperations } from './sdk-operations';
 
 /** 渠道会话的内部实现。游戏代码从 GameSdk 访问同一组登录、支付、广告和生命周期入口。 */
@@ -72,7 +73,7 @@ export class ChannelSdkSession {
     readonly operations = new SdkOperations(this);
     readonly calls = new SdkInvocations(this);
     readonly banners = new SessionBanners(this);
-    videoBusy = false; // 全屏广告或收银台是否已经占用展示位置。
+    readonly fullscreen = new SessionFullscreen(this);
     visible = true; // 宿主最近一次通知的前台可见状态。
     lastRewardedCompletedAt = 0; // 最近完整观看激励广告的毫秒时间戳。
     lastEntryTime = Date.now(); // 最近进入前台的毫秒时间戳。
@@ -82,42 +83,56 @@ export class ChannelSdkSession {
         available: (): boolean => !!this.adapter.login && (this.adapter.loginAvailable?.() ?? true),
         /** 在调用方作用域内登录，返回平台临时代码或渠道凭据。交给业务服务端换取登录状态。 */
         login: (owner: ScopeContract): Promise<SdkCredential> =>
-            this.calls.invoke(owner, (signal) => {
-                this.privacy?.assertConsented('sdk.auth.login');
-                if (!this.adapter.login) throw unsupported('登录');
-                return this.adapter.login(signal);
-            }),
+            this.calls.invoke(
+                owner,
+                (signal) => {
+                    if (!this.adapter.login) throw unsupported('登录');
+                    return this.adapter.login(signal);
+                },
+                { consent: 'sdk.auth.login' },
+            ),
     };
 
     /** 独占使用全屏收银台，回调结束后释放占用并刷新横幅。 */
     presentCashier<T>(action: (cashier: ChannelCashier) => Promise<T>): Promise<T> {
         return this.calls.invoke(
             this.owner,
-            async (signal) => {
-                this.privacy?.assertConsented('sdk.payment.request');
-                if (this.videoBusy) throw new SdkError('SDK_BUSY', '已有全屏操作正在进行');
-                this.videoBusy = true;
-                try {
-                    this.banners.refresh();
-                    return await action({
-                        signal,
-                        platform: this.adapter.paymentPlatform?.(),
-                        checkSession: () => {
-                            if (!this.adapter.checkPaymentSession) throw unsupported('支付登录校验');
-                            return this.adapter.checkPaymentSession(signal);
-                        },
-                        requestPlatformPayment: (options) => {
-                            if (!this.adapter.requestGamePayment || this.adapter.paymentSupported?.() !== true)
-                                throw unsupported('道具直购');
-                            return this.adapter.requestGamePayment(options, signal);
-                        },
-                    });
-                } finally {
-                    this.videoBusy = false;
-                    this.banners.refresh();
-                }
-            },
-            300000,
+            (signal) =>
+                this.fullscreen.run('cashier', signal, async (onShown, isLoading) => {
+                    let payment: Promise<unknown> | undefined;
+                    let open = true;
+                    const assertOpen = (claim = false) => {
+                        signal.throwIfAborted();
+                        if (!open || !(claim ? onShown() : isLoading()))
+                            throw new SdkError('SDK_CASHIER_EXPIRED', '当前收银台已调用或已关闭');
+                    };
+                    try {
+                        return await action({
+                            signal,
+                            platform: this.adapter.paymentPlatform?.(),
+                            checkSession: () => {
+                                assertOpen();
+                                if (!this.adapter.checkPaymentSession) throw unsupported('支付登录校验');
+                                return this.adapter.checkPaymentSession(signal);
+                            },
+                            requestPlatformPayment: (options) => {
+                                signal.throwIfAborted();
+                                if (!this.adapter.requestGamePayment || this.adapter.paymentSupported?.() !== true)
+                                    throw unsupported('道具直购');
+                                assertOpen(true);
+                                const request = this.adapter.requestGamePayment(options, signal);
+                                // 支付驱动提前返回或抛错也不能让下一次支付穿透仍在展示的宿主界面。
+                                payment = request.catch(() => {});
+                                return request;
+                            },
+                        });
+                    } finally {
+                        // 先收回驱动的调用权，再等已发起的平台付款退出。
+                        open = false;
+                        if (payment) await payment;
+                    }
+                }),
+            { consent: 'sdk.payment.request', timeoutMs: 300000, immediate: true },
         );
     }
 
@@ -132,22 +147,21 @@ export class ChannelSdkSession {
             this.calls.invoke(
                 owner,
                 (signal) => {
-                    this.privacy?.assertConsented('sdk.ads.interstitial');
                     if (!this.adapter.interstitial) throw unsupported('插屏');
-                    if (this.videoBusy) throw new SdkError('SDK_BUSY', '已有全屏广告正在加载或展示');
                     const id = adUnitId(this, placement);
-                    const video = beginVideo(this, (adSignal) => this.adapter.interstitial!(id, adSignal), signal);
-                    this.videoBusy = true;
-                    this.banners.refresh();
-                    return video.request.finally(() => {
-                        this.videoBusy = false;
-                        this.banners.refresh();
-                    });
+                    return this.fullscreen.run('interstitial', signal, (onShown) =>
+                        this.adapter.interstitial!(id, signal, onShown),
+                    );
                 },
-                Math.max(180000, this.config.sdk.timeoutMs),
+                {
+                    consent: 'sdk.ads.interstitial',
+                    timeoutMs: Math.max(180000, this.config.sdk.timeoutMs),
+                    immediate: true,
+                },
             ),
         /** 打开指定激励广告并等待结果。status 为 completed 时才可进入业务奖励流程。 */
-        showRewarded: async (placement: string, owner: ScopeContract) => {
+        showRewarded: async (placement: string, owner: ScopeContract): Promise<RewardedAdOutcome> => {
+            if (this.fullscreen.busy) return { status: 'busy', placement, reason: 'fullscreen' };
             const result = await this.rewarded.show(placement, owner);
             if (result.status === 'completed') this.lastRewardedCompletedAt = Date.now();
             return result;
@@ -254,32 +268,58 @@ export class ChannelSdkSession {
             }),
     };
 
+    // 旧录屏不能因重新授权而再次出现在快照或停录结果中。
+    private recordingConsentVersion?: number;
+    private canReadRecording(version?: number): boolean {
+        return !this.privacy || (this.privacy.consented && this.privacy.status.version === version);
+    }
+
     private readonly recorder = {
         /** 读取录屏状态、时长和可用文件路径。 */
-        snapshot: (): RecorderSnapshot =>
-            this.adapter.recorder?.snapshot() ?? Object.freeze({ state: 'idle', startedAtMs: 0, durationMs: 0 }),
+        snapshot: (): RecorderSnapshot => {
+            const snapshot = this.adapter.recorder?.snapshot();
+            if (!snapshot) return Object.freeze({ state: 'idle', startedAtMs: 0, durationMs: 0 });
+            if (!this.canReadRecording(this.recordingConsentVersion))
+                return Object.freeze({ state: snapshot.state, startedAtMs: 0, durationMs: 0 });
+            return snapshot;
+        },
         /** 开始录屏，等待平台确认开始。 */
         start: (owner: ScopeContract): Promise<void> =>
-            this.calls.invokeImmediate(owner, (signal) => {
-                if (!this.adapter.recorder) throw unsupported('录屏分享');
-                return this.adapter.recorder.start(signal);
-            }),
+            this.calls.invoke(
+                owner,
+                async (signal) => {
+                    if (!this.adapter.recorder) throw unsupported('录屏分享');
+                    const version = this.privacy?.status.version;
+                    await this.adapter.recorder.start(signal);
+                    signal.throwIfAborted();
+                    this.recordingConsentVersion = version;
+                },
+                { immediate: true, consent: 'sdk.recorder.start' },
+            ),
         /** 停止录屏。ready 时用 videoPath 分享，too_short 时可提示重录。 */
-        stop: (owner: ScopeContract): Promise<RecorderStopResult> =>
-            this.calls.invokeImmediate(owner, (signal) => {
-                if (!this.adapter.recorder) throw unsupported('录屏分享');
-                return this.adapter.recorder.stop(signal);
-            }),
+        stop: async (owner: ScopeContract): Promise<RecorderStopResult> => {
+            const version = this.recordingConsentVersion;
+            const result = await this.calls.invoke(
+                owner,
+                (signal) => {
+                    if (!this.adapter.recorder) throw unsupported('录屏分享');
+                    return this.adapter.recorder.stop(signal);
+                },
+                { immediate: true, consent: 'sdk.recorder.stop' },
+            );
+            if (!this.canReadRecording(version)) throw new ForgeError('FORGE_PRIVACY_BLOCKED', '录屏授权已失效');
+            return result;
+        },
         /** 将一次已完成录制的本地视频路径交给宿主分享。 */
         shareVideo: (videoPath: string, owner: ScopeContract): Promise<void> =>
-            this.calls.invokeImmediate(
+            this.calls.invoke(
                 owner,
                 (signal) => {
                     if (!this.adapter.recorder) throw unsupported('录屏分享');
                     if (!videoPath.trim()) throw new SdkError('SDK_INPUT_INVALID', '录屏文件路径无效');
                     return this.adapter.recorder.shareVideo(videoPath, signal);
                 },
-                180000,
+                { immediate: true, consent: 'sdk.recorder.shareVideo', timeoutMs: 180000 },
             ),
     };
     /** 访问抖音侧边栏、快捷方式、游戏站、推荐流和录屏。 */
@@ -317,7 +357,7 @@ export class ChannelSdkSession {
                     if (!this.adapter.inputText) throw unsupported('安全文本输入');
                     return this.adapter.inputText(value, maxLength, signal);
                 },
-                180000,
+                { timeoutMs: 180000 },
             ),
     };
     /** 打开客服或调用宿主文本输入。 */
@@ -339,20 +379,26 @@ export class ChannelSdkSession {
             }),
         /** 检查隐私授权后将文本写入系统剪贴板。 */
         setClipboard: (text: string, owner: ScopeContract): Promise<void> =>
-            this.calls.invoke(owner, (signal) => {
-                this.privacy?.assertConsented('sdk.device.setClipboard');
-                const adapter = this.adapter;
-                if (!adapter.setClipboard) throw unsupported('写入剪贴板');
-                return adapter.setClipboard(text, signal);
-            }),
+            this.calls.invoke(
+                owner,
+                (signal) => {
+                    const adapter = this.adapter;
+                    if (!adapter.setClipboard) throw unsupported('写入剪贴板');
+                    return adapter.setClipboard(text, signal);
+                },
+                { consent: 'sdk.device.setClipboard' },
+            ),
         /** 检查隐私授权后读取系统剪贴板文字。 */
         getClipboard: (owner: ScopeContract): Promise<string> =>
-            this.calls.invoke(owner, (signal) => {
-                this.privacy?.assertConsented('sdk.device.getClipboard');
-                const adapter = this.adapter;
-                if (!adapter.getClipboard) throw unsupported('读取剪贴板');
-                return adapter.getClipboard(signal);
-            }),
+            this.calls.invoke(
+                owner,
+                (signal) => {
+                    const adapter = this.adapter;
+                    if (!adapter.getClipboard) throw unsupported('读取剪贴板');
+                    return adapter.getClipboard(signal);
+                },
+                { consent: 'sdk.device.getClipboard' },
+            ),
     };
 
     /** 读取进入参数并管理前后台监听。 */
@@ -412,7 +458,7 @@ export class ChannelSdkSession {
             assembling = false;
         }
         this.adapters = Array.from(instances);
-        this.simulation = this.adapter.simulation;
+        this.simulation = this.adapter.simulation === 'manual' ? undefined : this.adapter.simulation;
         this.rewarded = channelRewardedAds(this, services.clock, services.audio);
         this.capabilities = Object.freeze({
             auth: !!this.adapter.login,

@@ -1,0 +1,5 @@
+[
+  { "stageId": 1, "name": "青梅", "growMs": 1200 },
+  { "stageId": 2, "name": "蜜桃", "growMs": 1600 },
+  { "stageId": 3, "name": "金橙", "growMs": 2000 }
+]

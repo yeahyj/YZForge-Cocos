@@ -3,28 +3,8 @@ import { relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 
-/** Resolve authored symbols through imports/re-exports using the binding compiler's existing TS program. */
-export function indexViewDeclarations(root, layout, components, views) {
-    const { checker, program } = components;
-    const declarations = new Map(),
-        registrations = new Map(),
-        byId = new Map(),
-        diagnostics = [];
-    const bundlePaths = new Map(Object.entries(layout?.resourceBundles ?? {}).map(([path, name]) => [name, path]));
-    const helpers = resolve(root, 'assets/forge/runtime/cocos-views.ts');
-    const pathOf = (node) => toPosixPath(relative(root, node.getSourceFile().fileName));
-    const report = (code, message, node) => {
-        const tree = node.getSourceFile(),
-            pos = tree.getLineAndCharacterOfPosition(node.getStart(tree));
-        diagnostics.push(
-            createDiagnostic(code, message, {
-                root,
-                file: tree.fileName,
-                line: pos.line + 1,
-                column: pos.character + 1,
-            }),
-        );
-    };
+/** Both generation and the binding audit resolve keys through the same imports and initializers. */
+export function createDeclarationReader(checker) {
     const declarationOf = (expr) => {
         if (!expr) return;
         let symbol = ts.isShorthandPropertyAssignment(expr.parent)
@@ -68,6 +48,31 @@ export function indexViewDeclarations(root, layout, components, views) {
             (property && ts.isShorthandPropertyAssignment(property) ? property.name : undefined)
         );
     }
+    return { declarationOf, initializer, literal, keyArgs, field };
+}
+
+export function indexViewDeclarations(root, layout, components, views) {
+    const { checker, program } = components;
+    const { declarationOf, initializer, literal, keyArgs, field } = createDeclarationReader(checker);
+    const declarations = new Map(),
+        registrations = new Map(),
+        byId = new Map(),
+        diagnostics = [];
+    const bundlePaths = new Map(Object.entries(layout?.resourceBundles ?? {}).map(([path, name]) => [name, path]));
+    const helpers = resolve(root, 'assets/forge/runtime/cocos-views.ts');
+    const pathOf = (node) => toPosixPath(relative(root, node.getSourceFile().fileName));
+    const report = (code, message, node) => {
+        const tree = node.getSourceFile(),
+            pos = tree.getLineAndCharacterOfPosition(node.getStart(tree));
+        diagnostics.push(
+            createDiagnostic(code, message, {
+                root,
+                file: tree.fileName,
+                line: pos.line + 1,
+                column: pos.character + 1,
+            }),
+        );
+    };
     const owner = (file) => Object.keys(layout?.features ?? {}).find((dir) => file.startsWith(dir + '/'));
     const entryClasses = new Map();
     const bundles = new Set(Object.values(layout?.features ?? {}));

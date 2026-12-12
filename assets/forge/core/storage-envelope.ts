@@ -1,52 +1,6 @@
 import type { PersistKey, PersistReadResult, StorageBackend } from '../contracts';
 import { ForgeError, forgeInvariant } from './errors';
-
-/** 对接微信、抖音等小游戏的同步键值存储接口。 */
-export interface MiniGameStorageApi {
-    /** 按原始键读取宿主存储值。 */
-    getStorageSync(key: string): unknown;
-    /** 列出宿主已有存储键，帮助区分缺键与空值。 */
-    getStorageInfoSync(): { keys: string[] };
-    /** 把字符串写入指定宿主键。 */
-    setStorageSync(key: string, value: string): void;
-    /** 删除指定宿主键。 */
-    removeStorageSync(key: string): void;
-}
-
-/** 将小游戏的同步存储 API 适配成框架后端。读取会区分缺键与已经写入的空字符串。 */
-export function createMiniGameStorageBackend(api: MiniGameStorageApi | undefined): StorageBackend {
-    forgeInvariant(
-        api !== undefined &&
-            typeof api.getStorageSync === 'function' &&
-            typeof api.getStorageInfoSync === 'function' &&
-            typeof api.setStorageSync === 'function' &&
-            typeof api.removeStorageSync === 'function',
-        'FORGE_STORAGE_BACKEND_UNAVAILABLE',
-        'Mini-game synchronous storage APIs are required',
-    );
-    return {
-        storageIdentity: api,
-        getItem(key: string): string | null {
-            const value = api.getStorageSync(key);
-            if (typeof value === 'string' && value.length > 0) {
-                return value;
-            }
-            const keys = api.getStorageInfoSync()?.keys;
-            forgeInvariant(Array.isArray(keys), 'FORGE_STORAGE_BACKEND_INVALID', 'Storage key list unavailable');
-            if (!keys.includes(key)) {
-                return null;
-            }
-            // Key exists with empty/corrupted value — return '' so dual-slot recovery falls back to @backup/!
-            return '';
-        },
-        setItem(key: string, value: string): void {
-            api.setStorageSync(key, value);
-        },
-        removeItem(key: string): void {
-            api.removeStorageSync(key);
-        },
-    };
-}
+import { miniGameDisk } from './storage-minigame';
 
 /** 为字符串计算确定性的 32 位 FNV-1a 十六进制校验值，用来检测存档或收据数据变化。 */
 export function computeChecksum(input: string): string {
@@ -59,9 +13,9 @@ export function computeChecksum(input: string): string {
 }
 
 /** 一份双槽存档的版本、序号、校验值与序列化内容。 */
-export interface EnvelopeV1 {
+export interface EnvelopeV2 {
     /** 标识当前存档封装格式。 */
-    readonly format: 'forge-save-v1';
+    readonly format: 'forge-save-v2';
     /** 业务数据结构版本。 */
     readonly version: number;
     /** 此键的写入序号。 */
@@ -90,8 +44,8 @@ export function encodeEnvelope<T>(key: PersistKey<T>, value: T, seq: number): st
         `JSON roundtrip failed validation for key "${key.id}"`,
     );
     const checksum = computeChecksum(`${key.version}:${seq}:${payload}`);
-    const env: EnvelopeV1 = {
-        format: 'forge-save-v1',
+    const env: EnvelopeV2 = {
+        format: 'forge-save-v2',
         version: key.version,
         seq,
         checksum,
@@ -101,7 +55,7 @@ export function encodeEnvelope<T>(key: PersistKey<T>, value: T, seq: number): st
 }
 
 /** 只解析并验证封装。日志重放无业务类型信息，仍须与普通存档共用同一条校验路径。 */
-export function parseEnvelope(raw: string, id: string): EnvelopeV1 {
+export function parseEnvelope(raw: string, id: string): EnvelopeV2 {
     let parsed: unknown;
     try {
         parsed = JSON.parse(raw);
@@ -113,8 +67,8 @@ export function parseEnvelope(raw: string, id: string): EnvelopeV1 {
         'FORGE_STORAGE_CORRUPT',
         `Malformed envelope in "${id}"`,
     );
-    const env = parsed as Partial<EnvelopeV1>;
-    forgeInvariant(env.format === 'forge-save-v1', 'FORGE_STORAGE_CORRUPT', `Unknown envelope format in "${id}"`);
+    const env = parsed as Partial<EnvelopeV2>;
+    forgeInvariant(env.format === 'forge-save-v2', 'FORGE_STORAGE_CORRUPT', `Unknown envelope format in "${id}"`);
     forgeInvariant(
         typeof env.version === 'number' && Number.isSafeInteger(env.version) && env.version > 0,
         'FORGE_STORAGE_CORRUPT',
@@ -136,7 +90,7 @@ export function parseEnvelope(raw: string, id: string): EnvelopeV1 {
         'FORGE_STORAGE_CHECKSUM_MISMATCH',
         `Checksum mismatch in "${id}"`,
     );
-    return env as EnvelopeV1;
+    return env as EnvelopeV2;
 }
 
 /** 验证存档封装、版本和校验值，必要时执行迁移，返回业务值、序号及迁移标记。 */
@@ -168,9 +122,9 @@ export function hasReadValue<T>(res: PersistReadResult<T>): res is {
     return res.status !== 'corrupted' && res.status !== 'incompatible';
 }
 
-/** 账本保留当前归档和历史歧义查询的键空间。 */
+/** 账本保留收据归档的键空间。 */
 export function isReceiptArchiveId(id: string): boolean {
-    return id.startsWith('receipt/') || id.startsWith('receipt.');
+    return id.startsWith('receipt/');
 }
 
 /** 普通存档和账本本体不能占用收据归档的物理键。 */
@@ -191,50 +145,37 @@ export function slotPaths(prefix: string, keyId: string): { primary: string; bac
     };
 }
 
-/** 读取已有主备槽，缺键返回 undefined。供没有默认值的归档使用，避免预查后再读盘。 */
+function readSlot<T>(key: PersistKey<T>, raw: string, backup: boolean): PersistReadResult<T> {
+    try {
+        const { migrated, value, seq } = decodeEnvelope(key, raw);
+        return Object.freeze({ status: backup ? 'recovered' : migrated ? 'migrated' : 'loaded', value, seq });
+    } catch (error) {
+        if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') {
+            return Object.freeze({ status: 'incompatible' });
+        }
+        return Object.freeze({ status: 'corrupted' });
+    }
+}
+
+/** 普通键主槽有效即返回。经济数据比对主备，拒绝同序号不同内容或任一副本版本过新。 */
 export function readStoredSlot<T>(
     backend: Pick<StorageBackend, 'getItem'>,
     prefix: string,
     key: PersistKey<T>,
+    mode: 'primary' | 'newest' = 'primary',
 ): PersistReadResult<T> | undefined {
     const paths = slotPaths(prefix, key.id);
     const rawPrimary = backend.getItem(paths.primary);
-    if (rawPrimary !== null) {
-        try {
-            const decoded = decodeEnvelope(key, rawPrimary);
-            return Object.freeze({
-                status: decoded.migrated ? 'migrated' : 'loaded',
-                value: decoded.value,
-                seq: decoded.seq,
-            });
-        } catch (error) {
-            if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') {
-                return Object.freeze({ status: 'incompatible' });
-            }
-        }
-    }
+    const primary = rawPrimary === null ? undefined : readSlot(key, rawPrimary, false);
+    if (primary?.status === 'incompatible' || (mode === 'primary' && primary && hasReadValue(primary))) return primary;
 
     const rawBackup = backend.getItem(paths.backup);
-    if (rawBackup !== null) {
-        try {
-            const decoded = decodeEnvelope(key, rawBackup);
-            return Object.freeze({
-                status: 'recovered',
-                value: decoded.value,
-                seq: decoded.seq,
-            });
-        } catch (error) {
-            if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') {
-                return Object.freeze({ status: 'incompatible' });
-            }
-        }
-    }
-
-    // Distinguish genuinely absent keys from existing corrupted data with no valid backup!
-    if (rawPrimary !== null || rawBackup !== null) {
-        return Object.freeze({ status: 'corrupted' });
-    }
-    return undefined;
+    if (rawBackup === null || rawBackup === rawPrimary) return primary;
+    const backup = readSlot(key, rawBackup, true);
+    if (!primary || !hasReadValue(primary) || backup.status === 'incompatible') return backup;
+    if (!hasReadValue(backup) || primary.seq > backup.seq) return primary;
+    if (backup.seq > primary.seq) return backup;
+    return Object.freeze({ status: 'corrupted' });
 }
 
 /** 读取一份带版本和校验的主备存档，只有两个槽都缺失时才采用默认值。 */
@@ -242,8 +183,9 @@ export function readDualSlot<T>(
     backend: Pick<StorageBackend, 'getItem'>,
     prefix: string,
     key: PersistKey<T>,
+    mode: 'primary' | 'newest' = 'primary',
 ): PersistReadResult<T> {
-    const stored = readStoredSlot(backend, prefix, key);
+    const stored = readStoredSlot(backend, prefix, key, mode);
     if (stored) return stored;
     const fallback = key.defaultValue();
     forgeInvariant(key.validate(fallback), 'FORGE_STORAGE_INVALID', `defaultValue() invalid for "${key.id}"`);
@@ -282,42 +224,55 @@ export function writeDualSlot<T>(
     // 事务主备槽通常完全相同。仅对不同的数据做第二次解析，仍拒绝覆盖任何较高版本。
     const validPreviousBackup = rawBackup === rawPrimary ? validPreviousPrimary : validSlot(key, rawBackup);
 
+    // 普通键没有 WAL。先核算备份和主槽同时占用的容量，预算不足时不触碰任何副本。
+    const mini = miniGameDisk(backend);
+    if (mini?.budgetBytes !== undefined) {
+        const backup = validPreviousPrimary ?? validPreviousBackup ?? encoded;
+        mini.checkBudget(paths.backup, backup, new Map([[paths.primary, encoded]]));
+    }
+
     let stagedInitialBackup = false;
+    let attemptedPrimary = false;
     try {
         if (validPreviousPrimary !== null) {
-            // Preserve previous valid primary in @backup/ BEFORE mutating primary;
-            // if primary write subsequently fails, both slots still resolve to `validPreviousPrimary`!
             if (rawBackup !== validPreviousPrimary) backend.setItem(paths.backup, validPreviousPrimary);
-            backend.setItem(paths.primary, encoded);
-        } else if (validPreviousBackup !== null) {
-            // Primary was damaged while @backup/ held the last valid snapshot; keep @backup/ intact and write primary!
-            backend.setItem(paths.primary, encoded);
-        } else {
-            // First commit ever (`rawPrimary === null && rawBackup === null`):
-            // Stage @backup/ first and commit primary second; if primary fails, roll back @backup/
-            // so restart never observes a half-committed value that threw in memory!
-            backend.setItem(paths.backup, encoded);
+        } else if (validPreviousBackup === null) {
+            // 宿主可能先改变磁盘，再以异常返回。调用前记录备份已进入写入阶段。
             stagedInitialBackup = true;
-            backend.setItem(paths.primary, encoded);
+            backend.setItem(paths.backup, encoded);
         }
+        attemptedPrimary = true;
+        backend.setItem(paths.primary, encoded);
     } catch (error) {
-        if (stagedInitialBackup) {
+        const rollbackErrors: unknown[] = [];
+        if (attemptedPrimary) {
             try {
-                if (rawBackup === null) {
-                    backend.removeItem(paths.backup);
-                } else {
-                    backend.setItem(paths.backup, rawBackup);
+                if (backend.getItem(paths.primary) === encoded) {
+                    if (rawPrimary === null) backend.removeItem(paths.primary);
+                    else backend.setItem(paths.primary, rawPrimary);
                 }
-            } catch {
-                /* Best-effort rollback on catastrophic storage hardware fault. */
+            } catch (failure) {
+                rollbackErrors.push(failure);
             }
         }
-        if (error instanceof ForgeError && error.code === 'FORGE_STORAGE_INCOMPATIBLE') {
+        if (stagedInitialBackup) {
+            try {
+                if (rawBackup === null) backend.removeItem(paths.backup);
+                else backend.setItem(paths.backup, rawBackup);
+            } catch (failure) {
+                rollbackErrors.push(failure);
+            }
+        }
+        if (
+            error instanceof ForgeError &&
+            (error.code === 'FORGE_STORAGE_INCOMPATIBLE' || error.code === 'FORGE_STORAGE_BUDGET_EXCEEDED')
+        ) {
             throw error;
         }
         throw new ForgeError('FORGE_STORAGE_WRITE_FAILED', `Failed writing storage key "${key.id}"`, {
             keyId: key.id,
             error,
+            rollbackErrors,
         });
     }
 }

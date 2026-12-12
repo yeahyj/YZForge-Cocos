@@ -22,6 +22,8 @@ export const LobbyAssets = Object.freeze({
     homePrefab: defineAssetKey<'Prefab'>('lobby/home-prefab', 'res-lobby', 'prefabs/LobbyHomePage', 'Prefab'),
     /** 商店弹窗预制体。 */
     shopPrefab: defineAssetKey<'Prefab'>('lobby/shop-prefab', 'res-lobby', 'prefabs/LobbyShopPopup', 'Prefab'),
+    /** 从作物表提取的大厅选关索引。 */
+    stages: defineAssetKey<'JsonAsset'>('lobby/stages', 'res-lobby', 'config/stages', 'JsonAsset'),
     /** 大厅资源包中的商品 JSON 表。 */
     shopItemsTable: defineAssetKey<'JsonAsset'>('lobby/shop-items', 'res-lobby', 'config/shop-items', 'JsonAsset'),
     /** 商品图标：每日补给礼盒。 */

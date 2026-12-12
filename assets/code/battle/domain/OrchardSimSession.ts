@@ -10,6 +10,7 @@ import {
     projectSlice,
 } from '@forge/kits/simulation';
 import type { Crop } from '@code/shared/contracts/cfg/schema';
+import { ORCHARD_LANE_MS } from '@code/shared/contracts/battle-contract';
 
 /** 供界面读取的一块果园地块快照。 */
 export interface OrchardPlotView {
@@ -107,11 +108,11 @@ export class OrchardSimSession {
         const assigned = assignWork(this.queue, !this.activeJob, (job) => job % 2)!;
         this.activeJob = assigned;
         const path = OrchardSimSession.lanes.route(this.pickerStation, assigned.station)!;
-        const travelSec = path.reduce(
+        const distance = path.reduce(
             (acc, pt, idx) => (idx === 0 ? 0 : acc + Math.hypot(pt.x - path[idx - 1].x, pt.y - path[idx - 1].y)),
             0,
         );
-        const travelUs = Math.round(travelSec * 1_000_000);
+        const travelUs = Math.round(distance * ORCHARD_LANE_MS * 1_000);
         const growUs = Math.round(this.crop.growMs * 1_000);
         this.roundStartUs = this.clock.nowUs;
         this.roundDurationUs = Math.max(1, travelUs, growUs);

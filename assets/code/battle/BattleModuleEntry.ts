@@ -1,6 +1,7 @@
 import { _decorator, type Node } from 'cc';
 import { registerViews } from '@forge/runtime/cocos-views';
-import type { BattleInstallContext, FeatureBundleInstaller } from '@code/shared/contracts/app-contract';
+import type { FeatureBundleInstaller } from '@forge/contracts';
+import type { BattleInstallContext } from '@code/shared/contracts/app-contract';
 import { BATTLE_ENTRY_CLASS } from '@code/shared/contracts/battle-contract';
 import { StagePage } from './stage/BattleStagePage';
 const { ccclass } = _decorator;

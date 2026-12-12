@@ -5,12 +5,12 @@ import { _decorator, Color, Sprite, view, type Button, type Node } from 'cc';
 import type { RedDotEngineContract, UIManagerContract, ViewSessionHandle } from '@forge/contracts';
 import { computed, effect } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
-import { BattleStagePageKey, ORCHARD_STAGES, type BattleStageParams } from '@code/shared/contracts/battle-contract';
+import { BattleStagePageKey, type BattleStageParams } from '@code/shared/contracts/battle-contract';
 import { TbShopItems } from '@code/shared/contracts/cfg/schema';
 import { LobbyAssets, LobbyHomePageKey, LobbyRedDots, LobbyShopPopupKey } from '@code/shared/contracts/lobby-contract';
 import type { AccountStore } from '../account/AccountStore';
 import { LobbyHomePageBinding } from './LobbyHomePageBinding';
-import { LobbyHomeViewModel } from './LobbyHomeViewModel';
+import { LobbyHomeViewModel, StageCatalog } from './LobbyHomeViewModel';
 
 const { ccclass } = _decorator;
 
@@ -25,6 +25,8 @@ export interface LobbyHomeDeps {
     readonly account: AccountStore;
     /** 商品配置表，用于数据驱动商店免费红点。 */
     readonly shopTable: TbShopItems;
+    /** 大厅分包的轻量关卡索引。 */
+    readonly stages: StageCatalog;
     /** 打开商店弹窗或进入果园。 */
     readonly ui: UIManagerContract<Node>;
     /** 把商店免费补给资格显示为红点。 */
@@ -39,7 +41,7 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
     /** 订阅当前会话的钱包与关卡数据，连接红点与各按钮点击处理。 */
     protected override onBind(session: ViewSessionHandle<void, void>, deps: LobbyHomeDeps): void {
         const { account, shopTable, ui, redDots, toasts } = deps;
-        const vm = new LobbyHomeViewModel(account);
+        const vm = new LobbyHomeViewModel(account, deps.stages);
 
         this.lblTitle.string = '阳光果园';
 
@@ -63,16 +65,32 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
         applyViewportLayout();
         watchCocosViewport(session.scope, applyViewportLayout, this.node, false);
 
-        const stageTabs = [
-            { stage: ORCHARD_STAGES[0], button: this.btnStage1, label: this.lblStage1 },
-            { stage: ORCHARD_STAGES[1], button: this.btnStage2, label: this.lblStage2 },
-            { stage: ORCHARD_STAGES[2], button: this.btnStage3, label: this.lblStage3 },
-        ] as const;
+        this.bindText(this.lblGold, vm.goldText);
+        this.bindText(this.lblDiamonds, vm.diamondsText);
+        this.bindText(this.lblPlay, vm.playCaption);
+        this.bindText(this.lblStageHint, vm.stageHint);
 
-        for (const tab of stageTabs) {
-            tab.label.string = `${tab.stage.stageId} · ${tab.stage.label}`;
-            this.bindClick(tab.button, () => vm.selectStage(tab.stage.stageId));
-        }
+        const stageTabs = [
+            { button: this.btnStage1, label: this.lblStage1 },
+            { button: this.btnStage2, label: this.lblStage2 },
+            { button: this.btnStage3, label: this.lblStage3 },
+        ] as const;
+        stageTabs.forEach(({ button, label }, index) => {
+            this.bindVisible(button.node, () => !!vm.tabs()[index]);
+            this.bindText(label, () => vm.tabs()[index]?.caption ?? '');
+            this.bindClick(button, () => vm.activateTab(index));
+            const sprite = button.node.getComponent(Sprite);
+            const active = computed(() => {
+                const tab = vm.tabs()[index];
+                return tab?.kind === 'stage' && tab.stageId === vm.selectedStageId();
+            });
+            if (sprite) this.bindColor(sprite, () => (active() ? ACTIVE_TAB_TINT : IDLE_TAB_TINT));
+            this.bindColor(label, () => (active() ? ACTIVE_TAB_TEXT : IDLE_TAB_TEXT));
+            effect(() => {
+                const scale = active() ? 1.06 : 0.98;
+                button.node.setScale(scale, scale, 1);
+            }, session.scope);
+        });
 
         // 数据驱动红点：完全由 TbShopItems 中是否存在可领免费商品决定，零硬编码商品 ID
         redDots.bindSignal(
@@ -82,29 +100,10 @@ export class LobbyHomePage extends LobbyHomePageBinding<void, void, LobbyHomeDep
         );
         redDots.bindNode(LobbyRedDots.shopFree, this.nodeShopRed, session.scope);
 
-        effect(() => {
-            this.lblGold.string = vm.goldText();
-            this.lblDiamonds.string = vm.diamondsText();
-        }, session.scope);
-
-        effect(() => {
-            this.lblPlay.string = vm.playCaption();
-            this.lblStageHint.string = vm.stageHint();
-
-            const activeId = vm.selectedStageId();
-            for (const tab of stageTabs) {
-                const selected = tab.stage.stageId === activeId;
-                const spr = tab.button.node.getComponent(Sprite);
-                if (spr) spr.color = selected ? ACTIVE_TAB_TINT : IDLE_TAB_TINT;
-                tab.label.color = selected ? ACTIVE_TAB_TEXT : IDLE_TAB_TEXT;
-                const scale = selected ? 1.06 : 0.98;
-                tab.button.node.setScale(scale, scale, 1);
-            }
-        }, session.scope);
-
         // 准备分包期间窗口尚未挂载，重复点击不能再开一层商店或额外预留局号。
         let navigating = false;
         const bindNavigation = (button: Button, open: () => Promise<void>) => {
+            this.bindPress(button);
             this.bindClick(button, () => {
                 if (navigating) return;
                 navigating = true;
@@ -148,9 +147,14 @@ export const HomePage = definePage({
     key: LobbyHomePageKey,
     prefab: LobbyAssets.homePrefab,
     component: LobbyHomePage,
-    tests: ['tests/starter-slices.test.ts', 'tests/slice-reactivity.test.ts', 'tools/forge/preview-smoke.mjs'],
+    tests: [
+        'tests/starter-slices.test.ts',
+        'tests/slice-reactivity.test.ts',
+        'tests/sample-game.test.ts',
+        'tools/forge/preview-smoke.mjs',
+    ],
     cache: 'keepOne',
-    tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems] },
+    tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems], stages: [LobbyAssets.stages, StageCatalog] },
     prepare({ account, ui, redDots, toasts }: LobbyViewContext, _params, tables) {
         return { account, ui, redDots, toasts, ...tables };
     },

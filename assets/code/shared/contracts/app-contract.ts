@@ -44,9 +44,3 @@ export interface BattleInstallContext<TNode> extends ViewModuleContext<TNode> {
     /** 把本局原始奖励交给钱包并返回结算状态。 */
     readonly settleBattle: SettleBattle;
 }
-
-/** 代码分包入口约定。启动层加载入口类后调用 install。 */
-export interface FeatureBundleInstaller<C> {
-    /** 安装在入口加载完成后执行，视图注册统一归属于分包作用域。 */
-    install(context: C): void;
-}

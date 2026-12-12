@@ -18,7 +18,13 @@ const auditFlags = {
 };
 const commandOptions = {
     check: { ...auditFlags, fix: switchOption },
-    explain: {},
+    doctor: { editor: switchOption },
+    impact: {},
+    test: { 'dry-run': switchOption },
+    inspect: { url: stringOption },
+    replay: { url: stringOption, screenshots: stringOption },
+    explain: { context: switchOption },
+    new: { layer: stringOption, 'dry-run': switchOption, write: switchOption },
     'ui-scaffold': {},
     config: checkOptions,
     luban: checkOptions,
@@ -40,7 +46,13 @@ const allOptions = Object.assign({ help: switchOption }, ...Object.values(comman
 
 const usage = {
     check: '检查架构、分包、表和绑定。--fix 补全映射并更新绑定',
-    explain: '列出全部视图。传入 viewId 查看入口、脚本、绑定、Prefab、表和测试',
+    doctor: '检查项目环境，可加 --editor 检查 Creator 连接',
+    impact: '传入文件或视图 ID，分析影响范围',
+    test: '传入文件或视图 ID，运行关联测试。--dry-run 只列出计划',
+    inspect: '读取运行中的预览状态，可传 --url 指定预览地址',
+    replay: '传入场景 JSON 文件，在 --url 回放。--screenshots 指定截图目录',
+    explain: '列出视图或传入 viewId 查看入口、脚本、绑定、Prefab、表和测试。--context 展开上下文',
+    new: 'new <popup|page|slice|store> <lobby|battle>.<name> 预览改动。slice 默认 page，可选 --layer popup。--write 在 Creator 中创建',
     'ui-scaffold': '传入 viewId，在 Creator 中创建根 Prefab 和绑定',
     config: '生成 Luban 表和类型。--check 只校验',
     luban: 'config 的别名',
@@ -128,17 +140,18 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
     if (flags.help) return helpReport(parsed.positionals[0]);
     const invalidFlag = Object.keys(flags).find((key) => !Object.hasOwn(commandOptions[command], key));
-    if (
-        invalidFlag ||
-        (command === 'ui-scaffold' ? extra.length !== 1 : extra.length > (command === 'explain' ? 1 : 0))
-    ) {
+    const required =
+        { new: 2, 'ui-scaffold': 1, impact: 1, test: 1, replay: 1, explain: flags.context ? 1 : 0 }[command] ?? 0;
+    const maximum = command === 'explain' ? 1 : required;
+    if (invalidFlag || extra.length > maximum) {
         const unexpected = invalidFlag ? '--' + invalidFlag : extra.at(-1);
-        if (!unexpected)
-            return createCliReport(command, [
-                createDiagnostic('FORGE_CLI_ARGS', 'Expected a viewId.', { hint: 'npm run forge -- explain' }),
-            ]);
         return createCliReport(command, [
             createDiagnostic('FORGE_CLI_ARGS', `Unexpected argument "${unexpected}" for ${command}.`),
+        ]);
+    }
+    if (extra.length < required || extra.some((arg) => !arg.trim())) {
+        return createCliReport(command, [
+            createDiagnostic('FORGE_CLI_ARGS', 'Missing argument for ' + command, { hint: usage[command] }),
         ]);
     }
     const emptyFlag = Object.keys(flags).find(
@@ -168,6 +181,15 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
     }
     const auditOptions = { channel: flags.channel, buildDir: flags.buildDir, budgetOverrides };
     const project = await readForgeProjectConfig(root);
+
+    if (command === 'new') {
+        const { generateFeature } = await import('./new-feature.mjs');
+        return generateFeature(root, project, extra, flags);
+    }
+    if (flags.context || ['doctor', 'impact', 'test', 'inspect', 'replay'].includes(command)) {
+        const { runDeveloperCommand } = await import('./developer.mjs');
+        return runDeveloperCommand(root, project, command, extra, flags);
+    }
 
     if (command === 'luban-setup') {
         const { setupLubanToolchain } = await import('./luban.mjs');

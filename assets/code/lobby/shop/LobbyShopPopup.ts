@@ -1,9 +1,9 @@
 import { LobbyAssets, LobbyShopPopupKey, resolveShopIconAsset } from '@code/shared/contracts/lobby-contract';
 import type { LobbyViewContext } from '../LobbyModuleEntry';
 import { NodePool } from '@forge/runtime';
-import { assignScopedSpriteFrame, createCocosNodeHost, watchCocosViewport } from '@forge/runtime/cocos-bridge';
+import { createCocosNodeHost, watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePopup } from '@forge/runtime/cocos-views';
-import { _decorator, Color, Graphics, isValid, Layout, view, type Node } from 'cc';
+import { _decorator, Color, Graphics, Layout, view, type Node } from 'cc';
 import type { AssetCacheContract, ViewSessionHandle } from '@forge/contracts';
 import { effect, forgeInvariant } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
@@ -63,14 +63,11 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
         applyViewportFit();
         watchCocosViewport(session.scope, applyViewportFit, this.nodeViewportFit, false);
 
-        effect(() => {
-            this.lblGold.string = vm.goldText();
-            this.lblDiamonds.string = vm.diamondsText();
-        }, session.scope);
+        this.bindText(this.lblGold, vm.goldText);
+        this.bindText(this.lblDiamonds, vm.diamondsText);
 
         // 点击和订阅随交互结束。卡片及其贴图保留到退场动画播完，再归还到该弹窗的模板池。
         const { visualScope } = session;
-        const iconDisplay = visualScope.child('shop-icons');
         for (const item of vm.items) {
             let pool = this.cardPools.get(item.cardStyle);
             if (!pool) {
@@ -90,20 +87,7 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
             );
             card.btnAction.node.name = `btn_goods_${item.id}`;
 
-            if (card.sprIcon) {
-                const iconTarget = card.sprIcon;
-                const iconKey = resolveShopIconAsset(item.iconKey);
-                void assets
-                    .acquire(iconKey, visualScope)
-                    .then((lease) => {
-                        if (!visualScope.disposed && isValid(iconTarget, true)) {
-                            assignScopedSpriteFrame(iconDisplay, iconTarget, lease.asset);
-                        }
-                    })
-                    .catch((error: unknown) => {
-                        if (!session.scope.disposed) console.error('[Shop] Failed loading icon', item.iconKey, error);
-                    });
-            }
+            if (card.sprIcon) this.bindSprite(card.sprIcon, () => resolveShopIconAsset(item.iconKey), assets);
 
             const itemSig = vm.itemView(item.id);
             effect(() => {
@@ -160,7 +144,12 @@ export const ShopPopup = definePopup({
     key: LobbyShopPopupKey,
     prefab: LobbyAssets.shopPrefab,
     component: LobbyShopPopup,
-    tests: ['tests/starter-slices.test.ts', 'tests/slice-reactivity.test.ts', 'tools/forge/preview-smoke.mjs'],
+    tests: [
+        'tests/starter-slices.test.ts',
+        'tests/slice-reactivity.test.ts',
+        'tests/sample-game.test.ts',
+        'tools/forge/preview-smoke.mjs',
+    ],
     cache: 'keepOne',
     tables: { shopTable: [LobbyAssets.shopItemsTable, TbShopItems] },
     prepare({ account, assets, toasts }: LobbyViewContext, _params, tables) {

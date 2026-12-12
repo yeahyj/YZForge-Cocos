@@ -104,7 +104,7 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
     const adapter: SdkAdapter = {
         id: platform,
         interstitial: host.createInterstitialAd
-            ? (id, signal) => {
+            ? (id, signal, onShown) => {
                   if (adCleanupFailed) throw new SdkError('SDK_AD_CLEANUP_FAILED', '上一个广告未能完整清理');
                   return createInterstitial(
                       () => host.createInterstitialAd!({ adUnitId: id }),
@@ -113,6 +113,7 @@ export function createMiniGameSdkAdapter(platform: 'wechat' | 'douyin', host: Mi
                       () => {
                           adCleanupFailed = true;
                       },
+                      onShown,
                   );
               }
             : undefined,

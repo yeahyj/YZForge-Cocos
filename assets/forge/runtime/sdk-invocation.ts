@@ -1,8 +1,15 @@
+import { ForgeError } from '../core/errors';
 import type { ScopeContract } from '../contracts';
 import { createOperationController, type HttpAbortSignal } from './http';
 import { SdkError } from './sdk-contracts';
 import { scopeDisposedError } from './sdk-lifecycle';
 import type { ChannelSdkSession } from './channel-sdk-session';
+
+interface InvocationOptions {
+    readonly consent?: string;
+    readonly timeoutMs?: number;
+    readonly immediate?: boolean;
+}
 
 /** 同一会话中的渠道调用。业务等待受超时和作用域约束，底层任务则一直追踪到物理结束。 */
 export class SdkInvocations {
@@ -11,19 +18,34 @@ export class SdkInvocations {
 
     constructor(private readonly sdk: ChannelSdkSession) {}
 
+    inspect() {
+        const reward = this.sdk.rewarded.state.peek();
+        const pending = this.active.size + Number(reward === 'loading' || reward === 'showing');
+        return Object.freeze({ pending, physical: this.physical.size });
+    }
+
     /** 在已就绪的会话中执行渠道请求。 */
     invoke<T>(
         owner: ScopeContract,
         action: (signal: HttpAbortSignal) => Promise<T>,
-        timeoutMs = this.sdk.config.sdk.timeoutMs,
-        immediate = false,
+        options: InvocationOptions = {},
     ): Promise<T> {
         if (owner.disposed) return Promise.reject(scopeDisposedError(owner));
-        if (this.sdk.owner.disposed || this.sdk.operations.phase === 'closed')
+        if (this.sdk.owner.disposed || this.sdk.operations.isClosed)
             return Promise.reject(scopeDisposedError(this.sdk.owner));
         if (this.sdk.operations.phase !== 'ready')
             return Promise.reject(new SdkError('SDK_NOT_READY', 'SDK 尚未完成初始化'));
-        return owner.guardAsync(this.run(owner, action, timeoutMs, 'sdk.operation', immediate), undefined, 'sdk');
+        return owner.guardAsync(
+            this.run(
+                owner,
+                action,
+                options.timeoutMs ?? this.sdk.config.sdk.timeoutMs,
+                options.consent ?? 'sdk.operation',
+                options,
+            ),
+            undefined,
+            'sdk',
+        );
     }
 
     /** 同步发起要求用户手势的渠道调用，保留与普通调用相同的清理语义。 */
@@ -32,7 +54,7 @@ export class SdkInvocations {
         action: (signal: HttpAbortSignal) => Promise<T>,
         timeoutMs?: number,
     ): Promise<T> {
-        return this.invoke(owner, action, timeoutMs, true);
+        return this.invoke(owner, action, { timeoutMs, immediate: true });
     }
 
     /** 启动阶段与就绪阶段共用同一条超时、取消和结果处理路径。 */
@@ -41,18 +63,20 @@ export class SdkInvocations {
         action: (signal: HttpAbortSignal) => Promise<T>,
         timeoutMs: number,
         label: string,
-        immediate = false,
+        { consent, immediate }: InvocationOptions = {},
     ): Promise<T> {
         return new Promise<T>((resolve, reject) => {
             const controller = createOperationController();
             let done = false;
             let detachOwner = () => {};
+            let detachPrivacy = () => {};
             const finish = (success: boolean, value: unknown) => {
                 if (done) return;
                 done = true;
                 this.active.delete(abort);
                 clearTimeout(timer);
                 detachOwner();
+                detachPrivacy();
                 if (!success) controller.abort(value);
                 controller.dispose();
                 if (success) resolve(value as T);
@@ -69,6 +93,13 @@ export class SdkInvocations {
                 return action(controller.signal);
             };
             try {
+                const privacy = this.sdk.privacy;
+                if (consent && privacy) {
+                    privacy.assertConsented(consent);
+                    detachPrivacy = privacy.status.subscribe(() => {
+                        if (!privacy.consented) abort(new ForgeError('FORGE_PRIVACY_BLOCKED', '授权已撤销'));
+                    }, owner);
+                }
                 const task = immediate ? Promise.resolve(start()) : Promise.resolve().then(start);
                 void this.track(task, label).then((value) => finish(true, value), abort);
             } catch (error) {

@@ -15,6 +15,8 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, pref
   - Keep `*ViewModel.ts` 100% free of `'cc'` and `@forge/runtime` imports (`FORGE_VIEWMODEL_UI_DEPENDENCY`).
 - **One `@ccclass` per File** (`FORGE_MULTIPLE_CCCLASS_IN_FILE`) and **Strict Alias Parity** between `tsconfig.json` and `import-map.json` (`FORGE_ALIAS_MISMATCH`).
 
+For the shortest path through a change, see [development.md](../../../docs/development.md). Start with `npm run --silent forge -- doctor`. Use `explain <viewId> --context` and `impact <file-or-view>` to locate code and tests. `test <target> --dry-run` lists associated Node tests, and removing the flag runs them. Create a full slice with `new popup lobby.settings` or `new page battle.results`. Inspect the default preview before using `--write` with Creator open. Use `new store PlayerStore` for a Store without a view. Prefer the built-in scoped [bindings](../../../docs/view-bindings.md), [gameplay kits](../../../docs/optional-kits.md) and [storage API](../../../docs/save-v2.md). Run `npm run generate` followed by `npm run verify`. With Creator browser preview enabled, `npm run devtools` records clicks and `npm run forge -- replay tests/scenarios/shop.json` checks repeated open and close cycles.
+
 ## 2. Forge & Luban CLI Commands (`npm run forge -- <cmd>`)
 
 | Task                                                                                         | Command                                                                                                   |

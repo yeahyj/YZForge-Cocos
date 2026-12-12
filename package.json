@@ -25,6 +25,8 @@
         "format:check": "prettier . --check",
         "test": "node --import ./tools/forge/register-tests.mjs --test tests/*.test.ts",
         "bench": "node --import ./tools/forge/register-tests.mjs tools/forge/bench.mjs",
+        "devtools": "node tools/forge/devtools.mjs",
+        "test:devtools": "node tools/forge/devtools-smoke.mjs",
         "test:preview": "node tools/forge/preview-smoke.mjs",
         "mcp": "node tools/forge/mcp.mjs",
         "verify": "npm run lint && npm run format:check && npm run check && npm run typecheck && npm test",

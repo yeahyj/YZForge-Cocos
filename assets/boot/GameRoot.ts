@@ -1,104 +1,15 @@
-import {
-    _decorator,
-    Button,
-    Color,
-    Game,
-    game,
-    Graphics,
-    Label,
-    LabelOutline,
-    Node,
-    sys,
-    UIOpacity,
-    UITransform,
-} from 'cc';
-import { BYTEDANCE, WECHAT } from 'cc/env';
-import type { StorageBackend } from '@forge/contracts';
-import {
-    CalendarClock,
-    ForgeError,
-    PersistStore,
-    type Scope,
-    TransactionalPersistStore,
-    createMiniGameStorageBackend,
-    acquireWebStorageWriter,
-    type MiniGameStorageApi,
-} from '@forge/core';
-import { AndroidBackRouter, AssetCache, RedDotEngine, ToastQueue, UIManager } from '@forge/runtime';
-import {
-    bindCocosAndroidBackKey,
-    createCocosAssetDriver,
-    createCocosClockDriver,
-    createCocosNodeHost,
-    loadCocosCodeBundleEntry,
-    onCocosFrame,
-    onceCocosFrame,
-} from '@forge/runtime/cocos-bridge';
+import { _decorator, Node } from 'cc';
+import type { UIManager } from '@forge/runtime';
+import { createCocosApp, loadInstaller } from '../forge/runtime/cocos-app.ts';
+import { createToasts, showStartupError, showLobbyRetry } from './BootFeedback';
 import { ForgeComponent } from '@forge/runtime/forge-component';
-import type {
-    BattleInstallContext,
-    LobbyInstallContext,
-    FeatureBundleInstaller,
-} from '@code/shared/contracts/app-contract';
+import type { BattleInstallContext, LobbyInstallContext } from '@code/shared/contracts/app-contract';
 import { BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS, BattleStagePageKey } from '@code/shared/contracts/battle-contract';
 import { LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS, LobbyHomePageKey } from '@code/shared/contracts/lobby-contract';
 
 import { WalletLedger } from '@code/shared/wallet/WalletLedger';
 
 const { ccclass, property } = _decorator;
-
-const SAVE_PREFIX = 'yzforge:';
-let nativeSaveOwner: Scope | undefined;
-async function resolveStorageBackend(owner: Scope): Promise<StorageBackend> {
-    const globals = globalThis as typeof globalThis & {
-        wx?: Partial<MiniGameStorageApi>;
-        tt?: Partial<MiniGameStorageApi>;
-    };
-    const isMini = (api?: Partial<MiniGameStorageApi>): api is MiniGameStorageApi =>
-        typeof api?.getStorageSync === 'function' &&
-        typeof api?.setStorageSync === 'function' &&
-        typeof api?.removeStorageSync === 'function' &&
-        typeof api?.getStorageInfoSync === 'function';
-
-    if (sys.isBrowser && !sys.isNative && !WECHAT && !BYTEDANCE) {
-        if (!sys.localStorage)
-            throw new ForgeError('FORGE_STORAGE_WRITER_UNAVAILABLE', 'Shared storage is unavailable');
-        return acquireWebStorageWriter(sys.localStorage, SAVE_PREFIX, owner);
-    }
-    if (nativeSaveOwner) throw new ForgeError('FORGE_STORAGE_BUSY', 'Another game session owns this save');
-    nativeSaveOwner = owner;
-    owner.onDispose(() => {
-        nativeSaveOwner = undefined;
-    });
-    if (WECHAT && isMini(globals.wx)) return createMiniGameStorageBackend(globals.wx);
-    if (BYTEDANCE && isMini(globals.tt)) return createMiniGameStorageBackend(globals.tt);
-    if (sys.localStorage) return sys.localStorage;
-
-    // 钱包需要跨重启保留收据，无法持久化时直接进入启动失败提示。
-    throw new ForgeError('FORGE_STORAGE_WRITER_UNAVAILABLE', 'Persistent storage is unavailable on this device');
-}
-
-async function loadInstaller<C>(bundle: string, entry: string): Promise<FeatureBundleInstaller<C>> {
-    const Installer = await loadCocosCodeBundleEntry<new () => FeatureBundleInstaller<C>>(bundle, entry);
-    if (typeof Installer !== 'function' || typeof Installer.prototype?.install !== 'function') {
-        throw new ForgeError('FORGE_BUNDLE_INSTALLER_INVALID', `${bundle} entry ${entry} must implement install()`);
-    }
-    return new Installer();
-}
-
-function drawWarmPill(node: Node, width: number, height: number): void {
-    const bg = new Node('PillBg');
-    bg.layer = node.layer;
-    bg.addComponent(UITransform).setContentSize(width, height);
-    const g = bg.addComponent(Graphics);
-    g.fillColor = new Color(46, 28, 16, 232);
-    g.strokeColor = new Color(242, 202, 122, 240);
-    g.lineWidth = 3;
-    g.roundRect(-width / 2, -height / 2, width, height, height / 2);
-    g.fill();
-    g.stroke();
-    node.addChild(bg);
-}
 
 /** Bootstrap 场景的启动组件。它取得存档写入权后创建钱包、窗口和资源缓存，按需安装大厅或战斗分包。 */
 @ccclass('boot.GameRoot')
@@ -115,158 +26,43 @@ export class GameRoot extends ForgeComponent {
 
     /** 场景启动时建立应用作用域，等存档就绪再打开首个页面。 */
     protected start(): void {
-        const rootScope = this.scope.child('app');
-        void resolveStorageBackend(rootScope)
-            .then((backend) => {
-                if (!rootScope.disposed) this.startWithStorage(rootScope, backend);
+        const owner = this.scope;
+        const uiRoot = this.uiRoot ?? this.node;
+        void createCocosApp({ rootNode: uiRoot, owner, savePrefix: 'yzforge:v2:' })
+            .then((app) => {
+                if (app.scope.disposed) return;
+                try {
+                    this.launch(app, uiRoot);
+                } catch (error) {
+                    app.scope.dispose();
+                    throw error;
+                }
             })
             .catch((error: unknown) => {
-                if (rootScope.disposed) return;
-                try {
-                    rootScope.dispose();
-                } catch (cleanupError) {
-                    console.error('[GameRoot] Startup cleanup failed', cleanupError);
-                }
+                if (owner.disposed) return;
                 console.error('[GameRoot] Cannot start game', error);
-                const root = this.uiRoot ?? this.node;
-                const holder = new Node('StartupNotice');
-                holder.layer = root.layer;
-                holder.addComponent(UITransform).setContentSize(760, 88);
-                drawWarmPill(holder, 760, 88);
-                root.addChild(holder);
-                const message = new Node('StartupMessage');
-                message.layer = root.layer;
-                holder.addChild(message);
-                const label = message.addComponent(Label);
-                label.fontSize = 30;
-                label.lineHeight = 40;
-                label.color = new Color(255, 246, 224, 255);
-                label.string =
-                    error instanceof ForgeError && error.code === 'FORGE_STORAGE_BUSY'
-                        ? '游戏已在其他标签页运行，关闭后可重新进入'
-                        : '无法安全打开存档，请重新进入';
-                this.scope.onDispose(() => holder.destroy());
+                showStartupError(uiRoot, owner, error);
             });
     }
 
-    private startWithStorage(rootScope: Scope, storageBackend: StorageBackend): void {
-        const uiRoot = this.uiRoot ?? this.node;
-        const host = createCocosNodeHost();
-        const clock = createCocosClockDriver(rootScope);
-        const calendarClock = rootScope.own(new CalendarClock(clock));
-        const assets = rootScope.own(new AssetCache(createCocosAssetDriver()));
-        const ui = rootScope.own(new UIManager<Node>({ rootNode: uiRoot, host, assets, clock }));
+    private launch(app: Awaited<ReturnType<typeof createCocosApp>>, uiRoot: Node) {
+        const { scope: rootScope, ui, assets, storage, clock, calendarClock, redDots, registerFeature } = app;
         this.windows = ui;
         rootScope.onDispose(() => {
             this.windows = undefined;
         });
-        const redDots = rootScope.own(new RedDotEngine<Node>(host));
-        const persist = rootScope.own(
-            new PersistStore(SAVE_PREFIX, storageBackend, {
-                scheduleEndOfFrame: (flush) => onceCocosFrame('afterDraw', flush),
-            }),
-        );
 
-        const toastLayer = new Node('ToastOverlay');
-        toastLayer.layer = uiRoot.layer;
-        toastLayer.addComponent(UITransform).setContentSize(1280, 720);
-        toastLayer.setPosition(0, 320, 0);
-        uiRoot.addChild(toastLayer);
-        rootScope.onDispose(() => {
-            if (toastLayer.isValid) toastLayer.destroy();
-        });
-
-        const toastHost = {
-            ...host,
-            setLabelText: (node: Node, text: string) => {
-                const lbl = node.getComponentInChildren(Label) ?? node.addComponent(Label);
-                lbl.string = text;
-            },
-        };
-        const toasts = rootScope.own(
-            new ToastQueue<Node>({
-                container: toastLayer,
-                host: toastHost,
-                stackSpacingY: 68,
-                createToastNode: () => {
-                    const item = new Node('ToastItem');
-                    item.layer = uiRoot.layer;
-                    item.addComponent(UITransform).setContentSize(468, 56);
-                    item.addComponent(UIOpacity);
-                    drawWarmPill(item, 468, 56);
-                    const textNode = new Node('Text');
-                    textNode.layer = uiRoot.layer;
-                    textNode.addComponent(UITransform).setContentSize(432, 40);
-                    const label = textNode.addComponent(Label);
-                    label.fontSize = 24;
-                    label.lineHeight = 32;
-                    label.isBold = true;
-                    label.overflow = Label.Overflow.SHRINK;
-                    label.horizontalAlign = Label.HorizontalAlign.CENTER;
-                    label.verticalAlign = Label.VerticalAlign.CENTER;
-                    label.color = new Color(255, 248, 224, 255);
-                    const outline = textNode.addComponent(LabelOutline);
-                    outline.color = new Color(54, 28, 12, 220);
-                    outline.width = 2;
-                    item.addChild(textNode);
-                    return item;
-                },
-            }),
-        );
-
-        const stepToasts = () => {
-            toasts.step(Math.min(game.deltaTime, 0.05) * 1000);
-        };
-        onCocosFrame('update', stepToasts, rootScope);
-
-        const onHide = () => {
-            const { failures } = persist.flush();
-            if (failures.length) console.error('[GameRoot] Unsaved preferences on hide', failures);
-        };
-        game.on(Game.EVENT_HIDE, onHide);
-        rootScope.onDispose(() => game.off(Game.EVENT_HIDE, onHide));
-
-        const backRouter = rootScope.own(
-            new AndroidBackRouter<Node>({
-                ui,
-                onChannelExitConfirm: () => {
-                    if (sys.isNative) game.end();
-                },
-            }),
-        );
-        bindCocosAndroidBackKey(backRouter, rootScope);
-
-        const storage = rootScope.own(TransactionalPersistStore.open(storageBackend, SAVE_PREFIX, persist));
-        const feature = <C>(
-            label: string,
-            load: () => Promise<FeatureBundleInstaller<C>>,
-            context: (scope: Scope) => C,
-        ) => {
-            let installed: Promise<void> | undefined;
-            return () => {
-                if (installed) return installed;
-                const scope = rootScope.child(label);
-                installed = load()
-                    .then((loaded) => {
-                        if (scope.disposed) throw new ForgeError('FORGE_SCOPE_DISPOSED', label);
-                        return loaded.install(context(scope));
-                    })
-                    .catch((error: unknown) => {
-                        installed = undefined;
-                        scope.dispose();
-                        throw error;
-                    });
-                return installed;
-            };
-        };
+        const toasts = createToasts(uiRoot, rootScope, app.host);
         const wallet = new WalletLedger(storage);
-        const lobby = feature(
-            'lobby.views',
+        app.preview?.probe('signals', () => ({ gold: wallet.gold.peek(), diamonds: wallet.diamonds.peek() }));
+        app.preview?.probe('toasts', () => toasts.inspect());
+        registerFeature(
+            'lobby.',
             () => loadInstaller<LobbyInstallContext<Node>>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),
             (scope) => ({ scope, ui, assets, redDots, toasts, wallet, calendarClock }),
         );
-        const battle = feature(
-            'battle.views',
+        registerFeature(
+            'battle.',
             () => loadInstaller<BattleInstallContext<Node>>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
             (scope) => ({
                 scope,
@@ -277,38 +73,14 @@ export class GameRoot extends ForgeComponent {
                 settleBattle: (reward) => wallet.settleBattle(reward),
             }),
         );
-        rootScope.own(ui.registerBundleLoader('lobby.', lobby));
-        rootScope.own(ui.registerBundleLoader('battle.', battle));
 
         const openLobby = () => {
             if (rootScope.disposed) return;
             void ui.open(LobbyHomePageKey, undefined, { owner: rootScope }).then((result) => {
                 if (result.status !== 'failed' || rootScope.disposed) return;
                 console.error('[GameRoot] Lobby unavailable', result.error);
-                const owner = rootScope.child('retry-lobby');
-                const retry = new Node('btn_retry_lobby');
-                retry.layer = uiRoot.layer;
-                retry.addComponent(UITransform).setContentSize(480, 80);
-                drawWarmPill(retry, 480, 80);
-                uiRoot.addChild(retry);
-                const labelNode = new Node('Caption');
-                labelNode.layer = uiRoot.layer;
-                retry.addChild(labelNode);
-                const label = labelNode.addComponent(Label);
-                label.string = '大厅加载失败，点击重试';
-                label.fontSize = 30;
-                label.lineHeight = 38;
-                label.color = new Color(255, 246, 224, 255);
-                retry.addComponent(Button);
-                const again = () => {
-                    owner.dispose();
-                    openLobby();
-                };
-                retry.on(Button.EventType.CLICK, again);
-                owner.onDispose(() => {
-                    retry.off(Button.EventType.CLICK, again);
-                    retry.destroy();
-                });
+
+                showLobbyRetry(uiRoot, rootScope, openLobby);
             });
         };
         if (!Number.isSafeInteger(this.initialBattleStage) || this.initialBattleStage <= 0) {

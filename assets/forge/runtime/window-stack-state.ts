@@ -47,8 +47,11 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     /** 按前缀登记的代码分包懒加载函数。 */
     readonly bundleLoaders = new Map<string, () => Promise<void>>();
 
-    /** 相同前缀正在进行的共享加载任务。 */
-    readonly inFlightBundleLoads = new Map<string, Promise<void>>();
+    /** 同前缀请求共享安装任务。安装成功前，已发布的视图仍可打开，新注册仅在本批次可见。 */
+    readonly inFlightBundleLoads = new Map<
+        string,
+        { task: Promise<void>; staged: Map<string, ViewRegistration<TNode>> }
+    >();
 
     /** 可按注册版本复用的闲置视图。 */
     readonly idlePool = new Map<string, PooledViewEntry<TNode>>();
@@ -205,16 +208,21 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     /** 登记一个具体视图描述并返回可撤销句柄。 */
     register<P, R, L extends UILayer, Data = unknown>(descriptor: ViewDescriptor<P, R, L, TNode, Data>): Disposable {
         forgeInvariant(!this.disposed, 'FORGE_UI_DISPOSED', 'UIManager is disposed');
-        forgeInvariant(
-            !this.descriptors.has(descriptor.key.id),
-            'FORGE_UI_DUPLICATE_VIEW',
-            `View "${descriptor.key.id}" is already registered`,
-        );
         const id = descriptor.key.id;
+        const staged = this.inFlightBundleLoads.size ? this.stagingFor(id) : undefined;
+        forgeInvariant(
+            !this.descriptors.has(id) && !staged?.has(id),
+            'FORGE_UI_DUPLICATE_VIEW',
+            `View "${id}" is already registered`,
+        );
         const registration = { descriptor: descriptor as unknown as ViewDescriptor<unknown, unknown, UILayer, TNode> };
-        this.descriptors.set(id, registration);
+        (staged ?? this.descriptors).set(id, registration);
         return {
             dispose: () => {
+                if (staged?.get(id) === registration) {
+                    staged.delete(id);
+                    return;
+                }
                 if (this.descriptors.get(id) !== registration) return;
                 this.descriptors.delete(id);
                 const idle = this.idlePool.get(id);
@@ -258,6 +266,39 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
             }
         }
         return bestLoader ? { prefix: bestPrefix, loader: bestLoader } : null;
+    }
+
+    private stagingFor(viewId: string) {
+        // 加载器被撤销或替换后，原安装任务仍可能迟到注册。按在途任务归组，已占用的键继续参与查重。
+        let longest = 0;
+        let result: Map<string, ViewRegistration<TNode>> | undefined;
+        for (const [prefix, { staged }] of this.inFlightBundleLoads) {
+            if (staged.has(viewId)) return staged;
+            if (prefix.length > longest && viewId.startsWith(prefix)) {
+                longest = prefix.length;
+                result = staged;
+            }
+        }
+        return result;
+    }
+
+    /** 整批安装成功后一起发布，失败时丢弃临时注册并允许重试。 */
+    startBundleLoad(prefix: string, loader: () => Promise<void>): Promise<void> {
+        const staged = new Map<string, ViewRegistration<TNode>>();
+        const task = Promise.resolve().then(async () => {
+            try {
+                if (this.disposed) return;
+                await loader();
+                if (!this.disposed) {
+                    for (const [id, registration] of staged) this.descriptors.set(id, registration);
+                }
+            } finally {
+                staged.clear();
+                this.inFlightBundleLoads.delete(prefix);
+            }
+        });
+        this.inFlightBundleLoads.set(prefix, { task, staged });
+        return task;
     }
 
     /** 按层插入当前实例，完成场景替换或页面覆盖等操作。 */

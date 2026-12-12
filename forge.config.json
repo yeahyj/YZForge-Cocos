@@ -21,6 +21,9 @@
     "dataOut": "assets/res/lobby/config",
     "dataRoutes": {
       "crops": "assets/res/battle/config"
+    },
+    "projections": {
+      "stages": { "source": "crops", "fields": ["stageId", "name", "growMs"], "key": "stageId" }
     }
   },
   "gameBindings": {

@@ -250,7 +250,7 @@ export interface SecondTickerContract extends Disposable {
 
 /** 同步字符串存储适配器。小游戏、本机存储和测试内存盘均可实现此接口。 */
 export interface StorageBackend {
-    /** 多个包装器操作同一物理存储时使用同一对象标识，便于共享命名空间。 */
+    /** 透明包装器沿用原后端的标识，共享命名空间与预算。必须同步原样转发键值，映射键名或编码值的后端需独立标识。 */
     readonly storageIdentity?: object;
     /** 读取原始字符串，键不存在时返回 null。 */
     getItem(key: string): string | null;
@@ -411,7 +411,7 @@ export interface CommitOrderInput<TState, TPayload = unknown> {
     readonly applyState: (currentState: TState, receipt: ReceiptRecord<TPayload>) => NotPromise<TState>;
 }
 
-/** 旧归档有歧义时，用独立的到账明细确认这一笔是否已发放。 */
+/** 收据无法确认时，用独立的到账明细确认这一笔是否已发放。 */
 export interface ReceiptDeliveryEvidence {
     /** 证据对应的账本 ID。 */
     readonly ledgerId: string;
@@ -441,12 +441,12 @@ export interface ReceiptStoreContract<TState> {
     readonly lastSeq: number;
     /** 取得当前账户状态快照。 */
     getState(): TState;
-    /** 按订单号查收据，未找到返回 undefined，旧档有歧义时抛错。 */
+    /** 按订单号查收据，未找到返回 undefined，已归档但无法确认时抛错。 */
     getReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined;
     /** 在 computed 或 effect 中观察指定订单，仅此订单变化才需重新查询。 */
     observeReceipt<TPayload = unknown>(orderId: string): ReceiptRecord<TPayload> | undefined;
-    /** 据独立到账证据补记旧收据或补发并记账，重试保持幂等。 */
-    reconcileLegacyOrder<TPayload>(
+    /** 据独立到账证据补记收据或补发并记账，重试保持幂等。 */
+    reconcileOrder<TPayload>(
         input: CommitOrderInput<TState, TPayload>,
         evidence: ReceiptDeliveryEvidence,
     ): ReceiptCommitOutcome<TState, TPayload>;
@@ -456,7 +456,7 @@ export interface ReceiptStoreContract<TState> {
     prepareOrder<TPayload>(input: PrepareOrderInput<TPayload>): ReceiptRecord<TPayload>;
     /** 同步提交新状态与收据。相同订单返回原收据，冲突载荷会抛错。 */
     commitOrder<TPayload>(input: CommitOrderInput<TState, TPayload>): ReceiptCommitOutcome<TState, TPayload>;
-    /** 与 commitOrder 同样提交，有旧归档歧义时返回 pending-recovery，便于外围事务保存待核对数据。 */
+    /** 与 commitOrder 同样提交，收据无法确认时返回 pending-recovery，便于外围事务保存待核对数据。 */
     tryCommitOrder<TPayload>(
         input: CommitOrderInput<TState, TPayload>,
     ): ReceiptCommitOutcome<TState, TPayload> | { readonly status: 'pending-recovery' };

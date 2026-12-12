@@ -5,6 +5,9 @@ export const BATTLE_CODE_BUNDLE = 'code-battle';
 /** 战斗分包加载完成后要查找的 ccclass 注册名。 */
 export const BATTLE_ENTRY_CLASS = 'battle.BattleModuleEntry';
 
+/** 示例果园两个相邻工位之间的移动耗时。大厅预计首次采摘时间时也要计入这段路程。 */
+export const ORCHARD_LANE_MS = 1000;
+
 /** 打开果园时提供的关卡和本局持久化标识。 */
 export interface BattleStageParams {
     /** 要进入的关卡编号（对应 TbCrops.stageId）。 */
@@ -13,7 +16,7 @@ export interface BattleStageParams {
     readonly runId: number;
 }
 
-/** 待提交的原局奖励。发生旧单歧义时也用这份数据保留玩家收益。 */
+/** 待提交的原局奖励。收据损坏时也用这份数据保留玩家收益。 */
 export interface BattleReward {
     /** 发奖绑定的局号。 */
     readonly runId: number;
@@ -32,23 +35,6 @@ export interface BattleStageResult extends BattleReward {
 }
 /** 战斗向启动层提交奖励的同步端口，返回本次实际结算状态。 */
 export type SettleBattle = (reward: BattleReward) => BattleSettlement;
-
-/** 供大厅展示的轻量果园关卡入口描述（不含战斗表或战斗实现依赖）。 */
-export interface OrchardStageEntry {
-    /** 关卡编号，传入 BattleStageParams.stageId。 */
-    readonly stageId: number;
-    /** 关卡展示标题。 */
-    readonly label: string;
-    /** 简要亮点提示。 */
-    readonly hint: string;
-}
-
-/** 可选的阳光果园关卡清单。 */
-export const ORCHARD_STAGES: readonly OrchardStageEntry[] = Object.freeze([
-    Object.freeze({ stageId: 1, label: '晨露梅园', hint: '1.2s 速熟 · 青梅' }),
-    Object.freeze({ stageId: 2, label: '暖阳桃林', hint: '1.6s 丰产 · 蜜桃' }),
-    Object.freeze({ stageId: 3, label: '鎏金橙谷', hint: '2.0s 珍果 · 金橙' }),
-]);
 
 /** 跨包打开果园的类型化键，参数为 BattleStageParams，完成时携带 BattleStageResult。 */
 export const BattleStagePageKey = defineViewKey<BattleStageParams, BattleStageResult, 'page'>(

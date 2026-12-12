@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
 import type { StorageBackend } from '@forge/contracts';
-import { PersistStore, TransactionalPersistStore, computeChecksum, writeDualSlot } from '@forge/core';
+import { PersistStore, TransactionalPersistStore, computeChecksum, computed, effect, writeDualSlot } from '@forge/core';
 import { CurrencyId, LimitCycle, ShopItem } from '@code/shared/contracts/cfg/schema';
 import { AccountStore } from '../assets/code/lobby/account/AccountStore';
 
@@ -56,6 +56,87 @@ const count = {
     validate: (v: unknown): v is number => Number.isSafeInteger(v),
 };
 
+it('reads the committed receipt and archive index together when a cold projection refreshes during sealing', () => {
+    const { disk, reads } = memory();
+    const ledger = open(disk);
+    for (let i = 1; i < 16; i++) ledger.commitOrder(order('grant:' + i));
+    const first = computed(() => ledger.observeReceipt('grant:1')?.status);
+    reads.clear();
+    const version = ledger.journal.transaction(() => {
+        ledger.commitOrder(order('grant:16'));
+        assert.equal(ledger.archiveSegmentCount, 1);
+        assert.equal(first(), 'committed');
+        return first.version;
+    });
+    for (const [slot, n] of reads) assert.equal(n, 1, slot);
+    assert.equal(first(), 'committed');
+    assert.equal(first.version, version);
+    assert.equal(first(), ledger.getReceipt('grant:1')?.status);
+});
+
+it('keeps earlier receipts readable while a batch resolver decides whether to seal an archive', () => {
+    const ledger = open(memory().disk);
+    for (let i = 1; i < 16; i++) ledger.commitOrder(order('grant:' + i));
+    ledger.prepareOrder(order('grant:16'));
+    ledger.prepareOrder(order('grant:17'));
+    ledger.reconcilePending((_, state) => {
+        assert.equal(ledger.getReceipt('grant:1')?.status, 'committed');
+        assert.equal(ledger.getReceipt('grant:16')?.status, 'pending');
+        return { action: 'commit', nextState: order('').applyState(state) };
+    });
+    assert.equal(ledger.archiveSegmentCount, 1);
+    assert.equal(ledger.getState().bag.coins, 17);
+});
+
+it('keeps tentative receipts and preferences out of a committed projection on rollback', () => {
+    const ledger = open(memory().disk);
+    const tx = ledger.journal;
+    const snapshot = computed(() => [ledger.observeReceipt('grant:1')?.status, tx.get(count)]);
+    assert.throws(
+        () =>
+            tx.transaction(() => {
+                ledger.commitOrder(order('grant:1'));
+                tx.set(count, 9);
+                void snapshot.version;
+                assert.deepEqual(snapshot(), ['committed', 9]);
+                throw Error('abort');
+            }),
+        /abort/,
+    );
+    assert.deepEqual(snapshot(), [undefined, 0]);
+    assert.deepEqual(snapshot(), [ledger.getReceipt('grant:1')?.status, tx.get(count)]);
+});
+
+it('publishes to cold and live observers first attached after their orders were staged', () => {
+    const ledger = open(memory().disk);
+    const cold = computed(() => ledger.observeReceipt('grant:1')?.status);
+    const live = computed(() => ledger.observeReceipt('grant:2')?.status);
+    let runs = 0;
+    const view = effect(() => {
+        if (++runs === 1) {
+            ledger.journal.transaction(() => {
+                ledger.commitOrder(order('grant:1'));
+                ledger.commitOrder(order('grant:2'));
+                void cold.version;
+                assert.equal(live(), 'committed');
+            });
+        } else live();
+    });
+    assert.equal(cold(), 'committed');
+    assert.equal(live(), 'committed');
+    assert.equal(ledger.observedOrderCount, 1);
+    const afterCommit = runs;
+    const other = computed(() => ledger.observeReceipt('grant:3')?.status);
+    ledger.journal.transaction(() => {
+        ledger.prepareOrder(order('grant:3'));
+        void other.version;
+    });
+    assert.equal(other(), 'pending');
+    assert.equal(runs, afterCommit);
+    view.dispose();
+    assert.equal(ledger.observedOrderCount, 0);
+});
+
 it('reserves receipt archives and all opened ledgers across handles and transactions', () => {
     const { disk, files } = memory();
     const prefs = new PersistStore('ledger:', disk, { scheduleEndOfFrame: () => {} });
@@ -66,7 +147,7 @@ it('reserves receipt archives and all opened ledgers across handles and transact
     assert.deepEqual(prefs.flush().flushedKeys, []);
     const before = new Map(files);
     const invalid = { code: 'FORGE_STORAGE_KEY_INVALID' };
-    for (const id of ['receipt/balance/a', 'receipt.balance.a', 'balance']) {
+    for (const id of ['receipt/balance/a', 'balance']) {
         const key = { ...count, id };
         for (const store of [prefs, tx]) {
             assert.throws(() => store.get(key), invalid);
@@ -79,7 +160,7 @@ it('reserves receipt archives and all opened ledgers across handles and transact
         assert.throws(() => tx.removeItem('ledger:' + id), invalid);
         assert.throws(() => tx.transaction(() => tx.removeItem('ledger:@backup/' + encodeURIComponent(id))), invalid);
         assert.throws(() => tx.setItem('ledger:' + id, files.get('ledger:balance')!), invalid);
-        if (!id.startsWith('receipt.')) assert.throws(() => writeDualSlot(disk, 'ledger:', key, 9, 1), invalid);
+        assert.throws(() => writeDualSlot(disk, 'ledger:', key, 9, 1), invalid);
         if (id !== 'balance')
             assert.throws(
                 () =>
@@ -215,7 +296,7 @@ it('rejects a checksummed WAL containing invalid nested JSON before replaying an
     writeDualSlot(disk, 's:', count, 17, 1);
     const envelope = (version: number, payload: string) =>
         JSON.stringify({
-            format: 'forge-save-v1',
+            format: 'forge-save-v2',
             version,
             seq: 1,
             payload,
@@ -298,7 +379,7 @@ it('rejects duplicated pending order IDs and battle run IDs even in checksummed 
         const key = { id, version: 1, defaultValue: () => value, validate: (_v: unknown): _v is unknown => true };
         writeDualSlot(disk, 'bad:', key, value, 2);
     };
-    put('balance', { lastSeq: 2, state: { bag: { coins: 1 } }, receipts: [pending, pending] });
+    put('balance', { lastSeq: 2, segments: [], state: { bag: { coins: 1 } }, receipts: [pending, pending] });
     assert.throws(() => open(disk, 'bad:'), { code: 'FORGE_STORAGE_CORRUPT' });
     const reward = { runId: 42, harvestedFruit: 3, earnedGold: 30 };
     put('battle.pending-rewards', [reward, { ...reward, earnedGold: 99 }]);

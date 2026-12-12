@@ -3,6 +3,8 @@ export { AssetCache, type AssetBackendDriver, type AssetCacheOptions, type Loade
 export { acquireLubanTable, acquireLubanTables } from './luban-loader';
 export { NodePool, SpriteSlotBinder, type NodePoolOptions } from './sprite-slot';
 export { VirtualListEngine } from './virtual-list';
+export { ViewMotion, type MotionOptions, type MotionPolicy, type MotionHandle, type PressOptions } from './view-motion';
+export { ViewBindings, type BindingSource, type NumberBindingOptions } from './view-bindings';
 export { UIManager, type UIManagerOptions } from './ui-manager';
 export {
     AudioEngine,

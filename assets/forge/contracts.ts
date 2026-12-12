@@ -96,3 +96,9 @@ export {
     type MemoryPressureLevel,
     type MemoryReliefReport,
 } from './core/contracts-services';
+
+/** 由分包入口类实现，注册产生的句柄应交给上下文中的作用域。 */
+export interface FeatureBundleInstaller<C> {
+    /** 加载成功后只调用一次。安装失败将回收作用域，下次打开可以重试。安装时不要等待本分包的 ui.open，它要等安装完成才挂载。 */
+    install(context: C): void | Promise<void>;
+}

@@ -13,7 +13,7 @@ export class SdkOperations {
     private readonly hidden = new ScopedListeners<[]>();
     private readonly subscriptions = new Set<() => void>();
     private detachOwner = () => {};
-    private state: 'idle' | 'starting' | 'ready' | 'failed' | 'closed' = 'idle';
+    private state: 'idle' | 'starting' | 'ready' | 'failed' | 'closing' | 'closed' = 'idle';
 
     constructor(private readonly sdk: ChannelSdkSession) {}
 
@@ -21,11 +21,27 @@ export class SdkOperations {
         return this.state;
     }
     get isClosed() {
-        return this.state === 'closed';
+        return this.state === 'closing' || this.state === 'closed';
     }
 
     attach(): void {
         this.detachOwner = this.sdk.owner.onDispose(() => this.dispose());
+        const { adapter, owner, privacy } = this.sdk;
+        const recorder = adapter.recorder;
+        if (privacy && recorder) {
+            // 启动确认后录屏独立于调用方存活，撤销授权时也要停掉已经开始的采集。
+            this.subscriptions.add(
+                privacy.status.subscribe(() => {
+                    if (privacy.consented || this.state !== 'ready' || recorder.snapshot().state !== 'recording')
+                        return;
+                    void this.sdk.calls
+                        .invokeImmediate(owner, (signal) => recorder.stop(signal))
+                        .catch((error) => {
+                            if (!this.isClosed) console.error('[Forge] Recorder stop failed', error);
+                        });
+                }, owner),
+            );
+        }
     }
 
     initialize(): Promise<void> {
@@ -115,13 +131,17 @@ export class SdkOperations {
     /** 先发布关闭任务，再执行同步取消，避免宿主的回调重入并多次销毁。 */
     close(): Promise<void> {
         if (this.closing) return this.closing;
-        this.state = 'closed';
+        this.state = 'closing';
         let resolve!: () => void, reject!: (error: unknown) => void;
         this.closing = new Promise<void>((ok, fail) => {
             resolve = ok;
             reject = fail;
         });
-        void this.shutdown().then(resolve, reject);
+        void this.shutdown()
+            .finally(() => {
+                this.state = 'closed';
+            })
+            .then(resolve, reject);
         return this.closing;
     }
 

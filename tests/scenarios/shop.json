@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "view": "lobby.home-page"
+    },
+    {
+      "signal": {
+        "name": "gold",
+        "equals": 50
+      }
+    },
+    {
+      "click": "btn_shop"
+    },
+    {
+      "view": "lobby.shop-popup"
+    },
+    {
+      "screenshot": "shop"
+    },
+    {
+      "click": "btn_close"
+    },
+    {
+      "absent": "lobby.shop-popup"
+    },
+    {
+      "view": "lobby.home-page"
+    },
+    {
+      "frames": 3
+    },
+    {
+      "checkpoint": "warm"
+    },
+    {
+      "repeat": 3,
+      "steps": [
+        {
+          "click": "btn_shop"
+        },
+        {
+          "view": "lobby.shop-popup"
+        },
+        {
+          "click": "btn_close"
+        },
+        {
+          "absent": "lobby.shop-popup"
+        },
+        {
+          "view": "lobby.home-page"
+        },
+        {
+          "frames": 3
+        },
+        {
+          "balanced": "warm"
+        }
+      ]
+    }
+  ]
+}

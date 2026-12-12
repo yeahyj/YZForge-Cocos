@@ -83,18 +83,19 @@ function presentVideo<T>(
     cleanupFailed: () => void,
     result: (value: VideoClose) => T,
     onShown?: () => void,
+    destroyOnAbort = false,
 ): Promise<T> {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {
         const ad = create();
-        let done = false;
-        let presenting = false;
+        let stage: 'loading' | 'presenting' | 'closing' = 'loading';
+        const closing = () => stage === 'closing';
         let detach = () => {};
         let cleanup: Promise<void> | undefined;
 
         const finish = (outcome: { value: T } | { error: unknown }): Promise<void> => {
-            if (done) return cleanup ?? Promise.resolve();
-            done = true;
+            if (closing()) return cleanup ?? Promise.resolve();
+            stage = 'closing';
             detach();
             cleanup = (async () => {
                 let failed = false;
@@ -117,7 +118,7 @@ function presentVideo<T>(
 
         const close = (value?: VideoClose) => {
             // 注册回调或加载时可能回放上一次关闭，只有本次已调用 show 才能结算。
-            if (done || !presenting) return;
+            if (stage !== 'presenting') return;
             try {
                 // 宿主可能在回调返回后复用结果对象，清理广告前先确认本次观看结果。
                 void finish({ value: result(value) });
@@ -134,24 +135,24 @@ function presentVideo<T>(
 
         try {
             ad.onClose(close);
-            if (done) return;
+            if (closing()) return;
             ad.onError(fail);
-            if (done) return;
+            if (closing()) return;
             detach = signal.onAbort((reason) => {
-                if (!presenting || (onShown && ad.destroy)) void finish({ error: reason });
+                if (stage === 'loading' || (destroyOnAbort && ad.destroy)) void finish({ error: reason });
             });
-            if (done) {
+            if (closing()) {
                 detach();
                 return;
             }
             void ad
                 .load()
                 .then(() => {
-                    if (done) return;
+                    if (closing()) return;
                     signal.throwIfAborted();
-                    presenting = true;
+                    stage = 'presenting';
                     return ad.show().then(() => {
-                        if (!done) onShown?.();
+                        if (!closing()) onShown?.();
                     });
                 })
                 .catch(fail);
@@ -167,8 +168,9 @@ export function createInterstitial(
     signal: HttpAbortSignal,
     active: Set<() => Promise<void>>,
     cleanupFailed: () => void = () => {},
+    onShown?: () => void,
 ): Promise<InterstitialResult> {
-    return presentVideo(create, signal, active, cleanupFailed, () => ({ shown: true }));
+    return presentVideo(create, signal, active, cleanupFailed, () => ({ shown: true }), onShown);
 }
 
 /** 等待宿主明确确认观看结果，未确认时不得发奖。 */
@@ -193,6 +195,7 @@ export function createRewardedVideo(
             return Object.freeze({ status, completedCount: 0, simulated: false });
         },
         onShown,
+        true,
     );
 }
 

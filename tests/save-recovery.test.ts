@@ -6,12 +6,11 @@ import {
     PersistStore,
     acquireWebStorageWriter,
     writeDualSlot,
-    computeChecksum,
     effect,
     signal,
     batch,
 } from '@forge/core';
-import type { PersistKey, ReceiptRecord, StorageBackend } from '@forge/contracts';
+import type { PersistKey, StorageBackend } from '@forge/contracts';
 import { IapRecoveryMachine, type PlatformIapTransaction } from '../assets/forge/runtime/iap-recovery';
 
 function memory() {
@@ -34,43 +33,22 @@ const order = (orderId: string) => ({
     payload: 10,
     applyState: (state: number) => state + 10,
 });
-function oldSave() {
+function damagedSave() {
     const { disk, files } = memory();
-    // Old compactReceipts removed both paid orders; their dotted archive holds only the first receipt.
-    const archived: ReceiptRecord = {
-        orderId: '001',
-        channel: 'game',
-        productId: 'coins',
-        payload: 10,
-        seq: 1,
-        status: 'committed',
-        createdAtMs: 1,
-        committedAtMs: 1,
-        checksum: computeChecksum('game|coins|10'),
-    };
-    const archive = 'receipt.events.daily.001';
-    const save = <T>(id: string, value: T) =>
-        writeDualSlot(
-            disk,
-            'save:',
-            { id, version: 1, defaultValue: () => value, validate: (v): v is T => v !== null },
-            value,
-            2,
-        );
-    save(archive, archived);
-    for (const name of ['events.daily', 'events']) save(name, { lastSeq: 261, state: 10, receipts: [] });
+    files.set('save:receipt/events/daily.001', 'invalid');
     const open = (id = 'events') =>
         TransactionalPersistStore.open({ ...disk }, 'save:').openLedger({
             ledgerId: id,
-            initialState: () => 0,
+            initialState: () => 10,
             validateState: (v): v is number => typeof v === 'number',
         });
-    return { disk, files, open, save, archive, archived };
+    open('events.daily').commitOrder(order('001'));
+    return { files, open };
 }
 
-it('isolates a legacy collision and records independently verified delivery exactly once across restarts', () => {
+it('isolates a damaged archive and records independently verified delivery exactly once across restarts', () => {
     for (const delivery of ['already-granted', 'not-granted'] as const) {
-        const { open, files } = oldSave();
+        const { open, files } = damagedSave();
         const other = open('events.daily'),
             wallet = open();
         assert.equal(other.commitOrder(order('001')).status, 'duplicate');
@@ -80,38 +58,38 @@ it('isolates a legacy collision and records independently verified delivery exac
             () => wallet.prepareOrder(order('daily.001')),
             () => wallet.commitOrder(order('daily.001')),
         ]) {
-            assert.throws(action, { code: 'FORGE_RECEIPT_LEGACY_AMBIGUOUS' });
+            assert.throws(action, { code: 'FORGE_RECEIPT_UNCERTAIN' });
         }
         assert.deepEqual(files, snapshot);
         assert.equal(wallet.commitOrder(order('new')).state, 20);
         const proof = { ledgerId: 'events', orderId: 'daily.001', delivery };
-        assert.throws(() => wallet.reconcileLegacyOrder(order('daily.001'), { ...proof, ledgerId: 'other' }), {
+        assert.throws(() => wallet.reconcileOrder(order('daily.001'), { ...proof, ledgerId: 'other' }), {
             code: 'FORGE_RECEIPT_CONFLICT',
         });
         const expected = delivery === 'already-granted' ? 20 : 30;
-        assert.equal(wallet.reconcileLegacyOrder(order('daily.001'), proof).state, expected);
+        assert.equal(wallet.reconcileOrder(order('daily.001'), proof).state, expected);
         const reopened = open();
-        assert.equal(reopened.reconcileLegacyOrder(order('daily.001'), proof).status, 'duplicate');
+        assert.equal(reopened.reconcileOrder(order('daily.001'), proof).status, 'duplicate');
         assert.equal(reopened.commitOrder(order('daily.001')).state, expected);
         assert.equal(other.getReceipt('001')?.orderId, '001');
-        assert.throws(() => reopened.reconcileLegacyOrder(order('no-collision'), proof), {
+        assert.throws(() => reopened.reconcileOrder(order('no-collision'), proof), {
             code: 'FORGE_RECEIPT_CONFLICT',
         });
     }
 });
 
-it('reads a matching legacy backup behind a foreign primary and distinguishes damaged archives', () => {
-    const { open, files, save, archive, archived } = oldSave();
-    save(archive, { ...archived, orderId: 'daily.001' });
-    // writeDualSlot preserves its previous primary in the backup.
-    assert.equal(open('events.daily').getReceipt('001')?.orderId, '001');
-    files.set('save:' + archive, 'bad');
-    files.set('save:@backup/' + archive, 'bad');
-    assert.throws(() => open().commitOrder(order('daily.001')), { code: 'FORGE_STORAGE_CORRUPT' });
+it('recovers a single receipt from its backup and requires proof when both slots are damaged', () => {
+    const { open, files } = damagedSave();
+    const id = 'receipt/events/daily.002';
+    open().commitOrder(order('daily.002'));
+    files.set('save:' + id, 'bad');
+    assert.equal(open().getReceipt('daily.002')?.orderId, 'daily.002');
+    files.set('save:@backup/' + encodeURIComponent(id), 'bad');
+    assert.throws(() => open().commitOrder(order('daily.002')), { code: 'FORGE_RECEIPT_UNCERTAIN' });
 });
 
-it('keeps an ambiguous platform ticket while restoring a verified cancelled order and acknowledging it once', async () => {
-    const { open, save } = oldSave();
+it('keeps an unconfirmed platform ticket while restoring a verified cancelled order and acknowledging it once', async () => {
+    const { open } = damagedSave();
     const store = open();
     store.prepareOrder(order('cancelled'));
     store.reconcilePending(() => ({ action: 'cancel' }));
@@ -121,7 +99,6 @@ it('keeps an ambiguous platform ticket while restoring a verified cancelled orde
         channelToken: orderId,
     });
     let platform = ['daily.001', 'cancelled'].map(makeTicket);
-    save('iap.tokens/game', [makeTicket('daily.001')]);
     const finished: string[] = [];
     const opts = {
         store,
@@ -146,7 +123,7 @@ it('keeps an ambiguous platform ticket while restoring a verified cancelled orde
     assert.equal(await client.recoverPendingOrders(), 1);
     assert.deepEqual(finished, ['cancelled']);
     assert.equal(store.getState(), 20);
-    store.reconcileLegacyOrder(order('daily.001'), {
+    store.reconcileOrder(order('daily.001'), {
         ledgerId: 'events',
         orderId: 'daily.001',
         delivery: 'already-granted',
@@ -408,7 +385,7 @@ it('retains dirty preferences and the same ledger when an owned preference flush
 it('keeps a damaged WAL intact and refuses to continue from a partially replayed save', () => {
     const { disk, files } = memory();
     writeDualSlot(disk, 's:', countKey, 7, 1);
-    files.set('s:@wal', '{"format":"forge-save-v1",');
+    files.set('s:@wal', '{"format":"forge-save-v2",');
     const before = new Map(files);
     assert.throws(() => TransactionalPersistStore.open(disk, 's:'), { code: 'FORGE_STORAGE_CORRUPT' });
     assert.throws(() => new PersistStore('s:', disk), { code: 'FORGE_STORAGE_CORRUPT' });

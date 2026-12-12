@@ -38,33 +38,19 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
 
     let registration = stack.descriptors.get(key.id);
     timing?.cache(registration ? 'warm' : 'cold');
-    if (!registration) {
-        const lazyBundle = stack.findBundleLoader(key.id);
-        if (lazyBundle) {
-            let loadTask = stack.inFlightBundleLoads.get(lazyBundle.prefix);
-            if (loadTask) timing?.cache('joined');
-            if (!loadTask) {
-                loadTask = Promise.resolve()
-                    .then(lazyBundle.loader)
-                    .finally(() => {
-                        stack.inFlightBundleLoads.delete(lazyBundle.prefix);
-                    });
-                stack.inFlightBundleLoads.set(lazyBundle.prefix, loadTask);
-            }
-            try {
-                await loadTask;
-            } catch (error) {
-                if (owner.disposed || stack.disposed) {
-                    return Object.freeze({ status: 'cancelled' });
-                }
-                stack.report(error);
-                return Object.freeze({ status: 'failed', error });
-            }
-            if (owner.disposed || stack.disposed) {
-                return Object.freeze({ status: 'cancelled' });
-            }
-            registration = stack.descriptors.get(key.id);
+    const lazyBundle = registration ? null : stack.findBundleLoader(key.id);
+    if (lazyBundle) {
+        const pending = stack.inFlightBundleLoads.get(lazyBundle.prefix);
+        if (pending) timing?.cache('joined');
+        try {
+            await (pending?.task ?? stack.startBundleLoad(lazyBundle.prefix, lazyBundle.loader));
+        } catch (error) {
+            if (owner.disposed || stack.disposed) return Object.freeze({ status: 'cancelled' });
+            stack.report(error);
+            return Object.freeze({ status: 'failed', error });
         }
+        if (owner.disposed || stack.disposed) return Object.freeze({ status: 'cancelled' });
+        registration = stack.descriptors.get(key.id);
     }
     if (!registration) {
         const err = new ForgeError('FORGE_UI_VIEW_NOT_REGISTERED', `View "${key.id}" is not registered`);

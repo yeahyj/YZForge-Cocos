@@ -104,6 +104,19 @@ export class ForgeView<P = void, R = void, Data = unknown>
     protected forgeMaskHost: Node | null = null;
     /** 当前挂载的窗口会话，可读 params、完成窗口及绑定订阅。 */
     protected session!: ViewSessionHandle<P, R>;
+
+    protected override get bindingScope(): ScopeContract {
+        return this.session?.scope ?? this.scope;
+    }
+
+    protected override get bindingVisualScope(): ScopeContract {
+        return this.session?.visualScope ?? this.scope;
+    }
+
+    protected override get bindingInputLocked(): boolean {
+        return this.session?.isInputLocked() ?? false;
+    }
+
     /** 开启后在指定面板上播放默认弹窗过渡。 */
     protected enableDefaultPopupTransition = false;
     /** 默认过渡时长，单位秒。 */
@@ -161,23 +174,6 @@ export class ForgeView<P = void, R = void, Data = unknown>
     /** 每次打开时在这里绑定界面，数据来自视图声明的 prepare。 */
     protected onBind(_session: ViewSessionHandle<P, R>, _data: Data): void {
         /* Overridden by concrete Page / Popup / Overlay classes */
-    }
-
-    /** 把按钮点击绑定到当前会话，关闭时自动解除，输入锁定时忽略。 */
-    protected bindClick(button: Button, handler: () => void): void {
-        const session = this.session;
-        const node = button.node;
-        session.scope.listen<void>(
-            (click) => {
-                node.on(Button.EventType.CLICK, click);
-                return () => {
-                    if (isValid(node, true)) node.off(Button.EventType.CLICK, click);
-                };
-            },
-            () => {
-                if (!session.isInputLocked()) handler();
-            },
-        );
     }
 
     /** 可选的逐帧更新钩子，dt 单位为秒，调用随交互会话结束。 */

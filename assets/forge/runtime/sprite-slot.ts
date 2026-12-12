@@ -1,4 +1,4 @@
-import type { AssetKey, AssetLease, Disposable, ScopeContract } from '../contracts';
+import type { AssetCacheContract, AssetKey, AssetLease, Disposable, ScopeContract } from '../contracts';
 import { forgeInvariant } from '../core/errors';
 import { Scope } from '../core/scope';
 import type { AssetCache } from './asset-cache';
@@ -17,7 +17,7 @@ export class SpriteSlotBinder<TNode extends RuntimeNode = RuntimeNode> implement
     constructor(
         private readonly host: Pick<NodeHostAdapter<TNode>, 'isDestroyed' | 'setSpriteAsset'>,
         private readonly targetNode: TNode,
-        private readonly cache: AssetCache,
+        private readonly cache: AssetCacheContract,
         private readonly placeholderAsset: unknown = null,
     ) {}
 

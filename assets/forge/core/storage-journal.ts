@@ -1,4 +1,5 @@
 import type { PersistKey, StorageBackend } from '../contracts';
+import { miniGameDisk } from './storage-minigame';
 import { ForgeError, forgeInvariant } from './errors';
 import {
     assertBusinessKey,
@@ -22,6 +23,7 @@ export interface PreferenceRevision {
 export class NamespaceJournal {
     private static readonly namespaces = new WeakMap<object, Map<string, NamespaceJournal>>();
     private writes?: ReadonlyMap<string, string | null>;
+    private unverified = false;
     private readonly key: PersistKey<WalEntries>;
     private readonly cacheTokens = new Map<string, PreferenceRevision>();
     private readonly ledgerIds = new Set<string>();
@@ -58,6 +60,7 @@ export class NamespaceJournal {
     }
 
     private publish(writes: ReadonlyMap<string, string | null>): void {
+        this.unverified = false;
         this.writes = writes;
         for (const slot of writes.keys()) this.invalidateSlot(slot);
     }
@@ -108,6 +111,7 @@ export class NamespaceJournal {
     private restore(disk: StorageBackend): void {
         const saved = disk.getItem(this.prefix + '@wal');
         if (saved === null) {
+            this.unverified = false;
             this.writes = undefined;
             return;
         }
@@ -146,6 +150,11 @@ export class NamespaceJournal {
         }
     }
 
+    /** 已提交的日志是否仍待回放。 */
+    get pending(): boolean {
+        return this.writes !== undefined || this.unverified;
+    }
+
     /** 判断当前已提交日志是否覆盖这个物理键。 */
     contains(key: string): boolean {
         return this.writes?.has(key) ?? false;
@@ -166,19 +175,51 @@ export class NamespaceJournal {
         }
         this.mirror(writes);
         const encoded = encodeEnvelope(this.key, entries, 1);
+        const wal = this.prefix + '@wal';
+        const mini = miniGameDisk(disk);
+        mini?.checkBudget(wal, encoded, writes);
         try {
-            disk.setItem(this.prefix + '@wal', encoded);
+            if (mini) mini.writeCommitted(disk, wal, encoded);
+            else disk.setItem(wal, encoded);
         } catch (cause) {
-            throw new ForgeError('FORGE_STORAGE_WRITE_FAILED', 'Failed to write transaction journal', { cause });
+            // 宿主可能已写成但回执失败。只在完全匹配时发布，无法确认时禁止下一笔覆盖日志。
+            this.unverified = true;
+            let actual: string | null;
+            try {
+                actual = disk.getItem(wal);
+            } catch (readError) {
+                throw new ForgeError('FORGE_STORAGE_COMMIT_UNKNOWN', 'Cannot verify failed journal write', {
+                    cause,
+                    readError,
+                });
+            }
+            if (actual === null) {
+                this.unverified = false;
+                throw new ForgeError('FORGE_STORAGE_WRITE_FAILED', 'Failed to write transaction journal', { cause });
+            }
+            forgeInvariant(actual === encoded, 'FORGE_STORAGE_COMMIT_UNKNOWN', 'Unexpected journal contents', {
+                cause,
+            });
+            console.error('[Forge] Journal write reported an error but the committed bytes match', cause);
         }
         this.publish(writes);
     }
 
     /** 把日志中的值写回各物理槽位，全部成功后清除日志。 */
     replay(disk: StorageBackend): void {
+        if (this.unverified) {
+            forgeInvariant(
+                disk.getItem(this.prefix + '@wal') === null,
+                'FORGE_STORAGE_COMMIT_UNKNOWN',
+                'Reopen the save to recover an unconfirmed transaction',
+            );
+            this.unverified = false;
+        }
         if (!this.writes) return;
+        const mini = miniGameDisk(disk);
         for (const [key, value] of this.writes) {
             if (value === null) disk.removeItem(key);
+            else if (mini) mini.writeCommitted(disk, key, value);
             else disk.setItem(key, value);
         }
         disk.removeItem(this.prefix + '@wal');

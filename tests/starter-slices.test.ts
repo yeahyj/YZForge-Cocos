@@ -10,8 +10,6 @@ import {
     parseLubanTable,
     Scope,
     SystemClockDriver,
-    writeDualSlot,
-    computeChecksum,
 } from '@forge/core';
 import {
     CurrencyId,
@@ -24,7 +22,7 @@ import {
 } from '@code/shared/contracts/cfg/schema';
 import { WalletLedger } from '../assets/code/shared/wallet/WalletLedger';
 import { AccountStore, dailyFreeOrderId } from '../assets/code/lobby/account/AccountStore';
-import { LobbyHomeViewModel } from '../assets/code/lobby/home/LobbyHomeViewModel';
+import { LobbyHomeViewModel, StageCatalog } from '../assets/code/lobby/home/LobbyHomeViewModel';
 import { LobbyShopViewModel } from '../assets/code/lobby/shop/LobbyShopViewModel';
 import { BattleStageViewModel } from '../assets/code/battle/stage/BattleStageViewModel';
 
@@ -121,33 +119,20 @@ it('caches daily free eligibility per save and day with zero additional reads du
     assert.ok(reads > 0);
 });
 
-it('keeps the shop and unrelated purchases usable when just today’s free grant has an ambiguous archive', async () => {
+it('keeps the shop and unrelated purchases usable when just today’s free grant has an unreadable receipt', async () => {
     const shopTable = await loadShopTable();
     const freeGoods = shopTable.getDataList().find((row) => row.shelf === ShopShelf.DAILY)!;
     const featuredGoods = shopTable.getDataList().find((row) => row.shelf === ShopShelf.FEATURED)!;
     const day = '2026-12-08',
         orderId = dailyFreeOrderId(freeGoods.id, day),
         disk = createMemoryStorage();
-    const id = 'receipt.account.wallet.' + encodeURIComponent(orderId);
-    const payload = { today: day, reward: { currency: freeGoods.reward.currency, amount: freeGoods.reward.amount } };
-    const foreign = {
-        orderId: 'wallet.' + orderId,
-        seq: 1,
-        channel: 'shop.free',
-        productId: String(freeGoods.id),
-        payload,
-        status: 'committed',
-        createdAtMs: 1,
-        committedAtMs: 1,
-        checksum: computeChecksum(`shop.free|${freeGoods.id}|${JSON.stringify(payload)}`),
+
+    const payload = {
+        payment: { currency: CurrencyId.GOLD, amount: 0 },
+        reward: { currency: freeGoods.reward.currency, amount: freeGoods.reward.amount },
+        firstBonusApplied: false,
     };
-    writeDualSlot(
-        disk,
-        'save:',
-        { id, version: 1, defaultValue: () => foreign, validate: (v): v is typeof foreign => !!v },
-        foreign,
-        1,
-    );
+    disk.setItem('save:receipt/account.wallet/' + encodeURIComponent(orderId), 'broken');
     const account = new AccountStore(TransactionalPersistStore.open(disk, 'save:'), () => day);
     const vm = new LobbyShopViewModel(account, shopTable);
     const freeSig = vm.itemView(freeGoods.id);
@@ -159,16 +144,9 @@ it('keeps the shop and unrelated purchases usable when just today’s free grant
     assert.match(vm.buy(freeGoods.id).toast, /待核对/);
     assert.equal(vm.buy(featuredGoods.id, 1).ok, true);
     assert.deepEqual([account.gold(), account.diamonds()], [20, 100]);
-    account.wallet.receipts.reconcileLegacyOrder(
-        {
-            orderId,
-            channel: 'shop.free',
-            productId: String(freeGoods.id),
-            payload,
-            applyState: (s) => ({ ...s, diamonds: s.diamonds + freeGoods.reward.amount }),
-        },
-        { ledgerId: 'account.wallet', orderId, delivery: 'not-granted' },
-    );
+    const evidence = { ledgerId: 'account.wallet', orderId, delivery: 'not-granted' } as const;
+    assert.equal(account.reconcileDailyFree(freeGoods.id, day, payload, evidence).status, 'purchased');
+    assert.equal(account.reconcileDailyFree(freeGoods.id, day, payload, evidence).status, 'already-purchased');
     assert.equal(freeSig().actionLabel, '今日已领');
     assert.equal(new AccountStore(account.wallet, () => day).inspectGoods(freeGoods).status, 'sold-out');
     assert.match(vm.buy(freeGoods.id).toast, /已用完/);
@@ -236,7 +214,8 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
     it('resolves multi-stage OrchardSimSession crops by stageId and exposes growth progress', async () => {
         const disk = createMemoryStorage();
         const account = new AccountStore(TransactionalPersistStore.open(disk, 'test:'));
-        const homeVm = new LobbyHomeViewModel(account);
+        const stages = parseLubanTable(StageCatalog, await loadLubanJson('assets/res/lobby/config/stages.json'));
+        const homeVm = new LobbyHomeViewModel(account, stages);
         const cropsTable = await loadCropsTable();
 
         const stage1 = new BattleStageViewModel(cropsTable, homeVm.startBattle(1), (r) =>
@@ -269,7 +248,10 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
         const result2 = stage2.settle();
         assert.deepEqual([result2.harvestedFruit, result2.earnedGold, account.gold()], [4, 60, 140]);
 
-        const reopened = new LobbyHomeViewModel(new AccountStore(TransactionalPersistStore.open(disk, 'test:')));
+        const reopened = new LobbyHomeViewModel(
+            new AccountStore(TransactionalPersistStore.open(disk, 'test:')),
+            stages,
+        );
         assert.equal(account.settleBattleReward(result1.runId, result1.earnedGold), false);
         assert.deepEqual([reopened.goldText(), reopened.diamondsText()], ['140', '0']);
         assert.notEqual(reopened.startBattle(1).runId, result2.runId);
@@ -320,29 +302,12 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
     });
 });
 
-it('persists an ambiguous harvest across restarts and reconciles the original reward exactly once', async () => {
+it('persists a harvest with a damaged receipt across restarts and reconciles the original reward exactly once', async () => {
     const crops = await loadCropsTable();
     for (const delivery of ['already-granted', 'not-granted'] as const) {
         const disk = createMemoryStorage(),
             orderId = 'battle:42';
-        const foreign = {
-            orderId: 'wallet.' + orderId,
-            channel: 'battle',
-            productId: 'stage_clear',
-            payload: 30,
-            status: 'committed',
-            seq: 1,
-            createdAtMs: 1,
-            checksum: 'old',
-        };
-        const archive = 'receipt.account.wallet.' + encodeURIComponent(orderId);
-        writeDualSlot(
-            disk,
-            's:',
-            { id: archive, version: 1, defaultValue: () => foreign, validate: (v): v is typeof foreign => !!v },
-            foreign,
-            1,
-        );
+        disk.setItem('s:receipt/account.wallet/' + encodeURIComponent(orderId), 'broken');
         const open = () => new WalletLedger(TransactionalPersistStore.open({ ...disk }, 's:'));
         const wallet = open(),
             vm = new BattleStageViewModel(crops, { stageId: 1, runId: 42 }, (reward) => wallet.settleBattle(reward));
@@ -430,32 +395,6 @@ it('refuses to reuse action IDs when both sequence slots are unreadable', () => 
     disk.setItem('s:account.action_sequence', 'damaged');
     disk.setItem('s:@backup/account.action_sequence', 'damaged');
     assert.throws(() => wallet.reserveActionId(), { code: 'FORGE_STORAGE_CORRUPT' });
-});
-
-it('replays a pre-bonus legacy order at its original quote while preserving the first post-upgrade bonus', () => {
-    const disk = createMemoryStorage();
-    const account = new AccountStore(TransactionalPersistStore.open(disk, 'shop:'));
-    const item = makePackItem({ id: 2001, costGold: 10, rewardDiamonds: 25 });
-    account.wallet.receipts.commitOrder({
-        orderId: 'shop.order:1',
-        channel: 'shop.order',
-        productId: String(item.id),
-        payload: {
-            payment: { currency: CurrencyId.GOLD, amount: 10 },
-            reward: { currency: CurrencyId.DIAMOND, amount: 25 },
-        },
-        applyState: (state) => ({ gold: state.gold - 10, diamonds: state.diamonds + 25 }),
-    });
-    assert.deepEqual(account.purchase(item, 1), {
-        status: 'already-purchased',
-        reward: { currency: CurrencyId.DIAMOND, amount: 25 },
-    });
-    assert.equal(account.inspectGoods(item).effectiveReward.amount, 50);
-    assert.deepEqual(account.purchase(item, 2), {
-        status: 'purchased',
-        reward: { currency: CurrencyId.DIAMOND, amount: 50 },
-    });
-    assert.deepEqual([account.gold(), account.diamonds()], [30, 75]);
 });
 
 it('keeps a harvested battle retryable until its settlement is durable', async () => {
