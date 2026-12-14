@@ -19,7 +19,6 @@ export function launch(
     const toasts = createToasts(uiRoot, rootScope, app.host);
     const wallet = new WalletLedger(storage);
     app.preview?.probe('signals', () => ({ gold: wallet.gold.peek(), diamonds: wallet.diamonds.peek() }));
-    app.preview?.probe('toasts', () => toasts.inspect());
     registerFeature(
         'lobby.',
         () => loadInstaller<LobbyInstallContext<Node>>(LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS),

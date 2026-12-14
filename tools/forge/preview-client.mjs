@@ -29,7 +29,7 @@ export function localUrl(value) {
 }
 
 export async function withPreview(
-    { url = process.env.FORGE_SMOKE_URL, headed = false, allowError = (_log) => false },
+    { url = process.env.FORGE_SMOKE_URL, headed = false, gpu = false, allowError = (_log) => false },
     work,
 ) {
     if (!url) {
@@ -51,7 +51,11 @@ export async function withPreview(
             ...(headed ? [] : ['--headless=new']),
             '--no-first-run',
             '--no-default-browser-check',
-            ...(headed ? [] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
+            ...(headed
+                ? []
+                : gpu
+                  ? ['--enable-gpu', ...(process.platform === 'win32' ? ['--use-angle=d3d11'] : [])]
+                  : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
             '--remote-debugging-port=0',
             '--user-data-dir=' + profile,
             '--window-size=1280,900',
@@ -85,6 +89,9 @@ export async function withPreview(
         let id = 0;
         const replies = new Map();
         const unexpected = [];
+        const rememberError = (detail) => {
+            if (unexpected.length < 16) unexpected.push(String(detail).slice(0, 4096));
+        };
         ws.onclose = () => {
             for (const job of replies.values()) job.reject(Error('Chrome connection closed'));
             replies.clear();
@@ -93,10 +100,10 @@ export async function withPreview(
             const message = JSON.parse(event.data);
             if (message.method === 'Runtime.exceptionThrown') {
                 const detail = message.params.exceptionDetails;
-                unexpected.push(detail.exception?.description ?? detail.text);
+                rememberError(detail.exception?.description ?? detail.text);
             } else if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
                 const log = message.params.args.map((arg) => arg.value ?? arg.description).join(' ');
-                if (!allowError(log)) unexpected.push(log);
+                if (!allowError(log)) rememberError(log);
             }
             const waiter = replies.get(message.id);
             if (!waiter) return;
@@ -125,12 +132,15 @@ export async function withPreview(
                     reject(error);
                 }
             });
-        const evaluate = async (expression) => {
-            if (unexpected.length) throw Error('Unexpected preview error: ' + unexpected.slice(0, 4).join('\n'));
+        const readPreview = async (expression) => {
             const value = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
             if (value.exceptionDetails)
                 throw Error(value.exceptionDetails.exception?.description ?? value.exceptionDetails.text);
             return value.result.value;
+        };
+        const evaluate = async (expression) => {
+            if (unexpected.length) throw Error('Unexpected preview error: ' + unexpected.slice(0, 4).join('\n'));
+            return readPreview(expression);
         };
         const watchErrors = async () => {
             await send('Runtime.enable');
@@ -144,6 +154,7 @@ export async function withPreview(
         return await work({
             send,
             evaluate,
+            readPreview,
             watchErrors,
             unexpected,
             url,

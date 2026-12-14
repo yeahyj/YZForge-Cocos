@@ -173,5 +173,17 @@ export function symbolCatalog(root, graph, importMap) {
             );
         return { query, exports: records };
     }
-    return { matches, search, api, definition };
+    const surface = () =>
+        [...entries].map(([entry, items]) => ({
+            entry,
+            exports: items
+                .filter(({ item }) => !item.typeOnly)
+                .map(({ item }) => item.name)
+                .sort(),
+            types: items
+                .filter(({ item }) => item.typeOnly)
+                .map(({ item }) => item.name)
+                .sort(),
+        }));
+    return { matches, search, api, definition, surface };
 }

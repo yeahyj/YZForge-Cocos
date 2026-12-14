@@ -335,8 +335,15 @@ test('context and plan distinguish editable sources from prefab-generated bindin
     assert.deepEqual(plan.author, [view.view.prefab]);
     assert.deepEqual(plan.generated, [binding]);
     assert.match(plan.hint, /Creator/);
+    assert.equal(plan.editor.required, true);
+    assert.deepEqual(plan.editor.prefabs, [view.view.prefab]);
+    assert.deepEqual(plan.registrations, [entry]);
+    assert(plan.affected.includes(popup));
+    assert.equal(plan.steps[0], 'npm run forge -- doctor --editor');
+    assert(plan.steps.indexOf('npm run generate') < plan.steps.indexOf('npm run verify'));
     const change = await f.inspect('plan', 'lobby.settings');
     assert(change.author.includes(store));
+    assert.equal(change.editor.required, false);
     assert(!change.author.includes(binding));
     assert(change.verify.includes('npm run verify'));
 });

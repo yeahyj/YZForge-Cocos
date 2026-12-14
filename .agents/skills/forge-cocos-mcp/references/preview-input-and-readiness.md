@@ -2,7 +2,7 @@
 
 ## 1. Project Identity & Editor Reloads
 
-- Local connections route through `/mcp/project/<project-id>/` configured in `funplay-cocos-mcp.config.json` (`127.0.0.1` loopback only). Verify `project_path` matches `E:\YZForge\YZForge-Cocos`.
+- Use the local endpoint from this project's `funplay-cocos-mcp.config.json`. When a project identity is configured the client routes through `/mcp/project/<project-id>/`. Verify `project_path` matches the current workspace root before making edits.
 - Reloading Cocos Creator invalidates screenshot `captureId`s; re-read editor state and capture fresh screenshots after reload.
 
 ## 2. Async Asset Import & Preview Readiness

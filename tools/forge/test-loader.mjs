@@ -25,6 +25,10 @@ async function tryResolveTsCandidates(baseUrl) {
 }
 
 export async function resolve(specifier, context, next) {
+    // 仅为预览快照和面板展示逻辑提供编译常量。其他模块仍须遵守 Node 端零引擎依赖。
+    if (specifier === 'cc/env' && /\/assets\/forge\/runtime\/preview-(snapshot|views)\.ts$/.test(context.parentURL)) {
+        return { url: 'data:text/javascript,export%20const%20PREVIEW=true', shortCircuit: true };
+    }
     if (specifier === 'cc' || specifier.startsWith('cc/')) {
         return next(specifier, context);
     }

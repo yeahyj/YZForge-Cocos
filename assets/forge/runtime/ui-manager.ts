@@ -1,6 +1,8 @@
 import type { UIManagerOptions } from './ui-manager-options';
 import type {
     Disposable,
+    Confirmation,
+    ConfirmOptions,
     OpenArgs,
     OpenResult,
     PopupQueueOptions,
@@ -19,6 +21,8 @@ import { closeTop, closeView, dispose } from './window-closing';
 import { Navigation, type NavigationResult, type PageEntry } from './navigation.ts';
 import type { PopupStep, PopupValues, SequenceOptions } from './window-popup-queue';
 
+const confirmationKey: ViewKey<Confirmation, boolean, 'popup'> = { id: 'forge.confirm', layer: 'popup' };
+
 /** 管理窗口注册、打开、排队与关闭。调用方导入共享 ViewKey，具体视图在对应功能分包注册。 */
 export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIManagerContract<TNode> {
     private readonly windows: WindowStackState<TNode>;
@@ -28,6 +32,8 @@ export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIMan
     constructor(options: UIManagerOptions<TNode>) {
         this.windows = new WindowStackState(options);
         this.routes = new Navigation(this.windows);
+        const render = options.createConfirmation;
+        if (render) this.register({ key: confirmationKey, createView: (_asset, scope) => render(scope) });
     }
 
     /** 界面栈的只读信号，订阅后可跟随窗口开关更新。 */
@@ -97,6 +103,16 @@ export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIMan
     /** 精确匹配已登记入口，校验外部参数后再打开页面。 */
     openLink(name: string, input: unknown): Promise<NavigationResult<unknown>> {
         return this.routes.openLink(name, input);
+    }
+
+    /** 显示短文本确认框。跟随窗口栈处理返回键、模态遮挡和调用方销毁。 */
+    async confirm(
+        message: string,
+        { owner, title = '确认', accept = '确定', cancel = '取消' }: ConfirmOptions,
+    ): Promise<boolean> {
+        const result = await this.open(confirmationKey, { message, title, accept, cancel }, { owner });
+        if (result.status === 'failed') throw result.error;
+        return result.status === 'completed' && result.value;
     }
 
     /** 只关心选择结果时使用。正常完成返回结果，取消或失败返回 undefined。 */

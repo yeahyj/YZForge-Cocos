@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { extractImports } from '../tools/forge/module-resolution.mjs';
 import { prefabTree, selectPrefabNode } from '../tools/forge/prefab-graph.mjs';
-import { reconcileOutputs, writeOutputManifest } from '../tools/forge/luban-outputs.mjs';
+import { planLubanOutputs, writeOutputManifest } from '../tools/forge/luban-outputs.mjs';
 import { createGeneratedAssets } from '../tools/forge/generated-assets.mjs';
 
 test('checks a wide prefab in one sibling scan and keeps ambiguous and missing paths distinct', () => {
@@ -146,11 +146,11 @@ test('flags the previous Luban asset path when a table is rerouted', async (t) =
         next = 'assets/res/battle/config/items.json';
     const manifest = { 'json/items.json': { path: previous, uuid: 'existing', sha256: 'old' } };
     await writeFile(join(root, 'outputs.json'), JSON.stringify(manifest));
-    const diagnostics = await reconcileOutputs(
+    const { diagnostics } = await planLubanOutputs(
         root,
         { outputManifest: 'outputs.json' },
         [{ kind: 'json', relPosix: next, absPath: join(root, next), content: '[]' }],
-        false,
+        true,
     );
     assert.ok(diagnostics.some((d) => d.message.includes(previous)));
     assert.deepEqual(JSON.parse(await readFile(join(root, 'outputs.json'), 'utf8')), manifest);
@@ -166,12 +166,17 @@ test('preserves a registered Luban identity when both source and metadata are mi
         files = [{ relPosix: rel, absPath: target, kind: 'json', content: '[]' }];
     const list = join(root, config.outputManifest);
     await writeFile(list, JSON.stringify(manifest));
-    const issues = await reconcileOutputs(root, config, files, true);
+    const { diagnostics: issues } = await planLubanOutputs(root, config, files);
     assert.ok(issues.some((d) => d.code === 'FORGE_LUBAN_OUTPUT_MANIFEST' && d.message.includes(rel)));
     await mkdir(join(root, 'assets/res/lobby/config'), { recursive: true });
     await writeFile(target + '.meta', JSON.stringify({ uuid: 'unrelated' }));
     await assert.rejects(writeOutputManifest(root, config, files), /identity changed/);
     assert.deepEqual(JSON.parse(await readFile(list, 'utf8')), manifest);
     await writeFile(target + '.meta', JSON.stringify({ uuid: 'original' }));
-    assert.deepEqual(await reconcileOutputs(root, config, files, true), []);
+    const plan = await planLubanOutputs(root, config, files);
+    assert.deepEqual(plan.diagnostics, []);
+    assert.deepEqual(plan.changes, [
+        { action: 'restore', path: rel },
+        { action: 'update', path: config.outputManifest },
+    ]);
 });

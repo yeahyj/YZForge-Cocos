@@ -151,6 +151,31 @@ await withPreview(
             await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
             await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
         };
+        for (const [button, expected] of [
+            ['btn_accept', true],
+            ['btn_cancel', false],
+        ]) {
+            await evaluate(`(()=>{
+                const app=cc.director.getScene().getComponentInChildren('boot.GameRoot');
+                window.confirmResult=null;
+                void app.uiManager.confirm('将清空当前进度，是否继续？',{title:'重新开始',accept:'继续',cancel:'返回',owner:app.scope})
+                    .then(answer=>{window.confirmResult=answer;});
+            })()`);
+            await until(
+                () =>
+                    evaluate(
+                        "cc.director.getScene().getComponentInChildren('boot.GameRoot').uiManager.inspect().popups.some(p=>p.viewId==='forge.confirm' && !p.inputLocked && p.state==='active')",
+                    ),
+                'confirmation ready',
+                6000,
+            );
+            const dialog = await snap();
+            assert.equal(dialog.blockers.length, 1);
+            await click(dialog.buttons[button]);
+            await until(() => evaluate("typeof window.confirmResult === 'boolean'"), 'confirmation result', 6000);
+            assert.equal(await evaluate('window.confirmResult'), expected);
+            assert.equal((await snap()).blockers.length, 0);
+        }
         // Place the existing opener over a free corner of the eventual scrim in this disposable preview.
         // Count the raw Cocos Button event as well as the application's navigation result.
         await evaluate(`(() => {

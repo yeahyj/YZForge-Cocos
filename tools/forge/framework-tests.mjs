@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 export const frameworkTests = Object.freeze([
     'app-lifecycle.test.ts',
     'architecture-gates.test.ts',
+    'asset-queue.test.ts',
     'audio-recovery.test.ts',
     'cli-guards.test.ts',
     'commerce-and-simulation.test.ts',
@@ -14,21 +15,28 @@ export const frameworkTests = Object.freeze([
     'core-recovery.test.ts',
     'declarative-ui.test.ts',
     'developer-tools.test.ts',
+    'devtools.test.ts',
     'feature-generator.test.ts',
     'forge-core.test.ts',
     'framework-ownership.test.ts',
     'framework-upgrade.test.ts',
+    'gameplay-flow.test.ts',
     'generated-assets.test.ts',
+    'grid-spatial.test.ts',
     'input-time.test.ts',
     'localization.test.ts',
     'navigation.test.ts',
+    'new-table.test.ts',
     'optional-kits.test.ts',
     'performance.test.ts',
     'platform-lifecycle.test.ts',
     'player-session.test.ts',
     'preview-replay.test.ts',
+    'project-guidance.test.ts',
+    'reactive-inspection.test.ts',
     'recorder-recovery.test.ts',
     'release-audit.test.ts',
+    'replay-values.test.ts',
     'resource-driver.test.ts',
     'resource-lifecycle.test.ts',
     'resource-policy.test.ts',
@@ -40,6 +48,7 @@ export const frameworkTests = Object.freeze([
     'storage-budget.test.ts',
     'storage-faults.test.ts',
     'storage-ledger.test.ts',
+    'stress.test.ts',
     'ui-lifecycle.test.ts',
     'ui-recovery.test.ts',
     'view-bindings.test.ts',
@@ -51,6 +60,7 @@ export const frameworkHelpers = Object.freeze([
     'helpers/feature-fixture.ts',
     'helpers/ledger-memory.ts',
     'helpers/memory-node-host.ts',
+    'helpers/workbook.d.ts',
 ]);
 
 export function isFrameworkTest(name) {
@@ -58,7 +68,7 @@ export function isFrameworkTest(name) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    // upgrade 只升级框架和工具，旧工程可以保留自己已有的测试集合。
+    // 只运行当前项目包含的框架测试，跳过业务示例。
     const files = readdirSync('tests').filter(isFrameworkTest);
     if (!files.length) throw Error('No framework tests');
     const run = spawnSync(

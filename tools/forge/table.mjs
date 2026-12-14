@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import XlsxPopulate from 'xlsx-populate';
 import { createCliReport, createDiagnostic, toPosixPath } from './diagnostics.mjs';
+import { compileLuban, unsafeIntegerIssue } from './luban.mjs';
 
 function isChild(dir, path) {
     const from = relative(dir, path);
@@ -16,7 +17,7 @@ function childFile(dir, name) {
     return path;
 }
 
-function rowsOf(book) {
+export function rowsOf(book) {
     if (book.sheets().length !== 1) throw Error('Expected a single-sheet Luban source workbook.');
     const sheet = book.sheet(0);
     const range = sheet.usedRange();
@@ -35,7 +36,7 @@ function uniqueRow(rows, column, key) {
     return matches[0];
 }
 
-async function commitWorkbook(path, original, bytes) {
+export async function commitWorkbook(path, original, bytes) {
     const lockPath = path + '.forge-lock';
     const lock = await open(lockPath, 'wx');
     const temp = path + '.' + randomUUID() + '.tmp';
@@ -76,7 +77,7 @@ export async function tableCommand(root, config, flags) {
         if (registries.length !== 1) throw Error('Expected one .xlsx table registry in luban.conf.');
         const registry = rowsOf(await XlsxPopulate.fromFileAsync(registries[0].fileName));
         if (list) {
-            const fields = ['full_name', 'input', 'index', 'mode'];
+            const fields = ['full_name', 'input', 'index', 'mode', 'output'];
             const tables = registry.rows
                 .filter((row) => !row[0] && row[registry.fields.indexOf('full_name')])
                 .map((row) =>
@@ -114,9 +115,15 @@ export async function tableCommand(root, config, flags) {
         const type = rows.find((r) => r[0] === '##type')?.[column];
         let after = flags.value;
         if (type === 'bool' && /^(?:true|false)$/.test(after)) after = after === 'true';
-        if (/^(?:byte|short|int|long|float|double)$/.test(type) && after.trim() && Number.isFinite(Number(after))) {
+        if (/^(?:byte|short|int|long|float|double)$/.test(type) && after.trim()) {
             const number = Number(after);
-            if (!Number.isInteger(number) || Number.isSafeInteger(number)) after = number;
+            if (Number.isInteger(number) && !Number.isSafeInteger(number)) {
+                if (type !== 'float' && type !== 'double')
+                    return createCliReport('table', [unsafeIntegerIssue(after, flags.set, summary.file)], {
+                        ...summary,
+                        written: false,
+                    });
+            } else if (Number.isFinite(number)) after = number;
         }
         const change = { field: flags.set, before, after };
         if (before === after) return createCliReport('table', [], { ...summary, change, written: false });
@@ -146,7 +153,6 @@ export async function tableCommand(root, config, flags) {
                 }),
             );
             await writeFile(staged(path), bytes);
-            const { compileLuban } = await import('./luban.mjs');
             const { diagnostics } = await compileLuban(root, config, { stagedConf });
             if (diagnostics.length)
                 return createCliReport('table', diagnostics, { ...summary, change, written: false });

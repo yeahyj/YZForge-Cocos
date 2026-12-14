@@ -156,12 +156,12 @@ async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
         for (const test of view.tests) if (modules.has(test)) add(test, view.source, true);
     }
     const known = [...modules.keys()];
-    function identify(target) {
+    function identify(target, outputs) {
         const [subject, name] = target.split('#');
         const alias = aliasFor(subject);
         const result = resolveSubject(
             alias || isAbsolute(subject) ? local(root, resolve(root, alias ?? subject)) : subject,
-            known,
+            outputs.length ? unique([...known, ...outputs]) : known,
             views,
         );
         if (target.includes('#')) {
@@ -181,8 +181,8 @@ async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
         )?.[0];
         return { file: info.file, name: exportedName };
     }
-    function select(target, command) {
-        const { file, name, view, choices } = identify(target);
+    function select(target, command, outputs = []) {
+        const { file, name, view, choices } = identify(target, outputs);
         if (!file || (command === 'explain' && !view)) {
             diagnostics.push(
                 createDiagnostic('FORGE_SUBJECT_UNKNOWN', 'No unique match for ' + target, {
@@ -193,7 +193,7 @@ async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
             );
             return { target, choices };
         }
-        const affected = semantic.affectedBy(file, name, entries);
+        const affected = modules.has(file) ? semantic.affectedBy(file, name, entries) : new Set([file]);
         const related =
             view && command === 'explain' ? [view] : views.filter((v) => v.entry === file || affected.has(v.source));
         const declared = related.flatMap((v) => v.tests).filter(Boolean);
@@ -218,7 +218,7 @@ async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
             };
         const definition = name && catalog.definition(file, name);
         const source = definition?.file ?? file;
-        const tree = modules.get(source).tree;
+        const tree = modules.get(source)?.tree;
         const landmarks = tree ? sourceLandmarks(tree, tree.text) : [];
         const business = unique(
             [...closure(file, forward, entries)].filter(
@@ -229,26 +229,27 @@ async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
         const generated = unique(
             [
                 ...related.flatMap((v) => [v.binding, ...v.tables.map((t) => t.path)]),
-                ...(schema === file ? [file] : []),
+                ...(schema === source || outputs.includes(source) ? [source] : []),
             ].filter(Boolean),
         );
         const testTarget = view?.id ?? file + (name ? '#' + name : '');
         const verify = [
+            'npm run generate',
             ...(plan.tests.length
                 ? ['npm run forge -- test ' + (/^[\w./-]+$/.test(testTarget) ? testTarget : JSON.stringify(testTarget))]
                 : []),
-            'npm run generate',
             'npm run verify',
             ...(preview.length ? ['npm run test:preview'] : []),
         ];
         if (command === 'plan') {
-            const generatedTarget = generated.includes(file);
-            const prefab = file.endsWith('.prefab');
+            const generatedTarget = generated.includes(source);
+            const prefab = source.endsWith('.prefab');
+            const binding = source.endsWith('Binding.ts');
             const author = view
                 ? [view.source, ...business.filter((item) => dirname(item) === dirname(file))]
                 : generatedTarget
-                  ? file.endsWith('Binding.ts')
-                      ? related.filter((v) => v.binding === file).map((v) => v.prefab)
+                  ? binding
+                      ? related.filter((v) => v.binding === source).map((v) => v.prefab)
                       : ['config-tables/']
                   : [source];
             return {
@@ -257,9 +258,20 @@ async function buildAnalysis(root, project, diagnostics, catalogOnly = false) {
                 author: unique(author),
                 review: file === source ? direct : unique([file, ...direct]),
                 generated,
+                affected: unique(affected),
+                editor: {
+                    required: prefab || (generatedTarget && binding),
+                    prefabs: unique(related.map((v) => v.prefab).filter(Boolean)),
+                },
+                registrations: unique(related.map((v) => v.entry).filter(Boolean)),
+                steps: [
+                    ...(prefab || (generatedTarget && binding) ? ['npm run forge -- doctor --editor'] : []),
+                    ...(generatedTarget && !binding ? ['npm run forge -- table'] : []),
+                    ...verify,
+                ],
                 ...((generatedTarget || prefab) && {
                     hint:
-                        prefab || file.endsWith('Binding.ts')
+                        prefab || binding
                             ? 'Edit the prefab in Creator.'
                             : 'Edit the source workbook in config-tables/.',
                 }),
@@ -312,9 +324,22 @@ export async function runDeveloperCommand(root, project, command, extra, flags) 
     let summary = {};
     try {
         if (command === 'doctor') summary = await doctor(root, project, flags, diagnostics);
-        else if (command === 'inspect' || command === 'replay') {
+        else if (command === 'inspect') {
+            const { inspectPreview } = await import('./inspect.mjs');
+            summary = await inspectPreview(root, flags);
+        } else if (command === 'replay') {
             const { runPreview } = await import('./preview-replay.mjs');
             summary = await runPreview(root, extra[0], flags);
+        } else if (command === 'context' && !extra.length) {
+            const { projectContext } = await import('./project-context.mjs');
+            summary = await projectContext(root, project, diagnostics);
+        } else if (command === 'fix') {
+            const { fixProject } = await import('./project-fix.mjs');
+            summary = await fixProject(root, project, flags, diagnostics);
+        } else if (command === 'capabilities') {
+            const { capabilities } = await import('./project-context.mjs');
+            const { catalog } = await buildAnalysis(root, project, diagnostics, true);
+            summary = await capabilities(root, project, catalog);
         } else if (['api', 'symbols', 'examples'].includes(command)) {
             const { catalog } = await buildAnalysis(root, project, diagnostics, true);
             summary =
@@ -333,7 +358,12 @@ export async function runDeveloperCommand(root, project, command, extra, flags) 
                     : await diagnose(root, diagnostics, () => doctor(root, project, flags, diagnostics));
         } else {
             const index = await buildAnalysis(root, project, diagnostics);
-            summary = index.select(extra[0], command);
+            if (command === 'plan') {
+                const { tableOutputs, locateWorkbook } = await import('./project-context.mjs');
+                const outputs = /\.json$/i.test(extra[0]) ? await tableOutputs(root, project.luban) : undefined;
+                summary = index.select(extra[0], command, outputs);
+                await locateWorkbook(root, project.luban, summary, index, outputs);
+            } else summary = index.select(extra[0], command);
             if (command === 'test' && !diagnostics.some((d) => d.severity === 'error')) {
                 summary.dryRun = !!flags['dry-run'];
                 if (!summary.tests.length)

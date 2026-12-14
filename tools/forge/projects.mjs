@@ -5,6 +5,7 @@ import { createCliReport, createDiagnostic } from './diagnostics.mjs';
 import { formatWithPrettier } from './format.mjs';
 import { frameworkHelpers, frameworkTests } from './framework-tests.mjs';
 import { frameworkLock, frameworkVersion, upgradeFramework } from './framework-upgrade.mjs';
+import { createProjectGuidance } from './project-guidance.mjs';
 import { compileViewBindings } from './view-bindings.mjs';
 
 const exists = async (file) =>
@@ -25,7 +26,6 @@ const common = [
     '.prettierignore',
     'eslint.config.mjs',
     'tsconfig.test.json',
-    'AGENTS.md',
     'tools/luban/bin',
     'tools/forge',
     'extensions/forge-release',
@@ -177,6 +177,7 @@ async function configure(root, stage, template, game) {
         await save(stage, path, value);
     const binding = await compileViewBindings(stage, project.gameBindings, { write: true });
     if (binding.diagnostics.length) throw Error(JSON.stringify(binding.diagnostics));
+    await createProjectGuidance(stage, project);
     const managed = await frameworkLock(stage);
     await save(stage, 'forge.lock.json', managed);
     return { name, uuid: pkg.uuid, views: binding.summary.classes, managedFiles: Object.keys(managed.files).length };
@@ -235,7 +236,7 @@ export async function projectCommand(root, command, path, flags) {
         }
         if (command === 'upgrade') {
             if (flags.write && flags['dry-run']) throw Error('Choose --write or --dry-run');
-            return await upgradeFramework(root, resolve(root, path), !!flags.write);
+            return await upgradeFramework(root, resolve(root, path), !!flags.write, { recover: !!flags.recover });
         }
         return await create(root, path, flags);
     } catch (error) {

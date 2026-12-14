@@ -2,6 +2,16 @@
 
 通用游戏框架基于 **Cocos Creator 3.8.8** 和 **Luban 5.1.0**。框架能力位于 `assets/forge/`，果园、商店、钱包及弹窗是可替换的接入示例。
 
+## 开发常用入口
+
+**调试面板**　从 Creator 打开浏览器预览，按 **F8** 或点击右上角的 **Forge · F8**。需要让 AI 读取同一会话时，运行 `npm run devtools`，在新窗口操作，然后在另一个终端执行 `npm run --silent forge -- inspect`。
+
+在当前工程运行 `npm run --silent forge -- context` 可查看实际分包、首屏、注册入口与回放文件。`capabilities` 列出当前工程提供的能力，`fix` 预览可安全修复的项目设置，确认范围后加 `--write`。
+
+- [生成玩法、配表与确认框](docs/quick-authoring.md) 说明如何创建有生命周期和测试的玩法模块、自动注册 Luban 工作簿、直接请求用户确认。
+- [玩法流程与回放](docs/gameplay-flow.md) 提供可取消流程、层级状态机、撤销和确定性回放。[棋盘与范围查询](docs/quick-authoring.md#棋盘与范围查询) 介绍方格、六边形和动态空间索引。
+- [运行时诊断](docs/devtools.md) 和 [长时间运行验收](docs/stress.md) 说明如何检查资源持有、信号依赖、任务和压力测试指标。
+
 ## 创建新游戏
 
 在本仓库完成 `npm ci` 后执行以下三条命令之一。默认创建空白工程，三种模板使用独立的项目 UUID 和存档命名空间。

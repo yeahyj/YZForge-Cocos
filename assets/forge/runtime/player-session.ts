@@ -1,5 +1,6 @@
 import type { OpenArgs, OpenResult, ReadonlySignal, UIManagerContract, ViewKey } from '@forge/contracts';
-import { forgeInvariant, signal, type Scope, type TransactionalPersistStore } from '@forge/core';
+import { batch, forgeInvariant, signal, type Scope, type TransactionalPersistStore } from '@forge/core';
+import { ScopedListeners } from '../core/scope';
 import { featureRegistrar } from './feature-loader.ts';
 
 /** 一次登录绑定的存档和窗口归属。相同玩家重新登录也会得到新的作用域。 */
@@ -20,6 +21,22 @@ export interface PlayerSession {
     startGame(): Scope;
 }
 
+type PlayerIdentity = Pick<PlayerSession, 'playerId' | 'slot'>;
+type PlayerSource = ReadonlySignal<PlayerIdentity | null>;
+const loginObservers = new WeakMap<PlayerSource, ScopedListeners<[PlayerIdentity]>>();
+
+/** 预览脱敏需要逐次登记登录。以应用的 player 信号隔离观察者，不保留历史会话。 */
+export function observePlayerLogins(source: PlayerSource, remember: (identity: PlayerIdentity) => void): () => void {
+    const current = source.peek();
+    if (current) remember(current);
+    let observers = loginObservers.get(source);
+    if (!observers) {
+        observers = new ScopedListeners(() => loginObservers.delete(source));
+        loginObservers.set(source, observers);
+    }
+    return observers.subscribe(remember);
+}
+
 /** 为一个应用创建唯一的玩家切换入口。应用资源和全局偏好在切换时保留。 */
 export function createPlayerSessions(
     owner: Scope,
@@ -32,7 +49,15 @@ export function createPlayerSessions(
 
     function publish(next: PlayerSession | null): void {
         try {
-            current.set(next);
+            const observers = next && loginObservers.get(current);
+            if (!observers) current.set(next);
+            else {
+                // 先完成写入，再登记本次登录，最后才允许信号订阅方读取预览快照。
+                batch(() => {
+                    current.set(next);
+                    observers.emit(next);
+                });
+            }
         } catch (error) {
             if (current.peek() !== next) throw error;
             console.error('[Forge] Player subscriber failed after session change', error);

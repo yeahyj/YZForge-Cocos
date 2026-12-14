@@ -142,10 +142,59 @@ export function evaluateDevice(input, options = {}, baseline = undefined) {
     return { ok: diagnostics.length === 0, diagnostics, summary };
 }
 
+// Runs inside the isolated Creator preview. Return only the renderer class, never the GPU model.
+async function measure(mode, platform) {
+    const bridge = globalThis.__FORGE_DEVTOOLS__;
+    const snapshot = bridge.snapshot();
+    const ui = snapshot.ui;
+    const active = [ui.scene, ...ui.pages, ...ui.popups, ...ui.overlays].find(
+        (item) => item && item.instanceId === ui.input.focused,
+    );
+    const canvas = globalThis.document.querySelector('canvas#GameCanvas');
+    if (!active || !canvas) throw Error('Expected an active Forge window and a Cocos canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    const debug = gl?.getExtension('WEBGL_debug_renderer_info');
+    const renderer = debug && gl.getParameter(debug.UNMASKED_RENDERER_WEBGL);
+    if (!renderer) throw Error('Cannot verify WebGL renderer');
+    const software = /swiftshader|llvmpipe|softpipe|software|basic render|lavapipe/i.test(renderer);
+    if (software !== (mode === 'software')) throw Error('Unexpected WebGL renderer for --preview ' + mode);
+    const size = canvas.width + 'x' + canvas.height;
+    const report = await bridge.profile('chrome-' + platform + '-' + mode, 'idle-' + active.viewId + '-' + size);
+    if (size !== canvas.width + 'x' + canvas.height || bridge.snapshot().ui.input.focused !== active.instanceId)
+        throw Error('Preview resolution or focused window changed during capture');
+    return report;
+}
+
+export async function capturePreview(mode, client) {
+    assert(['gpu', 'software'].includes(mode), 'Expected --preview gpu or --preview software');
+    const { withPreview, until } = client ?? (await import('./preview-client.mjs'));
+    return withPreview({ gpu: mode === 'gpu' }, async ({ evaluate }) => {
+        await until(
+            () =>
+                evaluate(`(() => {
+                const bridge = globalThis.__FORGE_DEVTOOLS__;
+                const s = bridge?.snapshot();
+                return !!bridge?.profile && !!s && s.frame.frames >= 60 && s.ui.input.focused !== null &&
+                    !s.app.background && s.assets.inFlightCount === 0;
+            })()`),
+            'active, warmed-up Forge preview with profiling support',
+        );
+        return evaluate(
+            '(' + measure.toString() + ')(' + JSON.stringify(mode) + ',' + JSON.stringify(process.platform) + ')',
+        );
+    });
+}
+
+function readDevice(file) {
+    const data = readReport(file);
+    return data?.report?.schema === 'forge/device/v2' ? data.report : data;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     try {
         const names = [
             'input',
+            'preview',
             'output',
             'baseline',
             'max-regression',
@@ -155,9 +204,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             'max-process-growth-mib',
         ];
         const { values } = parseArgs({ options: Object.fromEntries(names.map((key) => [key, { type: 'string' }])) });
-        assert(values.input, 'Missing --input <device.json>. Capture a DeviceProfiler report on a target host.');
-        const baseline = values.baseline === undefined ? undefined : readReport(values.baseline);
-        const result = evaluateDevice(readReport(values.input), values, baseline);
+        assert(
+            (values.input === undefined) !== (values.preview === undefined),
+            'Choose --input <device.json> or --preview gpu|software',
+        );
+        const baseline = values.baseline === undefined ? undefined : readDevice(values.baseline);
+        const live = values.preview !== undefined;
+        const input = live ? await capturePreview(values.preview) : readDevice(values.input);
+        const acceptance = evaluateDevice(input, values, baseline);
+        const result = live ? { ...acceptance, report: input } : acceptance;
         if (values.output !== undefined) saveReport(values.output, result, [values.input, values.baseline]);
         console.log(JSON.stringify(result, null, 2));
         if (!result.ok) process.exitCode = 1;

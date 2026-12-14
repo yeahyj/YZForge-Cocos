@@ -2,6 +2,17 @@
 
 在项目根目录执行命令。CLI 输出 JSON，`ok` 和退出码表示成功与否，`summary` 提供结构化结果，`diagnostics` 提供错误码、位置和修复建议。脚本建议直接运行 `node tools/forge/cli.mjs`，也可使用 `npm run --silent forge --`。
 
+## 接手工程
+
+```sh
+npm run --silent forge -- context
+npm run --silent forge -- capabilities
+```
+
+先用不带目标的 `context` 查看本工程的启动文件、默认业务域、粗粒度分包、注册视图、Luban 路由、生成物边界和有效的回放文件。直接从 `summary.commands` 取当前工程的首屏计划、新弹窗预览和回放命令。命令只在有相应配置或文件时提供。若首屏未注册，先按 `FORGE_CONTEXT_HOME_MISSING` 核对 `forge.config.json` 的 `preview.home` 和分包入口。
+
+`capabilities` 返回命令和参数、可用套件，以及每个公开入口的值导出和纯类型导出。`summary.project` 列出本地可见的 Creator 类型声明、编辑器连接配置、模板源文件与框架锁文件。两条命令都只读且不会连接 Creator。实际编辑前用 `npm run forge -- doctor --editor` 核实编辑器当前打开的工程。
+
 ## 从问题找到实现
 
 以模拟时钟为例，先确认公开接口、实际调用方式和需要修改的文件。
@@ -25,7 +36,28 @@ npm run forge -- plan simulation-clock.ts
 
 目标可用视图 ID、项目路径、唯一文件名、导入别名或唯一导出名。名称冲突时使用 `路径#导出名`，例如 `"assets/forge/core/simulation-clock.ts#FixedStepClock"`。脚本中建议给带 `#` 或 `@` 的参数加引号。生成的绑定类由 Creator 中的 Prefab 决定，表数据和 schema 来自 Luban。按计划中的提示修改源资产，保留原有 UUID。
 
+`plan` 的 `author` 给出应编辑的源文件，`review`、`affected` 和 `registrations` 分别列出直接复查点、传递影响和视图注册入口。`editor.required` 为真时，先核对 `editor.prefabs` 和编辑器连接。按 `steps` 核实前置条件，编辑后执行 `verify` 中的验证命令。
+
+对于表 JSON 或 schema 的表类，能从注册表唯一定位的单个 Excel 文件会出现在 `author`。`table.outputs` 汇总同一工作簿生成的已知源表与投影 JSON。计划会合并它们的视图、测试和注册入口，涉及投影时还会列出需要复查的 `forge.config.json`。无法唯一定位时，运行 `npm run forge -- table` 查看输入与输出的对应关系。
+
 一次查询最多返回 32 个符号、40 行引用或 12 行示例。用 `total` 和 `referenceCount` 判断是否需要缩小查询范围。符号以顶层导出为单位，类成员通过 `api` 查看。例如 `npm run forge -- api ViewBindings` 会列出构造器声明的公开属性 `owner`，`readonly: true` 表示它只读。普通构造参数和私有、受保护的字段不会单列成公开属性。
+
+## 预览和应用确定的修复
+
+```sh
+npm run forge -- fix
+npm run forge -- fix --write
+npm run forge -- check
+```
+
+`fix` 默认只预览，等同于 `fix --dry-run`。核对 `summary.changes` 和 `summary.skipped` 后再加 `--write`。只处理以下文本。
+
+- 从 `tsconfig.json` 补齐 `import-map.json` 缺失的别名。仅采纳指向项目内现有脚本或目录的单一映射。已有映射冲突、多个候选或路径不确定时保留原值并提示人工处理。
+- 更新 `AGENTS.md` 和 `forge-authoring` 技能中的当前工程信息。仅更新带 `forge:project` 标记且摘要匹配的项目段落。团队说明可自由添加在标记之外，工具会保留未标记的文件和手工编辑过的段落。
+
+遇到重复 JSON 键或不安全的文件链接时停止写入。写入前会再次检查原文，逐文件替换，已完成的文件列在 `summary.written`。执行后复查差异并运行项目检查。`fix` 不改动游戏代码、工作簿、序列化资源或 `.meta`，也不会调用 AssetDB。
+
+两条命令 `fix --write` 和 `check --fix` 共用别名预检和替换流程。后者继续执行绑定更新和检查，保留协作指南原文。请确保 `baseUrl` 或定义 `paths` 的配置目录对应项目根目录。工具使用 TypeScript 解析项目内的继承配置，遇到无法解析的继承文件或非根解析基准时停止别名修复。新工程首次打开 Creator 前可缺少 `./temp/tsconfig.cocos.json`。
 
 ## 选择测试
 
@@ -37,6 +69,8 @@ npm run forge -- test simulation-clock.ts
 ```
 
 `impact` 和 `test` 使用同一张依赖图。图覆盖 `assets/` 与 `tests/` 的 TypeScript 源文件，以顶层声明为单位跟踪函数、类、类型、别名、具名转导出和 `export *`。例如从同一入口分别导入时钟和存档的测试可以分开选择。命名空间、纯副作用导入及字面量动态导入按整个依赖模块计算。视图还会关联注册入口、绑定、Prefab、表和声明的测试。
+
+用 `new gameplay` 新建玩法后，可直接运行生成结果中 `summary.commands.test` 给出的测试命令。它按生成的测试文件路径定位，未注册视图的独立玩法也可使用。
 
 模块初始化期间执行的调用、构造或赋值可能改变共享状态。例如 `const registration = registry.set(key, value)` 改变了另一个导出函数查询到的数据。分析时会保守纳入该模块其他导出的使用方。只在函数体内执行的延迟调用仍按声明跟踪。
 

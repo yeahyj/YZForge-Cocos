@@ -57,6 +57,8 @@ export type {
     ViewKey,
     OpenResult,
     OpenOptions,
+    Confirmation,
+    ConfirmOptions,
     PopupQueueOptions,
     PopupStep,
     PopupValues,

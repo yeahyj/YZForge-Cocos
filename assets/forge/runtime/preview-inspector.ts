@@ -1,76 +1,118 @@
+import { PREVIEW } from 'cc/env';
 import { sys, type Node } from 'cc';
-import type { Scope, TransactionalPersistStore } from '@forge/core';
+import { enableReactiveInspection, inspectReactivity, type Scope, type TransactionalPersistStore } from '@forge/core';
+import type { ClockDriver, ReadonlySignal } from '../contracts';
 import type { AssetCache } from './asset-cache';
 import type { UIManager } from './ui-manager';
-import { onCocosFrame } from './cocos-frame';
+import type { PlayerSession } from './player-session';
+import type { MemoryGovernor } from './resource-policy';
+import { onCocosFrame } from './cocos-frame.ts';
+import { DeviceProfiler, type DeviceProfileReport } from './device-profiler.ts';
+import { createPreviewMonitor } from './preview-snapshot.ts';
+import { mountPreviewPanel } from './preview-panel.ts';
 
-/** 仅由 Creator 预览分支安装。只提供按需取样的只读接口，不持有游戏状态副本。 */
+/** Creator 会独立打包每个脚本。每个预览入口都使用 PREVIEW，便于构建时裁掉实现。 */
 export function installPreview(
     owner: Scope,
     ui: UIManager<Node>,
     assets: AssetCache,
     storage: TransactionalPersistStore,
+    clock: ClockDriver,
+    memory: MemoryGovernor<Node>,
+    player: ReadonlySignal<PlayerSession | null>,
 ) {
-    const probes = new Map<string, () => unknown>();
-    const ring = new Float32Array(180);
-    let frames = 0;
-    let last = performance.now();
-    onCocosFrame(
-        'afterDraw',
-        () => {
-            const now = performance.now();
-            ring[frames++ % ring.length] = now - last;
-            last = now;
-        },
-        owner,
+    if (!PREVIEW) return;
+    const monitor = owner.own(
+        createPreviewMonitor({
+            now: () => performance.now(),
+            appScope: () => owner.inspect(),
+            uiScope: () => ui.inspectScopes(),
+            ui: () => ui.inspect(),
+            assets: () => assets.inspect(),
+            resources: () => assets.inspectResources(),
+            player,
+            storage,
+            clock,
+            memory,
+            reactivity: inspectReactivity,
+            platform: {
+                os: String(sys.os),
+                platform: String(sys.platform),
+                browser: sys.isBrowser,
+                native: sys.isNative,
+            },
+        }),
     );
-    const bridge = Object.freeze({
-        snapshot() {
-            if (owner.disposed) return null;
-            const samples = Array.from(
-                { length: Math.min(frames, ring.length) },
-                (_, i) => Math.round(ring[(Math.max(0, frames - ring.length) + i) % ring.length] * 10) / 10,
-            );
-            const elapsed = samples.reduce((a, b) => a + b, 0);
-            const sorted = samples.slice().sort((a, b) => a - b);
-            return {
-                frame: {
-                    frames,
-                    samples,
-                    fps: elapsed ? Math.round((1000 * samples.length) / elapsed) : 0,
-                    p95Ms: sorted[Math.ceil(samples.length * 0.95) - 1] ?? 0,
-                },
-                platform: { os: sys.os, platform: sys.platform, browser: sys.isBrowser, native: sys.isNative },
-                ui: ui.inspect(),
-                assets: assets.inspect(),
-                storage: storage.inspect(),
-                scopes: [owner.inspect(), ui.inspectScopes()],
-                probes: Object.fromEntries(
-                    Array.from(probes, ([key, read]) => {
-                        try {
-                            // 诊断边界只暴露脱离原对象的 JSON，单个错误探针不能中断其他面板。
-                            return [key, JSON.parse(JSON.stringify(read()))];
-                        } catch {
-                            return [key, { error: 'probe failed' }];
-                        }
-                    }),
+    enableReactiveInspection(owner);
+    owner.listen<void>(
+        (notify) => clock.onStateChange(notify),
+        () => monitor.resetFrame(),
+    );
+    onCocosFrame('afterDraw', () => monitor.recordFrame(), owner);
+    let sampling = false;
+    // 在真实应用的作用域和资源缓存里采样，Chrome 只接收最终报告，避免轮询扰动帧间隔。
+    const profile = async (deviceClass: string, scenario: string) => {
+        if (sampling) throw Error('A preview sample is already active');
+        const capture = owner.child('preview-sample');
+        sampling = true;
+        try {
+            const profiler = capture.own(
+                new DeviceProfiler(
+                    { platform: 'web', tier: memory.tier, build: 'creator-preview', deviceClass, scenario },
+                    assets,
+                    owner,
+                    ui,
                 ),
-            };
-        },
+            );
+            profiler.watch(clock, (notify) => onCocosFrame('afterDraw', notify, capture));
+            return await new Promise<DeviceProfileReport>((resolve, reject) => {
+                let frames = 0;
+                const timeout = setTimeout(() => reject(Error('Preview sample timed out')), 28000);
+                capture.onDispose(() => {
+                    clearTimeout(timeout);
+                    reject(Error('Preview closed while sampling'));
+                });
+                onCocosFrame(
+                    'afterDraw',
+                    () => {
+                        if (++frames % 110 !== 0) return;
+                        try {
+                            profiler.checkpoint();
+                            if (frames === 330) resolve(profiler.report());
+                        } catch (error) {
+                            reject(error);
+                        }
+                    },
+                    capture,
+                );
+            });
+        } finally {
+            sampling = false;
+            capture.dispose();
+        }
+    };
+    const openPanel = mountPreviewPanel(owner, monitor);
+    const bridge = Object.freeze({
+        openPanel,
+        matchesView: (id: string, action: 'view' | 'absent') => !owner.disposed && monitor.matchesView(id, action),
+        profile,
+        snapshot: () => (owner.disposed ? null : monitor.snapshot()),
+        controlName: (name: string) => (owner.disposed ? null : monitor.controlName(name)),
+        matchesSignal: (name: string, expected: unknown) => !owner.disposed && monitor.matchesSignal(name, expected),
     });
-    const target = globalThis as typeof globalThis & { __FORGE_DEVTOOLS__?: typeof bridge };
+    const target = globalThis as typeof globalThis & {
+        __FORGE_DEVTOOLS__?: typeof bridge;
+        __FORGE_OPEN_PANEL__?: boolean;
+    };
     target.__FORGE_DEVTOOLS__ = bridge;
+    if (target.__FORGE_OPEN_PANEL__) openPanel();
     owner.onDispose(() => {
-        probes.clear();
         if (target.__FORGE_DEVTOOLS__ === bridge) delete target.__FORGE_DEVTOOLS__;
     });
     return {
-        /** 按需读取允许公开的诊断数据。不要传入存档内容、身份标识、凭证或引擎对象。 */
+        /** 登记供预览回放使用的断言探针，快照只暴露登记数量。 */
         probe(name: string, read: () => unknown) {
-            probes.set(name, read);
-            return () => {
-                if (probes.get(name) === read) probes.delete(name);
-            };
+            return owner.disposed ? () => {} : monitor.probe(name, read);
         },
     };
 }

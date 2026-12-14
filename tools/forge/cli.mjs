@@ -21,6 +21,8 @@ const commandOptions = {
     doctor: { editor: switchOption },
     impact: {},
     context: {},
+    capabilities: {},
+    fix: { write: switchOption, 'dry-run': switchOption },
     symbols: {},
     plan: {},
     examples: {},
@@ -28,13 +30,19 @@ const commandOptions = {
     validate: { changed: switchOption, 'dry-run': switchOption },
     diagnose: {},
     create: { template: stringOption, 'dry-run': switchOption },
-    upgrade: { write: switchOption, 'dry-run': switchOption },
+    upgrade: { recover: switchOption, write: switchOption, 'dry-run': switchOption },
     version: {},
     test: { 'dry-run': switchOption },
     inspect: { url: stringOption },
     replay: { url: stringOption, screenshots: stringOption },
     explain: { context: switchOption },
-    new: { layer: stringOption, empty: switchOption, 'dry-run': switchOption, write: switchOption },
+    new: {
+        fields: stringOption,
+        layer: stringOption,
+        empty: switchOption,
+        'dry-run': switchOption,
+        write: switchOption,
+    },
     'ui-scaffold': {},
     config: checkOptions,
     luban: checkOptions,
@@ -58,7 +66,9 @@ const usage = {
     check: '检查架构、分包、表和绑定。--fix 补全映射并更新绑定',
     doctor: '检查项目环境，可加 --editor 检查 Creator 连接',
     impact: '传入符号、文件或视图 ID，分析影响范围',
-    context: '传入目标，提取实现、上下文和验证入口',
+    context: '查看工程分包、入口、回放或指定目标的实现与验证入口',
+    capabilities: '列出当前工程实际拥有的套件、工具和接入条件',
+    fix: '预览安全修复，--write 应用无冲突的变更',
     symbols: '按名称查询声明与引用',
     plan: '传入目标，生成只读修改和验证计划',
     examples: '按符号查询实际用例',
@@ -66,13 +76,13 @@ const usage = {
     validate: '验证整个工程，--changed 按 Git 改动选择检查，--dry-run 预览',
     diagnose: '聚合环境与工程诊断',
     create: 'create <项目名或路径> [--template blank|orchard|puzzle] 创建独立工程，单个名称在仓库同级创建，--dry-run 只预览',
-    upgrade: 'upgrade <目标工程> 比较模板锁定的框架文件，--write 仅应用无冲突的升级',
+    upgrade: 'upgrade <目标工程> 比较模板锁定的框架文件，--write 仅应用无冲突的升级，--recover 预览恢复中断的升级',
     version: '查询框架版本与工程锁定版本',
     test: '传入文件或视图 ID，运行关联测试。--dry-run 只列出计划',
     inspect: '读取运行中的预览状态，可传 --url 指定预览地址',
     replay: '传入场景 JSON 文件，在 --url 回放。--screenshots 指定截图目录',
     explain: '列出视图或传入 viewId 查看入口、脚本、绑定、Prefab、表和测试。--context 展开上下文',
-    new: 'new <popup|page|slice|store> <domain>.<name> 预览改动。可选 --empty 清空示例逻辑，--layer popup 选择切片层级，--write 在 Creator 中创建',
+    new: 'new <popup|page|slice|store|gameplay|table> <domain>.<name> 预览改动。可选 --empty 清空示例逻辑，--layer popup 选择切片层级，new table 可用 --fields name:string,score:int，--write 在 Creator 中创建',
     'ui-scaffold': '传入 viewId，在 Creator 中创建根 Prefab 和绑定',
     config: '生成 Luban 表和类型。--check 只校验',
     luban: 'config 的别名',
@@ -165,7 +175,6 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             new: 2,
             create: 1,
             upgrade: 1,
-            context: 1,
             symbols: 1,
             plan: 1,
             examples: 1,
@@ -175,7 +184,7 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             replay: 1,
             explain: flags.context ? 1 : 0,
         }[command] ?? 0;
-    const maximum = command === 'explain' || command === 'api' ? 1 : required;
+    const maximum = ['explain', 'api', 'context'].includes(command) ? 1 : required;
     if (invalidFlag || extra.length > maximum) {
         const unexpected = invalidFlag ? '--' + invalidFlag : extra.at(-1);
         return createCliReport(command, [
@@ -219,6 +228,14 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
         const { projectCommand } = await import('./projects.mjs');
         return projectCommand(root, command, extra[0], flags);
     }
+    if (flags.write && flags['dry-run'])
+        return createCliReport(command, [createDiagnostic('FORGE_CLI_ARGS', 'Choose either --dry-run or --write.')]);
+    if (command === 'new' && extra[0] === 'table') {
+        const { createTable } = await import('./new-table.mjs');
+        return createTable(root, project, extra[1], flags);
+    }
+    if (command === 'new' && flags.fields !== undefined)
+        return createCliReport(command, [createDiagnostic('FORGE_CLI_ARGS', 'Only new table accepts --fields.')]);
     if (command === 'new') {
         const { generateFeature } = await import('./new-feature.mjs');
         return generateFeature(root, project, extra, flags);
@@ -232,6 +249,8 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
             'inspect',
             'replay',
             'context',
+            'capabilities',
+            'fix',
             'symbols',
             'plan',
             'examples',
@@ -374,20 +393,21 @@ export async function runForgeCli(argv = process.argv.slice(2), root = process.c
 
     if (command === 'check') {
         const { auditForgeProject } = await import('./bundle-audit.mjs');
-        const { createSourceWorkspace, mirrorMissingAliases } = await import('./module-resolution.mjs');
+        const { createSourceWorkspace } = await import('./module-resolution.mjs');
         const { compileViewBindings } = await import('./view-bindings.mjs');
         const { compileLuban } = await import('./luban.mjs');
         const { auditGameBindings } = await import('./game-bindings.mjs');
         const { auditSourceLimits } = await import('./source-limits.mjs');
+        const diagnostics = [];
         if (flags.fix) {
-            await mirrorMissingAliases(root);
+            const { fixProject } = await import('./project-fix.mjs');
+            const aliases = await fixProject(root, project, { write: true }, diagnostics, { aliasesOnly: true });
+            if (diagnostics.length) return createCliReport(command, diagnostics, aliases);
             const fixed = await compileViewBindings(root, project.gameBindings, { write: true });
             if (fixed.diagnostics.some((issue) => issue.severity === 'error'))
                 return createCliReport(command, fixed.diagnostics, fixed.summary);
         }
         const workspace = createSourceWorkspace();
-        const diagnostics = [];
-
         const plugin = project.extension
             ? await import(pathToFileURL(resolve(root, project.extension)).href)
             : undefined;

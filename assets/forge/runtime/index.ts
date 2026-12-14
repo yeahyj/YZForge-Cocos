@@ -107,3 +107,4 @@ export { popupStep, type PopupStep, type PopupValues, type SequenceOptions } fro
 export type { NavigationResult, PageEntry } from './navigation.ts';
 export { createResourcePolicy, type ResourcePolicyOptions } from './resource-policy.ts';
 export { DeviceProfiler, type DeviceProfileReport, type DeviceProfileContext } from './device-profiler.ts';
+export type { ResourceSnapshot, ResourceOwnerSnapshot } from './asset-inspection';

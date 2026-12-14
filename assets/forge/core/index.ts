@@ -60,3 +60,4 @@ export {
     type SaveSnapshot,
     type SaveInspection,
 } from './storage-audit.ts';
+export { enableReactiveInspection, inspectReactivity, type ReactiveSnapshot } from './reactive-inspection.ts';

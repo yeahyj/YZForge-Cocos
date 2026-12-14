@@ -1,3 +1,4 @@
+import { reactiveInspector } from './reactive-inspection.ts';
 import type {
     Computed,
     DisallowAsyncEffectReturn,
@@ -386,6 +387,7 @@ function attachReadonlyMethods<T>(reader: () => T, peeker: () => T, getVersion: 
                 let initialized = false;
                 let lastVersion = -1;
                 const handle = effect(() => {
+                    if (!initialized && activeConsumer) reactiveInspector?.subscriptions.add(activeConsumer);
                     reader();
                     const v = getVersion();
                     if (!initialized) {

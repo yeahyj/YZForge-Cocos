@@ -9,6 +9,7 @@ import type {
     ScopeContract,
 } from '../contracts';
 import { AssetLoadQueue } from './asset-queue.ts';
+import { AssetInspection, assetNowMs } from './asset-inspection.ts';
 import { AssetDriver, type AssetBackendDriver, type AssetCacheOptions, type CacheRecord } from './asset-driver.ts';
 import { ForgeError, forgeInvariant } from '../core/errors';
 
@@ -30,7 +31,7 @@ export class AssetCache implements AssetCacheContract {
     private readonly pendingLoads = new Set<Promise<unknown>>();
     private readonly queue: AssetLoadQueue;
     private readonly driver: AssetDriver;
-    private samplers?: Set<{ peak: number }>;
+    private readonly inspection = new AssetInspection(this.entries);
 
     private readonly maxLruBytes: number;
     private readonly defaultAssetBytes: number;
@@ -50,8 +51,26 @@ export class AssetCache implements AssetCacheContract {
         driver: AssetBackendDriver,
         private readonly options: AssetCacheOptions = {},
     ) {
-        this.driver = new AssetDriver(driver, this, this.entries, () => this.disposed);
-        this.queue = new AssetLoadQueue(options.maxConcurrentLoads ?? 6);
+        this.driver = new AssetDriver(driver, this, this.entries, (record) => this.queue.admit(record));
+        this.queue = new AssetLoadQueue(options.maxConcurrentLoads ?? 6, options.loadTimeoutMs ?? 30000, {
+            load: (record) => this.driver.load(record),
+            publish: (record, loaded) => {
+                const estimate = loaded.byteSize ?? record.byteSize;
+                record.asset = loaded.asset;
+                record.byteSize = Number.isFinite(estimate) && estimate >= 0 ? estimate : this.defaultAssetBytes;
+                record.loaded = true;
+                this.currentResidentBytes += record.byteSize;
+                this.peakBytes = Math.max(this.peakBytes, this.currentResidentBytes);
+                this.inspection.updatePeak(this.currentResidentBytes);
+            },
+            discard: (record, loaded) => {
+                this.entries.delete(record.key.id);
+                record.loadingPromise = null;
+                record.discardWhenIdle = true;
+                if (loaded) this.driver.release(record, loaded.asset);
+                else this.driver.releaseDependencies(record);
+            },
+        });
         this.maxLruBytes = options.maxLruBytes ?? 32 * 1024 * 1024;
         this.defaultAssetBytes = options.defaultAssetBytes ?? 64 * 1024;
         forgeInvariant(
@@ -171,11 +190,14 @@ export class AssetCache implements AssetCacheContract {
             return Promise.resolve(this.createRawPin<AssetTypeMap[K]>(record, owner)).then(deliverLease);
         }
         if (!record) {
+            const estimate = key.estimatedBytes ?? this.defaultAssetBytes;
             record = {
                 key,
+                enqueuedAt: assetNowMs(),
+                phase: 'dependencies',
                 asset: undefined,
                 loaded: false,
-                byteSize: key.estimatedBytes ?? this.defaultAssetBytes,
+                byteSize: Number.isFinite(estimate) && estimate >= 0 ? estimate : this.defaultAssetBytes,
                 activeLeases: 0,
                 inFlightWaiters: 0,
                 loadingPromise: null,
@@ -191,30 +213,13 @@ export class AssetCache implements AssetCacheContract {
             }
             const captured = record;
             // 先发布共享任务，再进入宿主。同步异常、重入和异步失败走同一条清理路径。
-            const ready = this.driver.prepare(record, priority);
-            const task = this.queue.enqueue(
-                key.id,
-                async () => {
-                    const loaded = await this.driver.load(captured);
-                    const estimate = loaded.byteSize ?? key.estimatedBytes ?? this.defaultAssetBytes;
-                    const bytes = Number.isFinite(estimate) && estimate >= 0 ? estimate : this.defaultAssetBytes;
-                    captured.asset = loaded.asset;
-                    captured.byteSize = bytes;
-                    captured.loaded = true;
-                    this.currentResidentBytes += bytes;
-                    this.updatePeakBytes();
-
-                    if (this.disposed) {
-                        this.releasePhysicalRecord(captured);
-                        throw new ForgeError('FORGE_ASSET_CACHE_DISPOSED', 'AssetCache disposed while loading');
-                    }
-                },
-                ready,
-            );
+            const ready = this.driver.prepare(record);
+            const task = this.queue.enqueue(captured, ready);
             captured.loadingPromise = task;
             this.pendingLoads.add(task);
             const complete = () => {
                 this.pendingLoads.delete(task);
+                if (captured.phase === 'timed-out') return;
                 captured.loadingPromise = null;
                 if (!captured.loaded && this.entries.get(key.id) === captured) {
                     this.entries.delete(key.id);
@@ -228,6 +233,7 @@ export class AssetCache implements AssetCacheContract {
 
         const targetRecord = record;
         targetRecord.inFlightWaiters++;
+        this.inspection.wait(targetRecord, owner);
         this.queue.join(key.id, owner, priority, () => {
             this.entries.delete(key.id);
             targetRecord.discardWhenIdle = true;
@@ -241,6 +247,7 @@ export class AssetCache implements AssetCacheContract {
                 targetRecord.inFlightWaiters--;
                 if (priority === 'background' && owner.disposed) targetRecord.discardWhenIdle = true;
                 const pin = this.createRawPin<AssetTypeMap[K]>(targetRecord, owner.disposed ? undefined : owner);
+                this.inspection.settled(targetRecord, owner.id);
                 if (this.disposed) {
                     pin.release();
                     throw new ForgeError('FORGE_ASSET_CACHE_DISPOSED', 'AssetCache disposed while loading');
@@ -249,6 +256,7 @@ export class AssetCache implements AssetCacheContract {
             },
             (err) => {
                 targetRecord.inFlightWaiters--;
+                this.inspection.settled(targetRecord, owner.id);
                 throw err;
             },
         );
@@ -291,6 +299,8 @@ export class AssetCache implements AssetCacheContract {
     private createRawPin<T>(record: CacheRecord, owner?: ScopeContract): AssetLease<T> {
         this.removeIdle(record);
         record.activeLeases++;
+        const ownerId = owner?.id;
+        if (owner) this.inspection.retain(record, owner);
 
         let released = false;
         let detach: (() => void) | undefined;
@@ -305,6 +315,7 @@ export class AssetCache implements AssetCacheContract {
                 released = true;
                 detach?.();
                 detach = undefined;
+                if (ownerId !== undefined) this.inspection.release(record, ownerId);
                 record.activeLeases = Math.max(0, record.activeLeases - 1);
                 if (record.activeLeases === 0 && record.inFlightWaiters === 0 && record.loaded) {
                     if (this.disposed) {
@@ -397,26 +408,13 @@ export class AssetCache implements AssetCacheContract {
         }
     }
 
-    private updatePeakBytes(): void {
-        if (this.currentResidentBytes > this.peakBytes) {
-            this.peakBytes = this.currentResidentBytes;
-        }
-        if (this.samplers?.size) {
-            for (const sample of this.samplers) sample.peak = Math.max(sample.peak, this.currentResidentBytes);
-        }
-    }
-
     /** 从当前驻留值开始追踪本次测试的峰值。owner 结束时停止采样，返回的读取器保留最后结果。 */
     trackResidentPeak(owner: ScopeContract): () => number {
         forgeInvariant(!this.disposed, 'FORGE_ASSET_CACHE_DISPOSED', 'AssetCache is disposed');
-        const sample = { peak: this.currentResidentBytes };
-        const active = (this.samplers ??= new Set());
-        owner.onDispose(() => active.delete(sample));
-        active.add(sample);
-        return () => sample.peak;
+        return this.inspection.trackPeak(owner, this.currentResidentBytes);
     }
 
-    /** 等待正在进行的底层加载结束，适合关闭或测试时使用。 */
+    /** 等待所有逻辑加载结束。超时后仍未返回的宿主任务保留并发名额，可用 inspectResources 查看。 */
     async whenIdle(): Promise<void> {
         while (this.pendingLoads.size > 0) {
             await Promise.allSettled(this.pendingLoads);
@@ -425,22 +423,12 @@ export class AssetCache implements AssetCacheContract {
 
     /** 按分包查看当前物理驻留与租约，只在诊断时扫描。 */
     inspectBundles() {
-        const totals = new Map<
-            string,
-            { residentBytes: number; activeLeases: number; inFlight: number; assets: string[] }
-        >();
-        for (const { key, byteSize, loaded, activeLeases, loadingPromise } of this.entries.values()) {
-            let stats = totals.get(key.bundle);
-            if (!stats) {
-                stats = { residentBytes: 0, activeLeases: 0, inFlight: 0, assets: [] };
-                totals.set(key.bundle, stats);
-            }
-            if (loaded) stats.residentBytes += byteSize;
-            if (loadingPromise) stats.inFlight++;
-            stats.activeLeases += activeLeases;
-            stats.assets.push(key.id);
-        }
-        return Array.from(totals, ([bundle, stats]) => ({ bundle, ...stats }));
+        return this.inspection.bundles();
+    }
+
+    /** 逐项查看加载状态、耗时、持有者与依赖。只在主动调用时构建可序列化快照。 */
+    inspectResources() {
+        return this.inspection.resources();
     }
 
     /** 读取缓存持有数、在途加载和内存估值等诊断数据。 */
@@ -479,7 +467,7 @@ export class AssetCache implements AssetCacheContract {
         this.disposed = true;
         this.queue.dispose();
         this.lowMemoryListeners.length = 0;
-        this.samplers?.clear();
+        this.inspection.dispose();
         this.evictedKeys.clear();
         // 其余资源由持有者或在途任务在最后一次归还时释放。
         this.trimLru(0);

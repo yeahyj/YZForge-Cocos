@@ -80,6 +80,37 @@ test('each template has a unique identity, valid registrations, isolated tools a
         }
         const scenario = JSON.parse(await read('tests/scenarios/' + (orchard ? 'shop' : 'start') + '.json'));
         assert.ok(validateScenario(scenario).length > 0);
+        for (const path of ['AGENTS.md', '.agents/skills/forge-authoring/SKILL.md']) {
+            const guide = await read(path);
+            assert(guide.includes('plan ' + cfg.preview.home));
+            assert(guide.includes('replay tests/scenarios/' + (orchard ? 'shop' : 'start') + '.json'));
+            assert(guide.includes('code-lobby'));
+            if (orchard) assert(guide.includes('code-battle'));
+            else assert.doesNotMatch(guide, /battle|shop\.json|AccountStore|TbCrops|TbShopItems/);
+        }
+        for (const path of [
+            '.agents/skills/forge-cocos-mcp/SKILL.md',
+            '.agents/skills/forge-cocos-mcp/references/preview-input-and-readiness.md',
+        ])
+            assert.doesNotMatch(await read(path), /`[A-Za-z]:[\\/]/);
+        if (!orchard)
+            assert.doesNotMatch(await read('docs/development.md'), /battle\.results|shop\.json|lobby\.shop-popup/);
+        const refresh = await runForgeCli(['fix'], root);
+        assert.deepEqual(refresh.diagnostics, []);
+        assert.deepEqual((refresh.summary as any).changes, []);
+        assert.deepEqual((refresh.summary as any).skipped, []);
+        if (orchard) {
+            const projection = await runForgeCli(['plan', 'assets/res/lobby/config/stages.json'], root);
+            assert.deepEqual(projection.diagnostics, []);
+            const plan = projection.summary as any;
+            assert.deepEqual(plan.author, ['config-tables/crops.xlsx']);
+            assert.equal(plan.table.projection, 'stages');
+            assert.equal(plan.table.full_name, 'TbCrops');
+            assert(plan.review.includes('forge.config.json'));
+            const table = await runForgeCli(['plan', '@code/shared/contracts/cfg/schema#TbCrops'], root);
+            assert.deepEqual(table.diagnostics, []);
+            assert.deepEqual((table.summary as any).author, plan.author);
+        }
         const ui = await auditGameBindings(root, cfg.gameBindings, undefined, cfg.layout);
         assert.deepEqual(ui.diagnostics, []);
         assert.ok(ui.declarations.has(cfg.preview.home));
@@ -125,6 +156,11 @@ test('starter templates isolate custom business tests, helper imports, default d
         const report = await runForgeCli(['create', root, '--template', template], source);
         assert.deepEqual(report.diagnostics, []);
         assert.equal((await read(root, 'forge.config.json')).layout.defaultDomain, 'lobby');
+        assert.doesNotMatch(await readFile(join(root, 'AGENTS.md'), 'utf8'), /battle|shop\.json/);
+        assert.doesNotMatch(
+            await readFile(join(root, '.agents/skills/forge-authoring/SKILL.md'), 'utf8'),
+            /battle|shop\.json/,
+        );
         const paths = (await read(root, 'tsconfig.json')).compilerOptions.paths;
         const imports = (await read(root, 'import-map.json')).imports;
         assert.deepEqual(paths['@kits/*'], ['./assets/forge/kits/*']);

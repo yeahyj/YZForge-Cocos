@@ -1,3 +1,4 @@
+import { reactiveInspector } from './reactive-inspection.ts';
 import type { SyncFn } from '../contracts';
 import { assertSyncFunction, assertSyncValue } from './errors';
 
@@ -122,6 +123,7 @@ export function linkProducerToConsumer(producer: ProducerNode, consumer: Consume
 export function subscribeToProducer(link: DepLink): void {
     if (link.subscribed) return;
     link.subscribed = true;
+    reactiveInspector?.attach(link);
     const producer = link.producer;
     link.prevSub = producer.lastSub;
     if (producer.lastSub !== null) {
@@ -174,6 +176,7 @@ function insertDepBefore(consumer: ConsumerNode, link: DepLink, before: DepLink 
 export function unlinkSubFromProducer(link: DepLink): void {
     if (!link.subscribed) return;
     link.subscribed = false;
+    reactiveInspector?.detach(link);
     const producer = link.producer;
     if (link.prevSub !== null) {
         link.prevSub.nextSub = link.nextSub;

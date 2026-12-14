@@ -2,16 +2,24 @@
 
 Store 或领域会话直接导入所需的 `@forge/kits/*` 入口。各套件独立运行，可在 Node 中测试，无须注册服务、初始化引擎或挂接全局事件。示例中的常量便于直接试算，正式项目从 Luban 表读取规则。存档、事件来源和展示方式由调用方决定。
 
-| 入口                                                     | 常用接口                                                          | 适用场景                             |
-| -------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------ |
-| [`conditions`](../assets/forge/kits/conditions/index.ts) | `evaluateCondition`                                               | 组合开放条件，定位失败项             |
-| [`economy`](../assets/forge/kits/economy/index.ts)       | `firstShortfall`、`planExchange`                                  | 预览多币种资格，同步计算支出与收益   |
-| [`inventory`](../assets/forge/kits/inventory/index.ts)   | `Inventory.plan`、`transferTo`                                    | 堆叠、合成、跨容器移动               |
-| [`quests`](../assets/forge/kits/quests/index.ts)         | `Quest.advance`、`status`、`claim`                                | 累加或单次最佳目标，保存领奖进度     |
-| [`offline`](../assets/forge/kits/offline/index.ts)       | `planOffline`                                                     | 限时收益、周期余量、时钟倒退         |
-| [`random`](../assets/forge/kits/random/index.ts)         | `SeededRandom`、`WeightedTable`                                   | 可回放的随机序列、洗牌、权重抽样     |
-| [`attributes`](../assets/forge/kits/attributes/index.ts) | `Attribute.set`、`remove`、`inspect`                              | 按来源叠加和移除数值修饰器           |
-| [`simulation`](../assets/forge/kits/simulation/index.ts) | `replayTrace`、`DiscreteEventClock`、`WaypointGraph`、`gridRoute` | 动作回放、离散事件、路径图、网格寻路 |
+| 入口                                                           | 常用接口                                                          | 适用场景                             |
+| -------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------ |
+| [`conditions`](../assets/forge/kits/conditions/index.ts)       | `evaluateCondition`                                               | 组合开放条件，定位失败项             |
+| [`economy`](../assets/forge/kits/economy/index.ts)             | `firstShortfall`、`planExchange`                                  | 预览多币种资格，同步计算支出与收益   |
+| [`inventory`](../assets/forge/kits/inventory/index.ts)         | `Inventory.plan`、`transferTo`                                    | 堆叠、合成、跨容器移动               |
+| [`quests`](../assets/forge/kits/quests/index.ts)               | `Quest.advance`、`status`、`claim`                                | 累加或单次最佳目标，保存领奖进度     |
+| [`offline`](../assets/forge/kits/offline/index.ts)             | `planOffline`                                                     | 限时收益、周期余量、时钟倒退         |
+| [`random`](../assets/forge/kits/random/index.ts)               | `SeededRandom`、`WeightedTable`                                   | 可回放的随机序列、洗牌、权重抽样     |
+| [`attributes`](../assets/forge/kits/attributes/index.ts)       | `Attribute.set`、`remove`、`inspect`                              | 按来源叠加和移除数值修饰器           |
+| [`simulation`](../assets/forge/kits/simulation/index.ts)       | `replayTrace`、`DiscreteEventClock`、`WaypointGraph`、`gridRoute` | 动作回放、离散事件、路径图、网格寻路 |
+| [`state-machine`](../assets/forge/kits/state-machine/index.ts) | `StateMachine`                                                    | 层级状态切换、异步退出               |
+| [`flow`](../assets/forge/kits/flow/index.ts)                   | `runFlow`、`sequence`、`parallel`、`race`                         | 串行、并行、竞速和取消               |
+| [`command`](../assets/forge/kits/command/index.ts)             | `CommandHistory`                                                  | 撤销、重做和限制历史长度             |
+| [`replay`](../assets/forge/kits/replay/index.ts)               | `recordReplay`、`verifyReplay`、`seekReplay`                      | 确定性回放、逐步校验和快照跳转       |
+| [`grid`](../assets/forge/kits/grid/index.ts)                   | `BoardGrid`、`gridRoute`                                          | 方格与六边形的邻接、距离、连通区域   |
+| [`spatial`](../assets/forge/kits/spatial/index.ts)             | `SpatialIndex`                                                    | 查询圆内的点或最近的点               |
+
+[玩法流程与回放](gameplay-flow.md) 演示如何把状态切换、可取消流程和命令历史放进一局游戏。[棋盘与范围查询](quick-authoring.md#棋盘与范围查询) 给出了邻接、寻路与移动目标的示例。
 
 ## 先判断资格，再解释原因
 

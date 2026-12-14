@@ -4,11 +4,13 @@ import { link, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, toNamespacedPath } from 'node:path';
 import { it } from 'node:test';
-import { defineAssetKey, type AssetKind, type AssetTypeMap } from '@forge/contracts';
-import { Scope } from '@forge/core';
-import { AssetCache, DeviceProfiler } from '@forge/runtime';
-import { evaluateDevice } from '../tools/forge/device-report.mjs';
+import { runInNewContext } from 'node:vm';
+import { defineAssetKey, defineViewKey, type AssetKind, type AssetTypeMap, type ScopeContract } from '@forge/contracts';
+import { Scope, SystemClockDriver } from '@forge/core';
+import { AssetCache, DeviceProfiler, UIManager } from '@forge/runtime';
+import { capturePreview, evaluateDevice } from '../tools/forge/device-report.mjs';
 import { compareBench } from '../tools/forge/performance.mjs';
+import { createMemoryNodeHost } from './helpers/memory-node-host.ts';
 
 const context = {
     platform: 'web',
@@ -190,6 +192,54 @@ it('imports profiler output and gates leaked ownership, timing, process memory a
     assert.throws(() => evaluateDevice(clean, {}, { ...clean, scenario: 'other' }), /Incompatible/);
 });
 
+it('rejects growth confined to a mounted UI tree and counts in-flight work once per root', async (t) => {
+    const app = new Scope('app');
+    t.after(() => app.dispose());
+    const host = createMemoryNodeHost();
+    const assets = app.own(
+        new AssetCache({
+            async load() {
+                throw Error('unused');
+            },
+            release() {},
+        }),
+    );
+    const ui = app.own(
+        new UIManager({ host, rootNode: host.createNode('root'), assets, clock: new SystemClockDriver() }),
+    );
+    const key = defineViewKey<void, void, 'page'>('test.home', 'page');
+    let page!: ScopeContract;
+    ui.register({
+        key,
+        createView: () => ({
+            node: host.createNode('page'),
+            onMount(session) {
+                page = session.scope;
+            },
+        }),
+    });
+    await ui.navigate(key);
+    const profiler = new DeviceProfiler(context, assets, app, ui);
+    const pending = [app.child('worker').guardAsync(Promise.resolve())];
+    for (let i = 0; i < 3; i++) {
+        for (let n = 0; n < 110; n++) profiler.recordFrame(16);
+        const leaked = page.child('leaked');
+        leaked.onDispose(() => {});
+        pending.push(leaked.guardAsync(Promise.resolve()));
+        profiler.checkpoint();
+    }
+    await Promise.all(pending);
+    const report = profiler.report();
+    assert.deepEqual(
+        report.checkpoints.map((c) => c.scopeTasks),
+        [2, 3, 4],
+    );
+    const result = evaluateDevice(report);
+    assert.equal(result.ok, false);
+    for (const metric of ['scopeCount', 'cleanupCount', 'scopeTasks'])
+        assert.deepEqual(result.summary.growth[metric], { net: 2, increasingSteps: 2 });
+});
+
 it('rejects malformed device samples, missing counters, repeated checkpoints and unresolved loaders', () => {
     const clean = testReport();
     for (const value of [
@@ -234,7 +284,49 @@ it('runs the device acceptance CLI against an isolated unit fixture and refuses 
     assert.equal(await readFile(input, 'utf8'), original);
     assert.equal(run('--input', input, '--output', output).status, 0);
     assert.equal(run('--input', input, '--max-p95-ms', '1').status, 1);
+    assert.equal(run('--input', input, '--preview', 'gpu').status, 1);
+    assert.equal(run('--preview', 'unknown').status, 1);
+    await writeFile(output, JSON.stringify({ ok: false, report: testReport() }));
+    assert.equal(run('--input', output, '--baseline', input).status, 0);
     assert.equal(run().status, 1);
+});
+
+it('uses a real preview report and rejects renderer fallback and changes to the sampled window', async () => {
+    const input = testReport();
+    const state = {
+        frame: { frames: 60 },
+        app: { background: false },
+        ui: { input: { focused: 1 }, pages: [{ instanceId: 1, viewId: 'town.home' }], overlays: [], popups: [] },
+        assets: { inFlightCount: 0 },
+    };
+    let renderer = 'ANGLE (SwiftShader)',
+        moved = false;
+    const gl = { getExtension: () => ({}), getParameter: () => renderer };
+    const context = {
+        document: { querySelector: () => ({ width: 800, height: 400, getContext: () => gl }) },
+        __FORGE_DEVTOOLS__: {
+            snapshot: () => state,
+            profile: (deviceClass: string, scenario: string) => {
+                if (moved) state.ui.input.focused++;
+                return { ...input, deviceClass, scenario };
+            },
+        },
+    };
+    const client = {
+        withPreview: (_options: unknown, run: (client: unknown) => unknown) =>
+            run({ evaluate: (expression: string) => runInNewContext(expression, context) }),
+        until: async (read: () => boolean) => assert.equal(read(), true),
+    };
+    const sample = await capturePreview('software', client);
+    assert.match(sample.deviceClass, /-software$/);
+    assert.equal(sample.scenario, 'idle-town.home-800x400');
+    assert(!JSON.stringify(sample).includes(renderer));
+    await assert.rejects(capturePreview('gpu', client), /Unexpected WebGL/);
+    renderer = 'ANGLE (Direct3D11)';
+    const gpu = await capturePreview('gpu', client);
+    assert.throws(() => evaluateDevice(gpu, {}, sample), /Incompatible/);
+    moved = true;
+    await assert.rejects(capturePreview('gpu', client), /focused window changed/);
 });
 
 it('requires matching benchmark environments, work and storage metrics and detects regressions outside jitter', () => {

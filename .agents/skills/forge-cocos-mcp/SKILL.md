@@ -7,7 +7,8 @@ description: "Inspect and edit Cocos Creator 3.8.8 scenes, prefabs, AssetDB asse
 
 ## 1. Always Verify the Active Editor Project First
 
-- Use the workspace CLI `npm run mcp -- <tool> '<json>'` (`node tools/forge/mcp.mjs`), which verifies `projectPath` matches `E:\YZForge\YZForge-Cocos` before executing any RPC.
+- From the current project root, run `npm run forge -- doctor --editor` to verify the active Creator project. Configure the local Funplay extension for this workspace if its connection file is missing. Never copy another project's connection file.
+- Use the workspace CLI `npm run mcp -- <tool> '<json>'` (`node tools/forge/mcp.mjs`). It checks the editor-reported `projectPath` against the current project root before calling the requested tool.
 - Never hand-edit `.scene`, `.prefab`, or existing `.meta` files as raw text.
 - Move or delete assets in `assets/` via Creator AssetDB (`Editor.Message.request('asset-db', 'move-asset' | 'delete-asset', ...)` in `execute_javascript` with `context="editor"`), then refresh `db://assets`.
 
@@ -21,7 +22,7 @@ description: "Inspect and edit Cocos Creator 3.8.8 scenes, prefabs, AssetDB asse
    - Use `execute_javascript` with `context="scene"` for live scene/prefab hierarchy updates, and `context="editor"` for `Editor.Message.request('asset-db', ...)`.
    - Construct fresh `new cc.Node()` instances when adding children inside a Prefab—never `cc.instantiate()` an edited sibling inside the same Prefab.
 3. **Single-owner UI layout & safe-area baseline**:
-   - Design resolution (`settings/v2/packages/project.json`) is **1920×1080**, `fitWidth=false`, `fitHeight=true`.
+   - Read `general.designResolution` in this project's `settings/v2/packages/project.json` for width, height, fitWidth and fitHeight.
    - Assign **one owner** per transform property. Keep the root full-screen (`forgeMaskHost`) and animate an inner `Panel` or `Content` node (`forgePanel` / `forgeContent`).
    - Use `@forge/runtime` safe-area utilities (`excludeMenuCapsule`, `computeSymmetricSafeRect`, `computeCenteredPanelRect`, `fitHudTopRow`) for WeChat/Douyin capsule & notch adaptation.
 4. **Validate**:

@@ -1,5 +1,5 @@
 import type { AssetCacheContract, AssetKey, AssetKind, AssetLoadPriority, AssetTypeMap } from '../contracts';
-import { assertSyncValue, forgeInvariant } from '../core/errors';
+import { assertSyncValue, ForgeError, forgeInvariant } from '../core/errors';
 import { Scope } from '../core/scope';
 import type { RuntimeTelemetry } from './telemetry';
 
@@ -17,7 +17,7 @@ export interface AssetBackendDriver {
     dependencies?(key: AssetKey): readonly AssetKey[];
     /**
      * 按声明顺序接收已加载的依赖资源。禁止在此方法中向同一缓存申请资源，包括 await 之后。
-     * 缓存能检测同步重入。异步继续执行时没有调用来源信息，等待同一队列可能耗尽并发名额。
+     * 缓存能检测同步重入。异步继续执行时没有调用来源信息，超过请求时限后调用方会收到超时错误。
      */
     load<K extends AssetKind>(
         key: AssetKey<K>,
@@ -31,6 +31,8 @@ export interface AssetBackendDriver {
 export interface AssetCacheOptions {
     /** 同时交给资源驱动的最大冷加载数，默认 6。 */
     readonly maxConcurrentLoads?: number;
+    /** 共享冷加载的总时限，含排队和依赖等待。默认 30 秒，以毫秒指定。 */
+    readonly loadTimeoutMs?: number;
     /** 接收资源获取和回收的耗时样本。 */
     readonly telemetry?: RuntimeTelemetry;
     /** 零引用资源的闲置缓存上限，单位字节，默认 32 MiB。 */
@@ -51,6 +53,9 @@ interface Dependencies {
 /** 一次物理加载及其等待者、租约和依赖。 */
 export interface CacheRecord {
     readonly key: AssetKey;
+    readonly enqueuedAt: number;
+    completedAt?: number;
+    phase: 'dependencies' | 'queued' | 'loading' | 'timed-out';
     asset: unknown;
     loaded: boolean;
     byteSize: number;
@@ -71,7 +76,7 @@ export class AssetDriver {
         private readonly backend: AssetBackendDriver,
         private readonly cache: Pick<AssetCacheContract, 'acquire'>,
         private readonly entries: ReadonlyMap<string, CacheRecord>,
-        private readonly closed: () => boolean,
+        private readonly admit: (record: CacheRecord) => AssetLoadPriority | undefined,
     ) {}
 
     assertExternal(): void {
@@ -91,27 +96,31 @@ export class AssetDriver {
         }
     }
 
-    prepare(record: CacheRecord, priority: AssetLoadPriority): Promise<void> | undefined {
+    prepare(record: CacheRecord): Promise<void> | undefined {
         if (!this.backend.dependencies) return;
         // 先把父请求放入共享表，允许同一轮加入、提权或取消。
         return Promise.resolve().then(async () => {
             const { key } = record;
-            if (this.closed() || this.entries.get(key.id) !== record) return;
+            if (!this.admit(record)) return;
             const keys = this.call(key, () =>
                 assertSyncValue(this.backend.dependencies!(key), 'AssetBackendDriver.dependencies'),
             );
-            if (!keys.length || this.closed() || this.entries.get(key.id) !== record) return;
+            if (!keys.length || !this.admit(record)) return;
             this.checkCycle(key.id, keys);
             const owner = new Scope('asset-dependencies:' + key.id);
             const group: Dependencies = { owner, keys, records: [], assets: empty, bytes: 0 };
             record.dependencies = group;
             group.assets = await Promise.all(
                 keys.map(async (dependency) => {
-                    const lease = await this.cache.acquire(dependency, owner, priority);
-                    // 其他依赖可能在交付前失败，导致这一组已释放。
-                    if (lease.released) return;
+                    const priority = this.admit(record);
+                    if (!priority) return;
+                    const pending = this.cache.acquire(dependency, owner, priority);
+                    // acquire 返回前已发布共享记录。父项在交付前超时也需要回收迟到的依赖。
                     const child = this.entries.get(dependency.id)!;
                     group.records.push(child);
+                    const lease = await pending;
+                    // 其他依赖可能在交付前失败，导致这一组已释放。
+                    if (lease.released) return;
                     group.bytes += child.byteSize + (child.dependencies?.bytes ?? 0);
                     return lease.asset;
                 }),
@@ -121,15 +130,31 @@ export class AssetDriver {
 
     /** 并行提交的两个根也可能相互等待，需要检查所有已声明的依赖边。 */
     private checkCycle(parent: string, dependencies: readonly AssetKey[]): void {
-        const pending = dependencies.map((key) => key.id);
-        const seen = new Set<string>();
+        const pending: string[] = [];
+        const previous = new Map<string, string>();
+        const enqueue = (from: string, id: string) => {
+            if (previous.has(id)) return;
+            pending.push(id);
+            previous.set(id, from);
+        };
+        for (const key of dependencies) enqueue(parent, key.id);
         while (pending.length) {
             const id = pending.pop()!;
-            forgeInvariant(id !== parent, 'FORGE_ASSET_DEPENDENCY_CYCLE', 'Cyclic dependency at ' + parent);
-            if (seen.has(id)) continue;
-            seen.add(id);
+            if (id === parent) {
+                const cycle = [id];
+                let cursor = id;
+                do {
+                    cursor = previous.get(cursor)!;
+                    cycle.push(cursor);
+                } while (cursor !== parent);
+                cycle.reverse();
+                throw new ForgeError('FORGE_ASSET_DEPENDENCY_CYCLE', 'Cyclic dependency: ' + cycle.join(' -> '), {
+                    id,
+                    cycle,
+                });
+            }
             const group = this.entries.get(id)?.dependencies;
-            if (group) for (const child of group.keys) pending.push(child.id);
+            if (group) for (const child of group.keys) enqueue(id, child.id);
         }
     }
 

@@ -1,5 +1,6 @@
-import { readFile, stat, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 
@@ -155,38 +156,104 @@ export function ccclassDecorators(tree) {
     return decorators;
 }
 
-export async function mirrorMissingAliases(root) {
-    const file = resolve(root, 'import-map.json');
-    const config = ts.readConfigFile(toPosixPath(resolve(root, 'tsconfig.json')), ts.sys.readFile);
-    if (config.error) return;
-    const paths = config.config?.compilerOptions?.paths;
-    const source = await readFile(file, 'utf8').catch(() => null);
-    if (!paths || !source) return;
-    let map;
+/** Resolve inherited paths with TypeScript without enumerating sources, running plugins or reading outside the project. */
+export function inspectAliasConfig(root, config) {
+    const explicit = config?.compilerOptions?.paths;
+    const fallback = { paths: explicit ?? {}, inherited: false };
+    if (config?.extends === undefined && config?.compilerOptions?.baseUrl === undefined) return fallback;
+    const localFile = (file) => {
+        const path = resolve(root, file);
+        const local = relative(root, path);
+        if (!local || isAbsolute(local) || local === '..' || local.startsWith('..' + sep)) return false;
+        try {
+            const info = lstatSync(path);
+            return info.isFile() && info.nlink === 1 && !relative(path, realpathSync.native(path));
+        } catch (error) {
+            if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+            return false;
+        }
+    };
     try {
-        map = JSON.parse(source);
-    } catch {
-        return;
+        const raw = structuredClone(config);
+        // A freshly created project can be checked before Creator has generated temp/.
+        if (raw.extends === './temp/tsconfig.cocos.json' && !ts.sys.fileExists(resolve(root, raw.extends)))
+            delete raw.extends;
+        const host = {
+            useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+            fileExists: localFile,
+            readFile: (file) => (localFile(file) ? ts.sys.readFile(resolve(root, file)) : undefined),
+            readDirectory: () => [],
+        };
+        const { options, errors } = ts.parseJsonConfigFileContent(
+            raw,
+            host,
+            resolve(root),
+            undefined,
+            resolve(root, 'tsconfig.json'),
+        );
+        const failure = errors.find((item) => item.code !== 18002 && item.code !== 18003);
+        if (failure) return { ...fallback, issue: ts.flattenDiagnosticMessageText(failure.messageText, ' ') };
+        const paths = options.paths ?? {};
+        const inherited = explicit === undefined && Object.keys(paths).length > 0;
+        const base = options.baseUrl ?? options.pathsBasePath ?? root;
+        if (relative(root, base))
+            return {
+                paths,
+                inherited,
+                issue:
+                    'TypeScript aliases resolve from ' +
+                    base +
+                    '. Align baseUrl and paths with the project root before editing import-map.json.',
+            };
+        return { paths, inherited };
+    } catch (error) {
+        return { ...fallback, issue: error.message };
     }
-    if (!map?.imports || typeof map.imports !== 'object' || Array.isArray(map.imports)) return;
-    let changed = false;
+}
+
+export async function missingAliasMappings(root, paths, imports) {
+    const additions = {};
+    const skipped = [];
     for (const [alias, targets] of Object.entries(paths)) {
-        if (!alias.startsWith('@') || !Array.isArray(targets) || targets.length !== 1 || typeof targets[0] !== 'string')
-            continue;
+        if (!alias.startsWith('@')) continue;
         const prefix = alias.endsWith('/*'),
-            key = prefix ? alias.slice(0, -1) : alias,
-            target = targets[0];
-        if (Object.hasOwn(map.imports, key) || !(prefix ? target.endsWith('/*') : target.endsWith('.ts'))) continue;
+            key = prefix ? alias.slice(0, -1) : alias;
+        if (!Array.isArray(targets) || targets.length !== 1 || typeof targets[0] !== 'string' || key.includes('*')) {
+            skipped.push({ alias, reason: 'Expected a single explicit TypeScript target.' });
+            continue;
+        }
+        const target = targets[0];
+        if (Object.hasOwn(imports, key)) {
+            if (target !== (prefix ? imports[key] + '*' : imports[key]))
+                skipped.push({ alias, reason: 'Existing mapping differs.' });
+            continue;
+        }
         const dest = prefix ? target.slice(0, -1) : target;
-        const info = await stat(resolve(root, dest)).catch(() => null);
-        if (!(prefix ? info?.isDirectory() : info?.isFile())) continue;
-        map.imports[key] = dest;
-        changed = true;
+        const path = resolve(root, dest);
+        const local = relative(root, path);
+        if (
+            !target.endsWith(prefix ? '/*' : '.ts') ||
+            prefix !== key.endsWith('/') ||
+            dest.includes('*') ||
+            isAbsolute(dest) ||
+            isAbsolute(local) ||
+            local === '..' ||
+            local.startsWith('..' + sep) ||
+            (await realpath(path).catch(() => null)) !== path
+        ) {
+            skipped.push({ alias, reason: 'Expected a local target with matching case and no symbolic links.' });
+            continue;
+        }
+        const info = await stat(path).catch(() => null);
+        if (prefix ? info?.isDirectory() : info?.isFile()) additions[key] = dest;
+        else skipped.push({ alias, reason: 'Expected an existing directory or TypeScript file.' });
     }
-    if (changed) {
-        const { formatWithPrettier } = await import('./format.mjs');
-        await writeFile(file, await formatWithPrettier(JSON.stringify(map), file));
+    for (const key of Object.keys(imports)) {
+        const alias = key.endsWith('/') ? key + '*' : key;
+        if (key.startsWith('@') && !Object.hasOwn(paths, alias))
+            skipped.push({ alias, reason: 'Missing from tsconfig.json.' });
     }
+    return { additions, skipped };
 }
 
 export async function readProjectAliases(root, diagnostics) {
@@ -196,7 +263,7 @@ export async function readProjectAliases(root, diagnostics) {
     const cocosProjectPath = resolve(root, 'settings/v2/packages/project.json');
 
     const tsconfig = ts.readConfigFile(toPosixPath(tsconfigPath), ts.sys.readFile);
-    const tsPaths = tsconfig.config?.compilerOptions?.paths ?? {};
+    const { paths: tsPaths, issue } = inspectAliasConfig(root, tsconfig.config);
     let importMap = {};
     if (tsconfig.error) {
         const issue = tsconfig.error;
@@ -208,7 +275,7 @@ export async function readProjectAliases(root, diagnostics) {
                 { root, file: tsconfigPath, line: pos && pos.line + 1, column: pos && pos.character + 1 },
             ),
         );
-    }
+    } else if (issue) diagnostics.push(createDiagnostic('FORGE_ALIAS_CONFIG', issue, { root, file: tsconfigPath }));
 
     try {
         const parsedImportMap = JSON.parse(await readFile(importMapPath, 'utf8'));
@@ -262,7 +329,7 @@ export async function readProjectAliases(root, diagnostics) {
                     {
                         root,
                         file: importMapPath,
-                        hint: 'Run npm run forge -- check --fix to mirror valid missing aliases.',
+                        hint: 'Run npm run forge -- fix to preview valid missing aliases.',
                     },
                 ),
             );
@@ -305,5 +372,6 @@ export async function readProjectAliases(root, diagnostics) {
         }
     }
 
-    return { tsconfig: tsconfig.config ?? {}, importMap };
+    const config = tsconfig.config ?? {};
+    return { tsconfig: { ...config, compilerOptions: { ...config.compilerOptions, paths: tsPaths } }, importMap };
 }

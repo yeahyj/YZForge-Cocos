@@ -9,7 +9,8 @@ const pascalCase = (slug) =>
         .join('');
 
 export function describeFeature([kind, name], flags, layout) {
-    if (!['page', 'popup', 'slice', 'store'].includes(kind)) throw Error('Expected page, popup, slice or store.');
+    if (!['page', 'popup', 'slice', 'store', 'gameplay'].includes(kind))
+        throw Error('Expected page, popup, slice, store or gameplay.');
     if (flags['dry-run'] && flags.write) throw Error('Choose either --dry-run or --write.');
     if (flags.layer !== undefined && (kind !== 'slice' || !['page', 'popup'].includes(flags.layer)))
         throw Error('Only new slice accepts --layer page|popup.');
@@ -43,6 +44,10 @@ export function describeFeature([kind, name], flags, layout) {
     const test = `tests/${domain}-${slug}.test.ts`;
     const common = { kind, id, domain, slug, directory, store, test, empty: !!flags.empty };
     if (kind === 'store') return common;
+    if (kind === 'gameplay') {
+        if (flags.empty) throw Error('new gameplay does not accept --empty');
+        return { ...common, store: base + 'Session' };
+    }
     const resourceBundle = layout.resourceBundles?.['assets/res/' + domain];
     if (!resourceBundle) throw Error('Declare assets/res/' + domain + ' in layout.resourceBundles for a view.');
     return {
@@ -86,6 +91,56 @@ export function renderFeatureScripts(spec) {
         empty,
     } = spec;
     const scripts = new Map();
+    if (spec.kind === 'gameplay') {
+        scripts.set(
+            `${directory}/${store}.ts`,
+            `
+            import type { ReadonlySignal, ScopeContract } from '@forge/contracts';
+            import { signal } from '@forge/core';
+            import { CommandHistory } from '@forge/kits/command';
+
+            /** 一局独立的玩法状态。将实际操作扩展为自己的命令类型。 */
+            export class ${store} {
+                private readonly history=new CommandHistory<number, number>(0, (current, delta)=>current+delta);
+                private readonly current=signal(0);
+                /** 可直接用于 ViewModel 的只读状态。 */
+                readonly score:ReadonlySignal<number>=this.current;
+                /** 传入本局的作用域，结束后不再处理迟到的操作。 */
+                constructor(private readonly owner:ScopeContract) {
+                    owner.onDispose(()=>this.history.reset(0));
+                }
+                /** 在这里实现本局规则。 */
+                play(delta:number):void { this.owner.commit(()=>this.current.set(this.history.execute(delta))); }
+                /** 回退上一步操作。 */
+                undo():void { this.owner.commit(()=>this.current.set(this.history.undo())); }
+                /** 恢复已撤销的操作。 */
+                redo():void { this.owner.commit(()=>this.current.set(this.history.redo())); }
+            }
+        `,
+        );
+        scripts.set(
+            test,
+            `
+            import assert from 'node:assert/strict';
+            import { test } from 'node:test';
+            import { Scope } from '@forge/core';
+            import { ${store} } from '../${directory}/${store}.ts';
+            test('${id} restores a move and ignores late work after leaving the game',()=>{
+                const owner=new Scope('round');
+                const session=new ${store}(owner);
+                session.play(1);
+                session.undo();
+                assert.equal(session.score(),0);
+                session.redo();
+                assert.equal(session.score(),1);
+                owner.dispose();
+                session.play(2);
+                assert.equal(session.score(),1);
+            });
+        `,
+        );
+        return scripts;
+    }
     scripts.set(
         `${directory}/${store}.ts`,
         `

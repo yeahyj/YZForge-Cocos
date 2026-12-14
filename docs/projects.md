@@ -41,13 +41,40 @@ npm run forge -- new popup lobby.help --empty --dry-run
 
 ## 框架升级
 
-在目标项目运行 `npm run forge -- version` 查看当前版本和基线。关闭目标工程的 Creator，确认改动已备份，再在新版 Forge 源码仓库执行以下命令。
+在目标项目运行 `npm run forge -- version` 查看当前版本和基线。升级前关闭目标工程的 Creator，提交或备份未保存的改动。在新版 Forge 源码目录预览升级，检查报告后再写入。
 
 ```bash
 npm run forge -- upgrade ../MyGame
 npm run forge -- upgrade ../MyGame --write
 ```
 
-默认只比较。受管范围为 `assets/forge` 及其根元数据、`tools/forge` 中的通用脚本和 `extensions/forge-release`。升级器比较新版、本地内容与 `forge.lock.json` 的 SHA-256 基线，保留已有元数据。基线为空、目标版本更高、发现本地编辑、文件丢失、同名冲突或新版移除旧文件时停止，先查看诊断并手工合并。普通写入异常会尝试回滚，断电或进程强制退出后请核对工作树与锁文件。
+### 阅读升级报告
 
-工程入口、业务、资源、测试、npm 依赖、别名和渠道配置由项目维护。新版有相关变更时需要手工合并。升级完成后重新打开 Creator，执行生成、全量验证和本项目的回放。
+| 字段                 | 需要核对的内容                                                                                                                            |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `summary.files`      | 受管文件的创建、更新、接管和元数据保留。受管范围包括 `assets/forge` 及根元数据、`tools/forge` 中的通用脚本和 `extensions/forge-release`。 |
+| `summary.migrations` | 将补入 `import-map.json` 和 `tsconfig.json` 的缺失框架别名。                                                                              |
+| `summary.api`        | 按 `@forge/入口#导出名` 列出 `added`、`removed` 和 `changed`。签名变化显示首处差异附近的新旧声明。                                        |
+| `summary.advice`     | 列出 npm 脚本、依赖、引擎要求、启动入口、测试和辅助脚本的差异，供手工合并。                                                               |
+| `summary.integrity`  | 写入后重新核对的受管文件数量、项目文件以及版本锁。                                                                                        |
+
+升级器检查 SHA-256 基线。发现本地修改、同名冲突、受管文件缺失、新版本移除文件或降级请求时，先处理诊断再重试。已有 Creator 元数据、业务代码、启动入口、测试、辅助脚本、配置表、npm 依赖及渠道配置均由项目自行维护。
+
+升级器仅补齐缺失的 `@forge/` 映射，保留业务别名和 TypeScript 注释。遇到同名冲突、解析基准不在项目根目录、无法安全读取的父配置，或新增本地 `paths` 会遮蔽继承的业务映射时，整批写入会停止。请按诊断手工合并映射，确认 Creator 和 TypeScript 指向相同脚本后重试。写入完成前会再次检查有效映射。
+
+公开接口报告在内存中比较直接映射入口的 TypeScript 声明，包含转导出、重载、公开成员及其引用的框架内部类型。分析不执行目标项目脚本或编译器插件。实现行为、运行时资源和依赖外部引擎推导的类型仍需实际验证。
+
+### 处理中断
+
+写入前会在目标目录创建带校验和的 `.forge-upgrade.lock` 和配套的 `.forge-upgrade-*` 备份目录。目标文件系统需要支持硬链接，预览不受此限制。普通写入异常或校验失败时自动尝试恢复。进程中断后如提示 `FORGE_UPGRADE_RECOVERY_REQUIRED`，确认先前的升级进程已退出，保留锁和备份目录，在同一份新版源码中运行下列命令。
+
+```bash
+npm run forge -- upgrade ../MyGame --recover
+npm run forge -- upgrade ../MyGame --recover --write
+```
+
+第一条命令只预览需要还原和撤销的文件。第二条命令回到升级前的状态，恢复中再次中断可重复执行。恢复会同时检查内容和文件身份。即使另一个进程创建了内容相同的文件，只要无法确认由本次升级安装，恢复就会停止。请先单独备份并核对冲突文件，将冲突路径恢复到升级前的状态后重试。仅撤销升级实际创建且当前为空的目录。
+
+如果报告只有 `FORGE_UPGRADE_CLEANUP_WARNING` 警告，升级或恢复已完成，`summary.written` 保留实际写入项数。检查 `summary.cleanupDirectory` 中的遗留备份，确认无需保留后手工清理。备份中可能有指向已安装文件的硬链接，请勿编辑其内容。
+
+升级成功后按 `summary.advice` 核对项目专属配置与测试，再用 Creator 打开目标工程，执行 `npm run generate`、`npm run verify` 和项目回放。

@@ -15,7 +15,12 @@ function gate() {
     return { waiting, finish };
 }
 
-function graph(edges: Record<string, string[]>, budget = 4096, beforeLoad?: (id: string) => Promise<void>) {
+function graph(
+    edges: Record<string, string[]>,
+    budget = 4096,
+    beforeLoad?: (id: string) => Promise<void>,
+    loadTimeoutMs?: number,
+) {
     const started: string[] = [],
         released: string[] = [];
     const values = new Map<string, object>();
@@ -43,7 +48,7 @@ function graph(edges: Record<string, string[]>, budget = 4096, beforeLoad?: (id:
                 released.push(entry.id);
             },
         },
-        { maxConcurrentLoads: 1, maxLruBytes: budget },
+        createResourcePolicy({ maxConcurrentLoads: 1, maxLruBytes: budget, loadTimeoutMs }).cacheOptions,
     );
     return { cache, started, released, values };
 }
@@ -92,7 +97,13 @@ it('rejects self and cross-request cycles before running any backend loads and p
         const owner = new Scope();
         await Promise.all(
             targets.map((id) =>
-                assert.rejects(cache.acquire(key(id), owner), { code: 'FORGE_ASSET_DEPENDENCY_CYCLE' }),
+                assert.rejects(cache.acquire(key(id), owner), {
+                    code: 'FORGE_ASSET_DEPENDENCY_CYCLE',
+                    details:
+                        targets.length === 1
+                            ? { id: 'a', cycle: ['a', 'a'] }
+                            : { id: 'c', cycle: ['c', 'a', 'b', 'c'] },
+                }),
             ),
         );
         await cache.whenIdle();
@@ -277,5 +288,202 @@ it('bounds dynamic-key history while preserving recent conflicts, reload statist
     await cache.acquire(key('511'), root);
     assert.equal(cache.inspect().reloadsAfterEviction, 1);
     root.dispose();
+    cache.dispose();
+});
+
+it(
+    'bounds same-key and cross-key driver recursion after await and allows a corrected retry',
+    { timeout: 5000 },
+    async () => {
+        for (const dependency of ['parent', 'child']) {
+            const owner = new Scope('driver');
+            let recursive = true;
+            const started: string[] = [];
+            const cache: AssetCache = new AssetCache(
+                {
+                    async load<K extends AssetKind>(entry: AssetKey<K>) {
+                        started.push(entry.id);
+                        await Promise.resolve();
+                        if (recursive) await cache.acquire(key(dependency), owner);
+                        return { asset: {} as AssetTypeMap[K] };
+                    },
+                    release() {},
+                },
+                { maxConcurrentLoads: 1, loadTimeoutMs: 125 },
+            );
+            const results = await Promise.allSettled([
+                cache.acquire(key('parent'), owner),
+                cache.acquire(key('parent'), owner),
+            ]);
+            for (const result of results) {
+                assert.equal(result.status, 'rejected');
+                assert.equal(result.reason.code, 'FORGE_ASSET_LOAD_TIMEOUT');
+                assert.equal(result.reason.details.phase, 'loading');
+                assert.equal(result.reason.details.timeoutMs, 125);
+                assert.deepEqual(result.reason.details.running, ['parent']);
+            }
+            await cache.whenIdle();
+            await owner.whenSettled();
+            await tick();
+            assert.deepEqual(started, ['parent']);
+            assert.deepEqual(cache.inspectResources(), []);
+            assert.equal(owner.inspect().cleanupCount, 0);
+            recursive = false;
+            await cache.acquire(key('parent'), owner);
+            owner.dispose();
+            cache.dispose();
+        }
+    },
+);
+
+it(
+    'keeps a timed out physical slot and its dependencies until the host actually returns',
+    { timeout: 5000 },
+    async () => {
+        for (const fails of [false, true]) {
+            const entered = gate(),
+                blocked = gate();
+            const { cache, started, released } = graph(
+                { parent: ['dep'] },
+                0,
+                async (id) => {
+                    if (id !== 'parent') return;
+                    entered.finish();
+                    await blocked.waiting;
+                    if (fails) throw Error('late failure');
+                },
+                125,
+            );
+            const owner = new Scope('screen');
+            const timeout = { code: 'FORGE_ASSET_LOAD_TIMEOUT' };
+            const parent = assert.rejects(cache.acquire(key('parent'), owner), timeout);
+            await entered.waiting;
+            await parent;
+            const [resource, dependency] = cache.inspectResources();
+            assert.equal(resource.state, 'timed-out');
+            assert.deepEqual(resource.dependencies, ['dep']);
+            assert.deepEqual(resource.owners, []);
+            assert.equal(dependency.owners[0].label, 'asset-dependencies:parent');
+            await assert.rejects(cache.acquire(key('parent'), owner), timeout);
+            await assert.rejects(cache.acquire(key('queued'), owner), timeout);
+            await cache.whenIdle();
+            assert.equal(cache.inspect().runningCount, 1);
+            assert.equal(cache.inspect().queuedCount, 0);
+            assert.deepEqual(started, ['dep', 'parent']);
+            assert.deepEqual(released, []);
+            blocked.finish();
+            await tick();
+            assert.deepEqual(released, fails ? ['dep'] : ['parent', 'dep']);
+            assert.equal(cache.inspect().runningCount, 0);
+            assert.deepEqual(cache.inspectResources(), []);
+            await cache.acquire(key('queued'), owner);
+            owner.dispose();
+            cache.dispose();
+        }
+    },
+);
+
+it(
+    'rejects a stalled load on shutdown and releases a result that arrives after cache disposal',
+    { timeout: 5000 },
+    async () => {
+        const owner = new Scope('late'),
+            entered = gate(),
+            blocked = gate();
+        const { cache, released } = graph({}, 4096, () => {
+            entered.finish();
+            return blocked.waiting;
+        });
+        const pending = assert.rejects(cache.acquire(key('asset'), owner), { code: 'FORGE_ASSET_CACHE_DISPOSED' });
+        await entered.waiting;
+        owner.own(cache);
+        owner.dispose();
+        await pending;
+        await cache.whenIdle();
+        assert.deepEqual(cache.inspectResources(), []);
+        blocked.finish();
+        await tick();
+        assert.deepEqual(released, ['asset']);
+        assert.equal(cache.inspect().runningCount, 0);
+    },
+);
+
+it('serializes only live scope ownership, dependency edges, load phase, byte size and timings', async () => {
+    const a = new Scope('a'),
+        b = new Scope('b'),
+        blocked = gate();
+    const { cache, values } = graph({ parent: ['leaf'] }, 4096, () => blocked.waiting);
+    const first = cache.acquire(key('parent'), a);
+    const second = cache.acquire(key('parent'), a);
+    const cancelled = assert.rejects(cache.acquire(key('parent'), b), { code: 'FORGE_SCOPE_DISPOSED' });
+    await tick();
+    const later = cache.acquire(key('later'), a);
+    await tick();
+    const pending = cache.inspectResources();
+    assert.deepEqual(
+        pending.map((item) => item.state),
+        ['dependencies', 'loading', 'queued'],
+    );
+    assert.deepEqual(pending[0].owners, [
+        { id: a.id, label: 'a', leases: 0, waiters: 2 },
+        { id: b.id, label: 'b', leases: 0, waiters: 1 },
+    ]);
+    b.dispose();
+    assert.equal(cache.inspectResources()[0].waiters, 2);
+    blocked.finish();
+    const [lease] = await Promise.all([first, second, later, cancelled]);
+    assert.equal(pending[0].waiters, 3);
+    Object.assign(values.get('parent')!, { self: values.get('parent') });
+    const sync = cache.acquireSync(key('parent'), a)!;
+    const live = cache.inspectResources();
+    assert.deepEqual(live, JSON.parse(JSON.stringify(live)));
+    assert.equal(live[0].state, 'leased');
+    assert.ok(live[0].elapsedMs >= pending[0].elapsedMs);
+    assert.deepEqual(live[0].owners, [{ id: a.id, label: 'a', leases: 3, waiters: 0 }]);
+    assert.equal(live[0].byteSize, 16);
+    lease.release();
+    sync.release();
+    assert.equal(cache.inspectResources()[0].activeLeases, 1);
+    a.dispose();
+    const idle = cache.inspectResources()[0];
+    assert.equal(idle.state, 'idle');
+    assert.equal(idle.elapsedMs, live[0].elapsedMs);
+    assert.deepEqual(idle.owners, []);
+    cache.dispose();
+    assert.deepEqual(cache.inspectResources(), []);
+});
+
+it('rejects timeout values outside the host timer range', () => {
+    for (const ms of [0, -1, 1.5, NaN, Infinity, 2147483648]) {
+        assert.throws(() => graph({}, 4096, undefined, ms), { code: 'FORGE_ASSET_CONFIG_INVALID' });
+    }
+});
+
+it('checks deadlines after host suspension before admitting a queued request or publishing an overdue result', async (t) => {
+    let time = 0;
+    t.mock.method(performance, 'now', () => time);
+    const owner = new Scope();
+    const { cache, started, released } = graph(
+        {},
+        4096,
+        async () => {
+            time += 200;
+        },
+        100,
+    );
+    const outcomes = await Promise.allSettled([
+        cache.acquire(key('first'), owner),
+        cache.acquire(key('second'), owner),
+    ]);
+    for (const [index, outcome] of outcomes.entries()) {
+        assert.equal(outcome.status, 'rejected');
+        assert.equal(outcome.reason.code, 'FORGE_ASSET_LOAD_TIMEOUT');
+        assert.equal(outcome.reason.details.phase, index === 0 ? 'loading' : 'queued');
+    }
+    await cache.whenIdle();
+    assert.deepEqual(cache.inspectResources(), []);
+    assert.deepEqual(started, ['first']);
+    assert.deepEqual(released, ['first']);
+    owner.dispose();
     cache.dispose();
 });

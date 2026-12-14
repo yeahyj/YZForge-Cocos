@@ -268,6 +268,7 @@ export function createResourcePolicy(options: ResourcePolicyOptions = {}) {
     const cacheOptions: AssetCacheOptions = Object.freeze({
         maxLruBytes: options.maxLruBytes ?? budget.mib * 1024 * 1024,
         maxConcurrentLoads: options.maxConcurrentLoads ?? budget.concurrency,
+        loadTimeoutMs: options.loadTimeoutMs,
         defaultAssetBytes: options.defaultAssetBytes,
     });
     return {

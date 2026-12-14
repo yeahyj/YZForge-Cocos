@@ -1,5 +1,6 @@
 import type { AssetCacheContract, ClockDriver, QualityTier, ScopeContract } from '../contracts';
 import { forgeInvariant } from '../core/errors';
+import type { UIManager } from './ui-manager';
 
 /** 测试环境标签。deviceClass 使用实验室机型分组，避免采集个人标识。 */
 export interface DeviceProfileContext {
@@ -59,11 +60,12 @@ export class DeviceProfiler {
     private readonly readPeak: () => number;
     private watching = false;
 
-    /** 预热后创建。立即采集驻留峰值，owner 同时确定检查点统计的作用域树。 */
+    /** 预热后创建。检查点统计 owner 的作用域树，传入 ui 时同时统计独立的窗口树。 */
     constructor(
         private readonly context: DeviceProfileContext,
         private readonly assets: AssetCacheContract,
         private readonly owner: ScopeContract,
+        private readonly ui?: Pick<UIManager, 'inspectScopes'>,
     ) {
         this.session = owner.child('device-profiler');
         try {
@@ -136,6 +138,9 @@ export class DeviceProfiler {
         const stats = this.assets.inspect();
         forgeInvariant(stats.residentBytes !== undefined, 'FORGE_PROFILE_UNAVAILABLE', 'Asset size unavailable');
         const pending = [this.owner.inspect()];
+        if (this.ui) pending.push(this.ui.inspectScopes());
+        // 子级任务已登记在祖先上，每棵树只统计根的在途数。
+        const scopeTasks = pending.reduce((total, root) => total + root.inFlightCount, 0);
         let scopeCount = 0,
             cleanupCount = 0;
         while (pending.length) {
@@ -149,7 +154,7 @@ export class DeviceProfiler {
                 frame: this.frames,
                 scopeCount,
                 cleanupCount,
-                scopeTasks: this.owner.inFlightCount,
+                scopeTasks,
                 activeLeases: stats.activeLeaseCount,
                 inFlight: stats.inFlightCount,
                 residentBytes: stats.residentBytes,

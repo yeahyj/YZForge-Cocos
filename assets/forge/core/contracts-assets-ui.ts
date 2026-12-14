@@ -74,7 +74,7 @@ export interface AssetCacheContract extends Disposable {
     /** 响应低内存通知，回收当前可释放的闲置资源。 */
     onLowMemory(): void;
 
-    /** 等待正在进行的底层加载结束，适合关闭或测试时使用。 */
+    /** 等待逻辑请求结束。超时后未结束的宿主加载仍计入 runningCount 与 inFlightCount。 */
     whenIdle(): Promise<void>;
 
     /** 从当前驻留量开始跟踪本次采样的资源占用峰值（字节）。owner 释放后读数冻结。 */
@@ -130,6 +130,24 @@ export type OpenResult<R> =
 export interface OpenOptions {
     /** 调用方的作用域。它结束时，已打开或正在排队的窗口会被取消。 */
     readonly owner?: ScopeContract;
+}
+
+/** 一次确认的显示文本。项目可从自己的词表传入本地化字符串。 */
+export interface Confirmation {
+    /** 确认内容。 */
+    readonly message: string;
+    /** 窗口标题。 */
+    readonly title: string;
+    /** 肯定操作。 */
+    readonly accept: string;
+    /** 取消操作。 */
+    readonly cancel: string;
+}
+
+/** 由调用方决定生命周期，文本默认使用中文。 */
+export interface ConfirmOptions extends Partial<Omit<Confirmation, 'message'>> {
+    /** 归属结束时关闭弹窗并返回 false。 */
+    readonly owner: ScopeContract;
 }
 
 /** 控制排队弹窗的归属与出队顺序。 */
@@ -323,6 +341,9 @@ export interface UIManagerContract<TNode = unknown> extends Disposable {
 
     /** 精确匹配已登记入口，校验外部参数后再打开页面。 */
     openLink(name: string, input: unknown): Promise<NavigationResult<unknown>>;
+
+    /** 打开通用确认框。确认返回 true，返回键、取消或作用域结束返回 false，加载失败抛出原始错误。 */
+    confirm(message: string, options: ConfirmOptions): Promise<boolean>;
 
     /** 只关心选择结果时使用。正常完成返回结果，取消或失败返回 undefined。 */
     modal<P, R>(key: ViewKey<P, R>, ...args: OpenArgs<P>): Promise<R | undefined>;

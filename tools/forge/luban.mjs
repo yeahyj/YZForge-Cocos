@@ -1,11 +1,10 @@
 import { spawn } from 'node:child_process';
-import { createGeneratedAssets } from './generated-assets.mjs';
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { formatWithPrettier } from './format.mjs';
-import { reconcileOutputs, writeOutputManifest } from './luban-outputs.mjs';
+import { applyLubanOutputs, planLubanOutputs } from './luban-outputs.mjs';
 
 function execProc(bin, args, cwd) {
     return new Promise((done) => {
@@ -118,17 +117,6 @@ export async function setupLubanToolchain(root = process.cwd()) {
     return { dotnetBin, dllPath };
 }
 
-async function syncAssetFiles(root, writes) {
-    await createGeneratedAssets(
-        root,
-        writes.filter((item) => item.isNew),
-    );
-    for (const item of writes) {
-        if (!item.isNew)
-            await writeFile(item.absPath, item.content, { encoding: 'utf8', flag: item.restoreSource ? 'wx' : 'w' });
-    }
-}
-
 /** 从严格导出的单一数据源提取其他分包需要的列，保留表内顺序。 */
 export function projectLubanRows(rows, { fields, key }) {
     if (!Array.isArray(rows)) throw Error('Expected a JSON array');
@@ -158,28 +146,66 @@ export function projectLubanRows(rows, { fields, key }) {
     });
 }
 
-async function projectTables(tmpData, projections) {
+/** TypeScript uses number for Luban long. Reject unsafe integer tokens before any projection or formatting. */
+export function unsafeIntegerIssue(raw, field, file) {
+    return createDiagnostic(
+        'FORGE_LUBAN_UNSAFE_INTEGER',
+        'Integer ' + raw + ' in ' + field + ' exceeds the safe JavaScript range (-9007199254740991..9007199254740991).',
+        { file, hint: 'Use a string field to preserve larger identifiers and exact integer values.' },
+    );
+}
+
+async function readData(tmpData, config, diagnostics) {
+    const data = new Map();
+    const inputs = new Set(Object.values(config.projections ?? {}).map((spec) => spec?.source));
+    for (const name of (await readdir(tmpData)).sort()) {
+        if (extname(name) !== '.json') continue;
+        const table = basename(name, '.json');
+        const raw = await readFile(join(tmpData, name), 'utf8');
+        // Avoid creating a reviver context per field for ordinary small values.
+        const rows = /\d{16}/.test(raw)
+            ? JSON.parse(raw, (key, value, context) => {
+                  if (
+                      Number.isInteger(value) &&
+                      !Number.isSafeInteger(value) &&
+                      (!context?.source || /^-?\d+$/.test(context.source))
+                  ) {
+                      const path = join(config.dataRoutes?.[table] ?? config.dataOut ?? '', name);
+                      diagnostics.push(unsafeIntegerIssue(context?.source ?? String(value), key || name, path));
+                  }
+                  return value;
+              })
+            : JSON.parse(raw);
+        data.set(name, {
+            raw,
+            count: Array.isArray(rows) ? rows.length : 1,
+            rows: inputs.has(table) ? rows : undefined,
+        });
+    }
+    return data;
+}
+
+function projectTables(data, projections) {
     if (!projections || typeof projections !== 'object' || Array.isArray(projections))
         throw Error('Expected luban.projections to map output names to source tables and fields');
-    const sources = new Set(await readdir(tmpData));
+    const sources = new Set(data.keys());
     for (const [name, spec] of Object.entries(projections)) {
         if (!/^[\w-]+$/.test(name) || sources.has(name + '.json')) throw Error('Invalid or duplicate table: ' + name);
         if (typeof spec?.source !== 'string' || !spec.source) throw Error(`${name}: expected a source table name`);
         const input = spec.source + '.json';
         if (!sources.has(input)) throw Error(`${name}: missing source table ${input}`);
-        const rows = JSON.parse(await readFile(join(tmpData, input), 'utf8'));
         try {
-            const projected = projectLubanRows(rows, spec);
-            await writeFile(join(tmpData, name + '.json'), JSON.stringify(projected), { flag: 'wx' });
+            const rows = projectLubanRows(data.get(input).rows, spec);
+            data.set(name + '.json', { raw: JSON.stringify(rows), count: rows.length });
         } catch (error) {
             throw Error(`${name} from ${input}: ${error.message}`, { cause: error });
         }
     }
 }
 
-/** @param {{write?: boolean, stagedConf?: string}} [options] */
+/** @param {{write?: boolean, stagedConf?: string, planOnly?:boolean}} [options] */
 export async function compileLuban(root, lubanConfig, options = {}) {
-    const { write = true, stagedConf } = options;
+    const { write = true, stagedConf, planOnly = false } = options;
     const diagnostics = [];
     if (!lubanConfig?.conf) {
         return { diagnostics, metrics: [] };
@@ -281,9 +307,11 @@ export async function compileLuban(root, lubanConfig, options = {}) {
             return { diagnostics, metrics: [] };
         }
 
+        const data = await readData(tmpData, lubanConfig, diagnostics);
+        if (diagnostics.length) return { diagnostics, metrics: [] };
         if (lubanConfig.projections !== undefined) {
             try {
-                await projectTables(tmpData, lubanConfig.projections);
+                projectTables(data, lubanConfig.projections);
             } catch (error) {
                 diagnostics.push(
                     createDiagnostic('FORGE_LUBAN_PROJECTION', error.message, {
@@ -294,7 +322,7 @@ export async function compileLuban(root, lubanConfig, options = {}) {
                 return { diagnostics, metrics: [] };
             }
         }
-        if (stagedConf) return { diagnostics, metrics: [] };
+        if (stagedConf && !planOnly) return { diagnostics, metrics: [] };
 
         const planned = [];
         const metrics = [];
@@ -309,12 +337,10 @@ export async function compileLuban(root, lubanConfig, options = {}) {
             planned.push({ relPosix: outRel, absPath: outAbs, content: formatted, kind: 'typescript' });
         }
 
-        const dataEntries = await readdir(tmpData);
-        for (const name of dataEntries.sort()) {
-            if (extname(name) !== '.json') continue;
+        for (const name of [...data.keys()].sort()) {
             const tableName = basename(name, '.json');
-            const raw = await readFile(join(tmpData, name), 'utf8');
-            const parsedRows = JSON.parse(raw);
+            const { raw, count } = data.get(name);
+            data.delete(name);
             const routeDir = lubanConfig.dataRoutes?.[tableName] ?? lubanConfig.dataOut;
             const outRel = toPosixPath(join(routeDir, name));
             const outAbs = resolve(root, outRel);
@@ -323,44 +349,15 @@ export async function compileLuban(root, lubanConfig, options = {}) {
             metrics.push({
                 table: tableName,
                 out: outRel,
-                rows: Array.isArray(parsedRows) ? parsedRows.length : 1,
+                rows: count,
                 bytes: Buffer.byteLength(formatted, 'utf8'),
             });
         }
 
-        diagnostics.push(...(await reconcileOutputs(root, lubanConfig, planned, write)));
-        if (diagnostics.length) return { diagnostics, metrics };
-        const writes = [];
-        for (const item of planned) {
-            const existing = await readFile(item.absPath, 'utf8').catch((e) =>
-                e.code === 'ENOENT' ? null : Promise.reject(e),
-            );
-            if (existing !== null && existing.replaceAll('\r\n', '\n') === item.content) {
-                continue;
-            }
-            if (!write) {
-                diagnostics.push(
-                    createDiagnostic(
-                        'FORGE_LUBAN_STALE',
-                        `Luban output "${item.relPosix}" is missing or out of date with "${lubanConfig.conf}"`,
-                        {
-                            root,
-                            file: item.absPath,
-                            hint: 'Run "npm run generate" (or "npm run forge -- config") to regenerate Luban outputs.',
-                        },
-                    ),
-                );
-            } else {
-                const restoreSource = existing === null && (await fileExists(item.absPath + '.meta'));
-                writes.push({ ...item, isNew: existing === null && !restoreSource, restoreSource });
-            }
-        }
-
-        if (write && writes.length > 0) {
-            await syncAssetFiles(root, writes);
-        }
-
-        if (write) await writeOutputManifest(root, lubanConfig, planned);
+        const plan = await planLubanOutputs(root, lubanConfig, planned, !write && !planOnly);
+        diagnostics.push(...plan.diagnostics);
+        if (planOnly) return { diagnostics, metrics, plan };
+        if (write && !diagnostics.length) await applyLubanOutputs(root, lubanConfig, plan);
         return { diagnostics, metrics };
     } finally {
         await rm(workDir, { recursive: true, force: true });

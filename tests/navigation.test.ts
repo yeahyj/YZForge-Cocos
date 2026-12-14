@@ -316,3 +316,50 @@ it('releases queued and active groups on cancellation and stops on failed or can
     assert.equal(ui.inspectScopes().children.length, 0);
     owner.dispose();
 });
+
+it('uses the same popup stack for confirmations and distinguishes decline, cancellation and host failure', async () => {
+    const owner = new Scope('app');
+    const host = createMemoryNodeHost();
+    const assets = owner.own(
+        new AssetCache({
+            load: async () => {
+                throw Error('unused');
+            },
+            release() {},
+        }),
+    );
+    let accept!: () => Promise<void>;
+    const ui = owner.own(
+        new UIManager({
+            host,
+            rootNode: host.createNode('root'),
+            assets,
+            clock: new SystemClockDriver(),
+            createConfirmation: () => ({
+                node: host.createNode('dialog'),
+                onMount(session) {
+                    if (session.params.message === 'fail') throw Error('dialog unavailable');
+                    if (session.params.message === 'confirm') {
+                        assert.equal(session.params.title, 'title');
+                        assert.equal(session.params.accept, 'yes');
+                        assert.equal(session.params.cancel, 'no');
+                    }
+                    accept = () => session.finish(true);
+                },
+            }),
+        }),
+    );
+    const yes = ui.confirm('confirm', { owner, title: 'title', accept: 'yes', cancel: 'no' });
+    await accept();
+    assert.equal(await yes, true);
+    const declined = ui.confirm('back', { owner });
+    assert.equal(await ui.back(), true);
+    assert.equal(await declined, false);
+    const page = owner.child('page');
+    const closed = ui.confirm('leave', { owner: page });
+    page.dispose();
+    assert.equal(await closed, false);
+    await assert.rejects(ui.confirm('fail', { owner }), /dialog unavailable/);
+    assert.equal(ui.inspectScopes().children.length, 0);
+    owner.dispose();
+});

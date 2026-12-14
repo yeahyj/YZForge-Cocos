@@ -111,10 +111,19 @@ test('new creates complete slices and a standalone store, and registration is di
         ['popup', 'lobby.settings'],
         ['page', 'battle.round'],
         ['store', 'PlayerStore'],
+        ['gameplay', 'battle.puzzle'],
     ]) {
         const result = await f.generate(kind, id);
         assert.deepEqual(result.diagnostics, []);
         assert.equal((result.summary as any).written, true);
+        if (kind === 'gameplay') {
+            const { commands, next } = result.summary as any;
+            assert.equal(commands.test, 'npm run forge -- test tests/battle-puzzle.test.ts');
+            assert.ok(next.includes(commands.test));
+            const selected = await runForgeCli([...commands.test.split(' ').slice(4), '--dry-run'], f.root);
+            assert.deepEqual(selected.diagnostics, []);
+            assert.deepEqual((selected.summary as any).tests, ['tests/battle-puzzle.test.ts']);
+        }
         tests.push(f.path((result.summary as any).tests[0]));
         const calls = f.operations.length;
         const again = await f.generate(kind, id);

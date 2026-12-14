@@ -1,72 +1,23 @@
-import { isUtf8 } from 'node:buffer';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
-import { relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { createCliReport, createDiagnostic } from './diagnostics.mjs';
+import {
+    applyUpgrade,
+    assertManaged,
+    checkRoot,
+    directories,
+    inspect,
+    interrupted,
+    locate,
+    lockPath,
+    readOptional,
+    recoverUpgrade,
+    sha256,
+} from './upgrade-files.mjs';
+import { planAliases, projectAdvice } from './upgrade-config.mjs';
+import { apiChanges } from './upgrade-api.mjs';
 
-export const frameworkVersion = '3.0.0';
-const lockPath = 'forge.lock.json';
-const directories = ['assets/forge', 'tools/forge', 'extensions/forge-release'];
-
-function assertManaged(file) {
-    const parts = file.split('/');
-    if (
-        (file !== 'assets/forge.meta' && !directories.some((dir) => file.startsWith(dir + '/'))) ||
-        parts.some((part) => !part || /[\\:\0]|[. ]$/.test(part) || part.toLowerCase() === 'samples')
-    ) {
-        throw Error('Invalid framework path: ' + file);
-    }
-}
-
-function sha256(file, bytes) {
-    // Git can materialize the same text with LF or CRLF. Keep binary assets byte-exact.
-    const data =
-        /\.(?:[cm]?[jt]s|json|meta|md|css|html|txt)$/i.test(file) &&
-        bytes.includes(13) &&
-        !bytes.includes(0) &&
-        isUtf8(bytes)
-            ? bytes.toString('utf8').replaceAll('\r\n', '\n')
-            : bytes;
-    return createHash('sha256').update(data).digest('hex');
-}
-
-async function inspect(path) {
-    const stat = await fs.lstat(path).catch((error) => {
-        if (error.code !== 'ENOENT') throw error;
-    });
-    if (stat && !stat.isDirectory() && !stat.isFile()) throw Error('Unsafe file or symbolic link: ' + path);
-    return stat;
-}
-
-async function checkRoot(root) {
-    if (!(await inspect(root))?.isDirectory()) throw Error('Expected a project directory: ' + root);
-    if (relative(root, await fs.realpath(root))) throw Error('Project path contains a symbolic link: ' + root);
-}
-
-// Check every existing parent with lstat, including dangling junctions. Only the write phase creates directories.
-async function locate(root, file, created) {
-    const parts = file.split('/');
-    let parent = root;
-    for (const name of parts.slice(0, -1)) {
-        parent = resolve(parent, name);
-        const entry = await inspect(parent);
-        if (!entry) {
-            if (!created) return;
-            await fs.mkdir(parent);
-            created.push(parent);
-        } else if (!entry.isDirectory()) {
-            throw Error('Expected a directory: ' + parent);
-        }
-    }
-    return inspect(resolve(root, file));
-}
-
-async function readOptional(root, file, created = undefined) {
-    const entry = await locate(root, file, created);
-    if (!entry) return;
-    if (!entry.isFile()) throw Error('Expected a framework file: ' + file);
-    return fs.readFile(resolve(root, file));
-}
+export const frameworkVersion = '3.1.0';
 
 async function snapshot(root) {
     await checkRoot(root);
@@ -132,63 +83,25 @@ function parseLock(bytes) {
     return old;
 }
 
-async function apply(target, writes) {
-    const guard = resolve(target, '.forge-upgrade.lock');
-    const handle = await fs.open(guard, 'wx');
-    const created = [];
-    const installed = [];
-    let stage;
-    try {
-        stage = await fs.mkdtemp(resolve(target, '.forge-upgrade-'));
-        for (const [index, change] of writes.entries()) {
-            const { file, before, after } = change;
-            const tmp = resolve(stage, String(index));
-            await fs.writeFile(tmp, after, { flag: 'wx' });
-            const current = await readOptional(target, file, created);
-            const path = resolve(target, file);
-            if (before) {
-                if (!current?.equals(before)) throw Error('File changed during upgrade: ' + file);
-                await fs.rename(tmp, path);
-            } else {
-                await fs.copyFile(tmp, path, fs.constants.COPYFILE_EXCL);
-            }
-            installed.push(change);
-        }
-    } catch (failure) {
-        const errors = [];
-        for (const { file, before, after } of installed.reverse()) {
-            try {
-                const current = await readOptional(target, file);
-                if (!current?.equals(after)) throw Error('File changed during rollback: ' + file, { cause: failure });
-                const path = resolve(target, file);
-                if (before) {
-                    const tmp = resolve(stage, 'restore');
-                    await fs.writeFile(tmp, before);
-                    await fs.rename(tmp, path);
-                } else await fs.unlink(path);
-            } catch (error) {
-                errors.push(error.message);
-            }
-        }
-        for (const dir of created.reverse()) {
-            try {
-                await fs.rmdir(dir);
-            } catch (error) {
-                errors.push(error.message);
-            }
-        }
-        if (errors.length)
-            throw Error(failure.message + '. Incomplete rollback: ' + errors.join(', '), { cause: failure });
-        throw failure;
-    } finally {
-        await handle.close();
-        await fs.unlink(guard);
-        if (stage) await fs.rm(stage, { recursive: true, force: true });
+async function verifyInstall(target, lock, baseline, aliases) {
+    const { expected } = aliases;
+    const installed = await readOptional(target, lockPath);
+    if (!installed?.equals(baseline)) throw Error('Integrity check failed: ' + lockPath);
+    const entries = Object.entries(lock.files);
+    for (const [file, hash] of entries) {
+        const bytes = await readOptional(target, file);
+        if (!bytes || sha256(file, bytes) !== hash) throw Error('Integrity check failed: ' + file);
     }
+    for (const [file, bytes] of expected) {
+        if (!(await readOptional(target, file))?.equals(bytes))
+            throw Error('Configuration changed during upgrade: ' + file);
+    }
+    aliases.verify?.();
+    return { managedFiles: entries.length, projectFiles: [...expected.keys()], lock: lockPath };
 }
 
 /** Plan a conflict-free upgrade from the framework source to a previously locked project. */
-export async function upgradeFramework(root, target, write = false) {
+export async function upgradeFramework(root, target, write = false, { recover = false } = {}) {
     const diagnostics = [];
     const summary = {
         fromVersion: '',
@@ -196,20 +109,49 @@ export async function upgradeFramework(root, target, write = false) {
         target,
         dryRun: !write,
         write,
+        recover,
         files: [],
+        migrations: [],
+        advice: [],
+        api: { added: [], removed: [], changed: [] },
         written: 0,
     };
     const report = () => createCliReport('upgrade', diagnostics, summary);
+    const cleanupWarning = (stage, error) => {
+        summary.cleanupDirectory = stage;
+        diagnostics.push(
+            createDiagnostic('FORGE_UPGRADE_CLEANUP_WARNING', 'Cannot clean up the upgrade backup: ' + error.message, {
+                file: stage,
+                severity: 'warning',
+                hint: 'Inspect the remaining backup directory and remove it manually when safe.',
+            }),
+        );
+    };
     try {
         await checkRoot(target);
+        if (recover) {
+            Object.assign(summary, await recoverUpgrade(target, write, cleanupWarning));
+            return report();
+        }
+        if (await interrupted(target)) {
+            diagnostics.push(
+                createDiagnostic('FORGE_UPGRADE_RECOVERY_REQUIRED', 'Another upgrade is active or was interrupted.', {
+                    file: '.forge-upgrade.lock',
+                    hint: 'Wait for the other process to finish or inspect the rollback with upgrade <project> --recover.',
+                }),
+            );
+            return report();
+        }
         const original = await readOptional(target, lockPath);
         const old = parseLock(original);
         summary.fromVersion = old.version;
         const { lock, contents } = await snapshot(root);
         const writes = [];
+        const previous = new Map();
         const paths = new Set([...Object.keys(old.files), ...contents.keys()]);
         for (const file of [...paths].sort()) {
             const before = await readOptional(target, file);
+            if (before) previous.set(file, before);
             const baseline = old.files[file];
             const current = before && sha256(file, before);
             const incoming = lock.files[file];
@@ -246,15 +188,28 @@ export async function upgradeFramework(root, target, write = false) {
                 summary.files.push({ path: file, action: before ? 'update' : 'create' });
             }
         }
+        const aliases = await planAliases(root, target, contents, writes, summary, diagnostics);
+        summary.advice = await projectAdvice(root, target);
+        if (
+            writes.some(({ file }) => file.endsWith('.ts')) ||
+            summary.migrations.length ||
+            summary.files.some(({ action }) => action === 'adopt')
+        )
+            summary.api = apiChanges(previous, contents, aliases);
         if (!write || diagnostics.length) return report();
+        let baseline = original;
         if (old.version !== lock.version || [...paths].some((path) => old.files[path] !== lock.files[path])) {
-            const after = Buffer.from(JSON.stringify(lock, null, 2) + '\n');
-            writes.push({ file: lockPath, before: original, after });
+            baseline = Buffer.from(JSON.stringify(lock, null, 2) + '\n');
+            writes.push({ file: lockPath, before: original, after: baseline });
         }
-        if (writes.length) await apply(target, writes);
+        const verify = async () => {
+            summary.integrity = await verifyInstall(target, lock, baseline, aliases);
+        };
+        if (writes.length) await applyUpgrade(target, writes, verify, cleanupWarning);
+        else await verify();
         summary.written = writes.filter(({ file }) => file !== lockPath).length;
     } catch (error) {
-        diagnostics.push(createDiagnostic('FORGE_UPGRADE_FAILED', error.message));
+        diagnostics.unshift(createDiagnostic('FORGE_UPGRADE_FAILED', error.message));
     }
     return report();
 }

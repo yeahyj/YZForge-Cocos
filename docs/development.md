@@ -2,20 +2,22 @@
 
 Forge 提供宿主生命周期、响应式状态、分包、存档和可选的玩法套件。果园、商店、金币和所有界面风格都属于示例。新项目复用 `assets/forge/`，从 [Project](../assets/boot/Project.ts) 替换首屏、存档命名空间和分包上下文，在 [BootFeedback](../assets/boot/BootFeedback.ts) 替换提示样式。选用一项能力时可以直接导入对应入口。
 
-可直接[创建空白、益智或果园工程](projects.md)，再用 [AI 开发工具](ai-tools.md) 查询当前项目中的真实符号和测试。下文以果园工程展示调用方法。
+可直接[创建空白、益智或果园工程](projects.md)，再用 [AI 开发工具](ai-tools.md) 查询当前项目中的真实符号和测试。
 
 ## 为人和 AI 定位代码
 
 在工程根目录运行。CLI 在标准输出返回 JSON，先看 `ok`，再读 `summary` 和 `diagnostics`。失败时进程也返回非零状态。
 
 ```sh
-npm run --silent forge -- doctor --editor
-npm run --silent forge -- explain lobby.shop-popup --context
-npm run --silent forge -- impact AccountStore
-npm run --silent forge -- test lobby.shop --dry-run
-npm run --silent forge -- test lobby.shop
+npm run --silent forge -- context
+npm run --silent forge -- capabilities
+npm run --silent forge -- doctor
+npm run --silent forge -- explain
+npm run --silent forge -- impact FixedStepClock
+npm run --silent forge -- test FixedStepClock --dry-run
 ```
 
+- `context` 列出当前工程的分包、视图和回放。先从 `summary.commands` 取本工程的示例命令，再用 `capabilities` 查公开入口与 CLI 参数。
 - `doctor` 检查 Node、Creator 类型文件、.NET 8、Luban 和别名。加 `--editor` 时校验连接的项目路径。`nearLimit` 列出已达 400 行的脚本，方便评估是否存在独立职责。
 - `explain` 不带参数列出视图。`--context` 给出入口、组件、源码行号、导入、绑定、Prefab、表、相关业务文件与验证命令。先读 `landmarks` 和 `business`，按需展开源码。
 - `impact` 可传视图 ID、模块文件名或路径。它追踪可解析的静态依赖、字面量动态导入和视图声明的资源与测试。反射、运行时拼接路径和未声明的外部依赖需要单独检查。
@@ -23,9 +25,11 @@ npm run --silent forge -- test lobby.shop
 
 ## 创建功能
 
+以下命令以三个内置模板都有的 `lobby` 域为例。自定义工程应先从 `context` 的 `summary.features` 选择已有的业务域。
+
 ```sh
 npm run forge -- new popup lobby.settings --dry-run
-npm run forge -- new page battle.results
+npm run forge -- new page lobby.results
 npm run forge -- new slice lobby.collection --layer popup
 npm run forge -- new store PlayerStore
 ```
@@ -39,7 +43,7 @@ npm run forge -- test lobby.settings
 npm run verify
 ```
 
-弹窗和页面会生成 Store、ViewModel、视图、绑定、契约、可点击的计数示例 Prefab、分包注册和测试。可以在持有 `ui` 的大厅视图中调用 `ui.open(LobbySettingsPopupKey, undefined, { owner: session.scope })`。生成器不会替你选择玩家从哪一个按钮进入。`slice` 默认生成页面，`store` 单独生成 Store 和测试，单独的类名默认放在大厅。
+弹窗和页面会生成 Store、ViewModel、视图、绑定、契约、可点击的计数示例 Prefab、分包注册和测试。可以在持有 `ui` 的大厅视图中调用 `ui.open(LobbySettingsPopupKey, undefined, { owner: session.scope })`。生成器不会替你选择玩家从哪一个按钮进入。`slice` 默认生成页面，`store` 单独生成 Store 和测试，单独的类名使用 `layout.defaultDomain` 或第一个已声明的代码域。
 
 写入前会检查目标路径、视图键、资源键和组件注册名。键值可以使用直接声明或从其他文件导入的字符串常量。若入口在注册后被其他编辑器改动，生成器会保留入口及其可能引用的文件，避免删除依赖。收到 `FORGE_NEW_ROLLBACK` 时，在 Creator 中按 `summary.retained` 核对保留的文件和入口，再运行 `npm run verify`。
 
@@ -77,7 +81,7 @@ import { createCocosApp } from '@forge/runtime/cocos-app';
 
 export async function startApp(rootNode: Node, owner: Scope) {
     const app = await createCocosApp({ rootNode, owner, savePrefix: 'mygame:v1:' });
-    app.preview?.probe('cache', () => ({ leases: app.assets.inspect().activeLeaseCount }));
+    app.preview?.probe('signals', () => ({ leases: app.assets.inspect().activeLeaseCount }));
     return app;
 }
 ```
@@ -86,26 +90,26 @@ export async function startApp(rootNode: Node, owner: Scope) {
 
 ## 实时面板、检查和回放
 
-先在 Creator 中打开 `Bootstrap.scene` 并启用浏览器预览。默认使用当前工程的本机预览地址，`CHROME_BIN` 可指定 Chrome 可执行文件。以下每条命令都新建隔离的浏览器配置，结束后清理。它们不会复用玩家的标签页或本地存档。
+先在 Creator 中打开 `Bootstrap.scene` 并启用浏览器预览。默认使用当前工程的本机预览地址，`CHROME_BIN` 可指定 Chrome 可执行文件。`npm run devtools` 和回放命令各自使用临时浏览器配置，结束后清理。保持命令启动的窗口打开，在同一项目的第二个终端执行 `inspect`，即可读取刚才的实际操作结果。
 
 ```sh
 npm run devtools
 npm run --silent forge -- inspect
-npm run forge -- replay tests/scenarios/shop.json --screenshots temp/replays
+npm run --silent forge -- context
 npm run test:devtools
 npm run test:preview
 ```
 
-`devtools` 打开带面板的预览，F8 收起或展开。记录最近 180 帧的间隔、作用域、窗口、租约、缓存、存档统计和加载耗时。暂停采样只冻结面板显示。点“开始录制”后可收起面板操作游戏，结束后导出 JSON。录制覆盖主 Canvas 上有名称的 Button 点击和当时的活动视图，手势、文本输入、外部 SDK 回调需要专门的测试。多个可交互按钮同名时回放会拒绝猜测。请在一轮干净启动后开始录制，并在关键步骤加入业务断言。
+在 Creator 普通浏览器预览中，按 **F8** 或点击右上角的 **Forge · F8** 就能展开调试面板。需要在命令行读取同一会话时，使用 `npm run devtools` 打开独立窗口。可固定基线对比作用域、任务、窗口、信号和资源数量，再按编号定位引用。点“开始录制”后可收起面板操作游戏，结束后导出 JSON。录制覆盖主 Canvas 上符合 `btn_*` 命名的 Button 点击和当时的活动视图，手势、文本输入、外部 SDK 回调需要专门的测试。多个可交互按钮同名时回放会拒绝猜测。请在一轮干净启动后开始录制，并在关键步骤加入业务断言。
 
-`inspect` 给出预览初始状态和按钮、标签，`--url` 只接受本机 HTTP(S) 地址。可用 `app.preview?.probe('signals', () => ({ count: store.count.peek() }))` 登记额外的只读指标，也可为 `sdk.inspect()` 单独登记探针。探针按需生成 JSON 快照，避免放入令牌、账号或存档内容。面板脚本位于 `tools/forge`，游戏只在 Creator 预览时挂载诊断接口。
+`inspect` 输出脱敏的运行时快照和控件名。核对 `summary.connection`，其中 `devtools` 表示已打开的面板会话，`isolated-preview` 表示没有命令行连接时新建的隔离预览。`--url` 只接受本机 HTTP(S) 地址。`signals` 探针仅在回放校验时求值，面板和快照只统计探针数量。详见 [Forge DevTools](devtools.md)。
 
-[商店回放](../tests/scenarios/shop.json) 的 `version` 为 1，每个步骤使用一个操作。`repeat` 是唯一允许包含步骤列表的操作，最多重复 100 次，展开后总计不超过 1,000 步。
+从 `context` 的 `summary.commands.replay` 复制本工程的回放命令，按需添加 `--screenshots temp/replays`。若没有现成回放，先用 `devtools` 录制。回放文件的 `version` 为 1，每个步骤使用一个操作。`repeat` 是唯一允许包含步骤列表的操作，最多重复 100 次，展开后总计不超过 1,000 步。下表演示格式，视图 ID 和控件名请使用当前预览中的实际值。
 
 | 步骤                                            | 等待或验证的结果                                                         |
 | ----------------------------------------------- | ------------------------------------------------------------------------ |
-| `{"view":"lobby.home-page"}`                    | 指定视图已激活且输入解锁                                                 |
-| `{"absent":"lobby.shop-popup"}`                 | 窗口已经离开栈                                                           |
+| `{"view":"<home-id>"}`                          | 指定视图已激活且输入解锁                                                 |
+| `{"absent":"<popup-id>"}`                       | 窗口已经离开栈                                                           |
 | `{"button":"btn_shop"}`                         | 存在唯一启用的目标按钮                                                   |
 | `{"click":"btn_shop"}`                          | 按实际预览坐标派发鼠标输入，确认目标收到 Cocos 点击事件                  |
 | `{"label":{"name":"lbl_gold","text":"50"}}`     | 激活的同名标签中有一个文本完全匹配                                       |

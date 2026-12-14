@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path';
 import { until, withPreview } from './preview-client.mjs';
 import { toPosixPath } from './diagnostics.mjs';
+import { inspectPreview } from './inspect.mjs';
 
 // Serialized into the isolated Creator preview. No code or expressions come from a scenario file.
 function observe() {
@@ -24,11 +25,16 @@ function observe() {
                 y: bounds.bottom - (p.y / canvas.height) * bounds.height,
             };
         });
-    const labels = scene
+    return { ...model, buttons };
+}
+
+// Keep text inside the game. The runner only needs the assertion result.
+function matchesLabel({ name, text }) {
+    const { cc } = globalThis;
+    return cc.director
+        .getScene()
         .getComponentsInChildren(cc.Label)
-        .filter((l) => l.enabledInHierarchy)
-        .map((l) => ({ name: l.node.name, text: l.string }));
-    return { ...model, buttons, labels };
+        .some((label) => label.enabledInHierarchy && label.node.name === name && label.string === text);
 }
 // CDP input dispatch alone succeeds even when a modal or another control consumed the pointer.
 function trackClick(name) {
@@ -163,6 +169,7 @@ export async function runPreview(root, file, flags = {}) {
         : [];
     let dir;
     if (flags.screenshots !== undefined) dir = await screenshots(root, flags.screenshots);
+    if (!file) return inspectPreview(root, flags);
     return withPreview({ url: flags.url }, async ({ send, evaluate }) => {
         const artifacts = [],
             checks = [],
@@ -189,26 +196,37 @@ export async function runPreview(root, file, flags = {}) {
                 timeout,
             );
         try {
-            const first = await wait(
+            await wait(
                 (s) => hasWindow(s) && settled(s) && s.frame.frames >= 2,
                 'Creator preview with an active Forge view',
                 45000,
             );
-            if (!file) return first;
+            // 自动回放需要完整的游戏画面和可点击区域，避免预览按钮挡住右上角的业务控件。
+            await evaluate("document.getElementById('forge-tools')?.style.setProperty('display','none','important')");
             for (const step of steps) {
                 index++;
                 const [action, value] = Object.entries(step)[0];
                 const label = JSON.stringify(step);
-                if (action === 'view')
-                    await wait(
-                        (s) => windows(s).some((v) => v.viewId === value && v.state === 'active' && !v.inputLocked),
-                        label,
-                    );
-                else if (action === 'absent') await wait((s) => !windows(s).some((v) => v.viewId === value), label);
-                else if (action === 'label')
-                    await wait((s) => s.labels.some((l) => l.name === value.name && l.text === value.text), label);
-                else if (action === 'signal') await wait((s) => s.probes.signals?.[value.name] === value.equals, label);
-                else if (action === 'frames') {
+                if (action === 'view' || action === 'absent') {
+                    const match =
+                        'globalThis.__FORGE_DEVTOOLS__?.matchesView(' +
+                        JSON.stringify(value) +
+                        ',' +
+                        JSON.stringify(action) +
+                        ')';
+                    await until(() => evaluate(match), label, 12000);
+                } else if (action === 'label') {
+                    const match = '(' + matchesLabel.toString() + ')(' + JSON.stringify(value) + ')';
+                    await until(() => evaluate(match), 'label assertion', 12000);
+                } else if (action === 'signal') {
+                    const match =
+                        'globalThis.__FORGE_DEVTOOLS__?.matchesSignal(' +
+                        JSON.stringify(value.name) +
+                        ',' +
+                        JSON.stringify(value.equals) +
+                        ')';
+                    await until(() => evaluate(match), 'signal assertion', 12000);
+                } else if (action === 'frames') {
                     const start = (await read()).frame.frames;
                     await wait((s) => s.frame.frames >= start + value, label, 45000);
                 } else if (action === 'button' || action === 'click') {

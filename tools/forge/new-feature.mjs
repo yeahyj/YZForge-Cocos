@@ -284,6 +284,7 @@ export async function generateFeature(root, project, args, flags = {}, connect =
     }
     const diagnostics = [];
     const plan = await planFeature(root, spec, diagnostics);
+    const test = 'npm run forge -- test ' + spec.test;
     const summary = {
         kind: spec.kind,
         id: spec.id,
@@ -302,8 +303,9 @@ export async function generateFeature(root, project, args, flags = {}, connect =
             assetId: spec.assetId,
         }),
         tests: [spec.test],
+        commands: { test },
         next: flags.write
-            ? ['npm run generate', 'npm run verify']
+            ? ['npm run generate', test, 'npm run verify']
             : [
                   'npm run forge -- doctor --editor',
                   'npm run forge -- new ' +

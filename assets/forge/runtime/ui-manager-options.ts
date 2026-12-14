@@ -1,4 +1,4 @@
-import type { ClockDriver, OverlayKind } from '../contracts';
+import type { ClockDriver, OverlayKind, Confirmation, ManagedViewInstance, ScopeContract } from '../contracts';
 
 import type { RuntimeTelemetry } from './telemetry';
 
@@ -39,6 +39,8 @@ export interface UIManagerOptions<TNode extends RuntimeNode> {
     readonly telemetry?: RuntimeTelemetry;
     /** 视图未单独设置时的默认退场等待上限，单位毫秒。 */
     readonly defaultExitTimeoutMs?: number;
+    /** 按需创建项目通用确认框。Cocos 应用提供默认实现。 */
+    readonly createConfirmation?: (visualScope: ScopeContract) => ManagedViewInstance<Confirmation, boolean, TNode>;
     /** 接收管理器报告的异常，便于接入项目日志。 */
     readonly onError?: (error: unknown) => void;
 }

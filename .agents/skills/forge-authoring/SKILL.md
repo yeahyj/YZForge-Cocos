@@ -7,15 +7,19 @@ description: "Author Forge Next vertical slices, Signal Stores, ViewModels, pref
 
 ## 1. Vertical Slice & Bundle Rules
 
-- **Coarse Code Bundles Only**: Feature slices live inside coarse code bundles (`assets/code/lobby/<slice>/` in `code-lobby`, `assets/code/battle/<slice>/` in `code-battle`). Never set `isBundle: true` on nested subdirectories (`FORGE_MICRO_BUNDLE_FORBIDDEN`).
-- **Cross-Bundle Isolation**: `code-lobby` and `code-battle` must **never** import each other directly (`FORGE_CROSS_BUNDLE_IMPORT`). Share only `ViewKey`, `AssetKey`, pure data contracts, and Luban's generated `@code/shared/contracts/cfg/schema` (`assets/code/shared/contracts/cfg/schema.ts`).
+- Read `npm run --silent forge -- context` in the current project first. Choose a domain from `summary.features`. Place slices under `assets/code/<domain>/<slice>/`. Use the paired resource directory from `forge.config.json`. Never enable bundles on nested subdirectories (`FORGE_MICRO_BUNDLE_FORBIDDEN`).
+- Keep code bundles isolated, including type imports (`FORGE_CROSS_BUNDLE_IMPORT`). Share only `ViewKey`, `AssetKey`, pure data contracts, and Luban's generated `@code/shared/contracts/cfg/schema` (`assets/code/shared/contracts/cfg/schema.ts`).
 - **Strict 3-Layer Slice (`Store → ViewModel → *Binding View`)**:
   - Do **not** wrap `Store` classes in stateless pass-through `*Service` classes.
   - Do **not** split cohesive classes (< 500 lines) into `import * as` procedural state-bag files.
   - Keep `*ViewModel.ts` 100% free of `'cc'` and `@forge/runtime` imports (`FORGE_VIEWMODEL_UI_DEPENDENCY`).
 - **One `@ccclass` per File** (`FORGE_MULTIPLE_CCCLASS_IN_FILE`) and **Strict Alias Parity** between `tsconfig.json` and `import-map.json` (`FORGE_ALIAS_MISMATCH`).
 
-For the shortest path through a change, see [development.md](../../../docs/development.md). Start with `npm run --silent forge -- doctor`. Use `explain <viewId> --context` and `impact <file-or-view>` to locate code and tests. `test <target> --dry-run` lists associated Node tests, and removing the flag runs them. Create a full slice with `new popup lobby.settings` or `new page battle.results`. Inspect the default preview before using `--write` with Creator open. Use `new store PlayerStore` for a Store without a view. Prefer the built-in scoped [bindings](../../../docs/view-bindings.md), [gameplay kits](../../../docs/optional-kits.md) and [storage API](../../../docs/save-v2.md). Run `npm run generate` followed by `npm run verify`. With Creator browser preview enabled, `npm run devtools` records clicks and `npm run forge -- replay tests/scenarios/shop.json` checks repeated open and close cycles.
+For the shortest path through a change, see [development.md](../../../docs/development.md). Use `capabilities` to find available commands and APIs. Choose a registered view from `context`, then inspect `plan <viewId>`, `impact <file-or-view>` and `test <target> --dry-run`.
+
+Use the current project's `summary.commands.newPopup` to preview a new slice. For a page, table or gameplay slice use `new page <domain>.<name>`, `new table <domain>.<name>` or `new gameplay <domain>.<name>`. Replace both placeholders first. Use `new store PlayerStore` for a Store in the default domain. Review the plan and its prerequisites before using `--write`. Prefer the built-in scoped [bindings](../../../docs/view-bindings.md), [gameplay kits](../../../docs/optional-kits.md) and [storage API](../../../docs/save-v2.md).
+
+Preview deterministic text repairs with `npm run forge -- fix` and review any skipped edits. Run `npm run generate` followed by `npm run verify`. With Creator browser preview enabled, `npm run devtools` records clicks. Choose an existing recording from `summary.scenarios` in `context` and run `npm run forge -- replay <path>`.
 
 ## 2. Forge & Luban CLI Commands (`npm run forge -- <cmd>`)
 
@@ -38,7 +42,7 @@ For the shortest path through a change, see [development.md](../../../docs/devel
 
 1. **Author Excel / XML Schema**:
    - Edit game workbooks in `config-tables/` (row 1 `##var`, row 2 `##type`, row 3 `##group`, row 4 `##` comments). Give the worksheet a descriptive name for designers. Register a new workbook in `project-settings/luban/__tables__.xlsx` using its path relative to `config-tables/`. Use its registered `full_name` in code and CLI commands. The Luban configuration and type definitions live in `project-settings/luban/`.
-   - Route bundle-specific JSON outputs (such as battle-only tables) via `luban.dataRoutes` in `forge.config.json` so cold boot never downloads non-boot bundle configs.
+   - Route bundle-specific JSON outputs via `luban.dataRoutes` in `forge.config.json` so cold boot never downloads non-boot bundle configs.
 2. **Generate & Load**:
    - Run `npm run generate` to emit `assets/code/shared/contracts/cfg/schema.ts` and `assets/res/**/config/*.json`.
    - Declare each slice in its view file with `definePage` or `definePopup`. List its tables as `[AssetKey, TbXxx]` pairs. Each open calls `prepare(context, params, tables, scope)` and passes the result to synchronous `onBind(session, data)`. The component’s mount data determines the required return type of `prepare`. Call `registerViews` directly as a statement in the owning feature entry class’s `install` method. For other lifetimes, use `acquireLubanTable` with the owning scope or `acquireLubanTables` for cross-table references.
