@@ -184,6 +184,11 @@ it('imports profiler output and gates leaked ownership, timing, process memory a
     assert.equal(leaking.ok, false);
     assert.deepEqual(leaking.summary.growth.scopeCount, { net: 2, increasingSteps: 2 });
     assert.equal(evaluateDevice(testReport(26)).ok, false);
+    assert.equal(
+        evaluateDevice({ ...clean, p99Ms: 71, maxMs: 200 }, { 'max-p99-ms': '45', 'max-frame-ms': '90' }).diagnostics
+            .length,
+        2,
+    );
     assert.equal(evaluateDevice(testReport(19), {}, clean).ok, false);
     assert.equal(evaluateDevice(testReport(19), { 'max-regression': '20' }, clean).ok, true);
     assert.equal(evaluateDevice(clean, { 'max-process-growth-mib': '0' }).ok, false);
@@ -285,6 +290,7 @@ it('runs the device acceptance CLI against an isolated unit fixture and refuses 
     assert.equal(run('--input', input, '--output', output).status, 0);
     assert.equal(run('--input', input, '--max-p95-ms', '1').status, 1);
     assert.equal(run('--input', input, '--preview', 'gpu').status, 1);
+    assert.equal(run('--input', input, '--size', '960x540').status, 1);
     assert.equal(run('--preview', 'unknown').status, 1);
     await writeFile(output, JSON.stringify({ ok: false, report: testReport() }));
     assert.equal(run('--input', output, '--baseline', input).status, 0);
@@ -302,8 +308,24 @@ it('uses a real preview report and rejects renderer fallback and changes to the 
     let renderer = 'ANGLE (SwiftShader)',
         moved = false;
     const gl = { getExtension: () => ({}), getParameter: () => renderer };
+    const canvas = { width: 800, height: 400, getContext: () => gl };
+    let resized = false;
     const context = {
-        document: { querySelector: () => ({ width: 800, height: 400, getContext: () => gl }) },
+        cc: {
+            Size: class {
+                constructor(
+                    public width: number,
+                    public height: number,
+                ) {}
+            },
+            screen: {
+                set windowSize(size: { width: number; height: number }) {
+                    Object.assign(canvas, size);
+                    resized = true;
+                },
+            },
+        },
+        document: { querySelector: () => canvas },
         __FORGE_DEVTOOLS__: {
             snapshot: () => state,
             profile: (deviceClass: string, scenario: string) => {
@@ -318,9 +340,33 @@ it('uses a real preview report and rejects renderer fallback and changes to the 
         until: async (read: () => boolean) => assert.equal(read(), true),
     };
     const sample = await capturePreview('software', client);
+    for (const invalid of ['0x400', '-1x80', '800X400', '800x400x1', '4097x200', '800x400;true'])
+        await assert.rejects(capturePreview('software', client, invalid), /Expected --size/);
     assert.match(sample.deviceClass, /-software$/);
     assert.equal(sample.scenario, 'idle-town.home-800x400');
     assert(!JSON.stringify(sample).includes(renderer));
+    const sized = await capturePreview(
+        'software',
+        {
+            ...client,
+            withPreview: (_options: unknown, run: (client: unknown) => unknown) =>
+                run({
+                    send: async (method: string) => assert.equal(method, 'Emulation.setDeviceMetricsOverride'),
+                    evaluate: (expression: string) => runInNewContext(expression, context),
+                }),
+            until: async (read: () => boolean) => {
+                if (resized) {
+                    assert.equal(read(), false);
+                    state.frame.frames += 60;
+                }
+                assert.ok(read());
+            },
+        },
+        '960x540',
+    );
+    assert.equal(sized.scenario, 'idle-town.home-960x540');
+    assert.throws(() => evaluateDevice(sized, {}, sample), /Incompatible device baseline scenario/);
+    Object.assign(canvas, { width: 800, height: 400 });
     await assert.rejects(capturePreview('gpu', client), /Unexpected WebGL/);
     renderer = 'ANGLE (Direct3D11)';
     const gpu = await capturePreview('gpu', client);

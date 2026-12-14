@@ -1,7 +1,7 @@
 import { LobbyAssets, LobbyShopPopupKey, resolveShopIconAsset } from '@code/shared/contracts/lobby-contract';
 import type { LobbyViewContext } from '../LobbyModuleEntry';
 import { NodePool } from '@forge/runtime';
-import { createCocosNodeHost, watchCocosViewport } from '@forge/runtime/cocos-bridge';
+import { bindPreviewItem, createCocosNodeHost, watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePopup } from '@forge/runtime/cocos-views';
 import { _decorator, Color, Graphics, Layout, view, type Node } from 'cc';
 import type { AssetCacheContract, ViewSessionHandle } from '@forge/contracts';
@@ -85,7 +85,8 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
                 'SHOP_CARD_BINDING_MISSING',
                 `Missing ShopGoodsCard or btnAction on ${this.resolveTemplate(item.cardStyle).name}`,
             );
-            card.btnAction.node.name = `btn_goods_${item.id}`;
+            card.btnAction.node.name = 'btn_goods';
+            bindPreviewItem(cardNode, item.id, visualScope);
 
             if (card.sprIcon) this.bindSprite(card.sprIcon, () => resolveShopIconAsset(item.iconKey), assets);
 

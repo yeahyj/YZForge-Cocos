@@ -203,7 +203,7 @@ export async function projectAdvice(root, target) {
         'assets/boot/Project.ts',
         ...[...frameworkTests, ...frameworkHelpers].map((name) => 'tests/' + name),
     ]) {
-        const starter = file === 'assets/boot/Project.ts' && ['blank', 'puzzle'].includes(template);
+        const starter = file === 'assets/boot/Project.ts' && ['blank', 'puzzle', 'courier'].includes(template);
         const source = await readOptional(root, starter ? 'templates/base/' + file : file);
         if (!source) continue;
         const dest = await readOptional(target, file);

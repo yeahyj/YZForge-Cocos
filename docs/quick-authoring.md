@@ -26,7 +26,7 @@ npm run forge -- new gameplay lobby.puzzle --write
 npm run forge -- test LobbyPuzzleSession
 ```
 
-写入时保持本项目的 Creator 打开。生成器创建一个无引擎依赖的 `LobbyPuzzleSession` 和对应的 Node 测试。创建实例时传入 `player.startGame()` 返回的局作用域，或一个由调用方持有的子作用域。默认示例演示命令、撤销、重做和离场后忽略迟到结果。替换计分规则即可开始实现自己的逻辑。需要完整界面时，使用 `new page` 或 `new popup` 生成包含 Store、ViewModel、绑定、预制体和注册的切片。跨域只在共享契约中声明视图键和参数。
+写入时保持本项目的 Creator 打开。生成器创建一个无引擎依赖的 `LobbyPuzzleSession` 和对应的 Node 测试。创建实例时传入 `player.startGame()` 返回的局作用域，或一个由调用方持有的子作用域。生成的类继承 `CommandStore`。读取 `state()`、`canUndo()`、`canRedo()` 即可驱动界面。示例测试覆盖命令、撤销、重做和离场后忽略迟到结果。替换计分规则即可开始实现自己的逻辑。需要完整界面时，使用 `new page` 或 `new popup` 生成包含 Store、ViewModel、绑定、预制体和注册的切片。跨域只在共享契约中声明视图键和参数。
 
 ## 一次创建 Luban 表和分包输出
 

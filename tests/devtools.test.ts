@@ -52,6 +52,7 @@ function setup() {
         uiScope: () => ui.inspectScopes(),
         player: sessions.player,
         ui: () => ui.inspect(),
+        owners: () => ui.inspectViewOwners(),
         assets: () => assets.inspect(),
         resources: () => assets.inspectResources(),
         reactivity: inspectReactivity,
@@ -112,6 +113,7 @@ it('correlates input locks, session health, resources, scopes and graph edges wi
     assert.equal(state.player?.storage.pendingReceiptCount, 1);
     assert.equal(state.ui.input.focused, state.ui.popups[0].instanceId);
     assert.deepEqual(state.ui.input.locked, [state.ui.pages[0].instanceId]);
+    assert.equal(state.diagnostics.locks[0].by, state.ui.popups[0].instanceId);
     assert.equal(state.counts.tasks, 1);
     assert.equal(state.counts.subscriptions, 1);
     assert.equal(state.reactivity.edges.length, 1);
@@ -137,6 +139,112 @@ it('correlates input locks, session health, resources, scopes and graph edges wi
     owner.dispose();
     await open;
     assert.equal(monitor.matchesSignal('score', 'private-value'), false);
+});
+
+it('attributes prefab, preload and prepare leases during opening, pooling and cancellation', async (t) => {
+    const { owner, ui, assets, host, monitor } = setup();
+    t.after(() => owner.dispose());
+    const page = defineViewKey<void, void, 'page'>('ui.page', 'page');
+    const data = defineAssetKey('ui.data', 'pack', 'data', 'JsonAsset');
+    const config = defineAssetKey('ui.config', 'pack', 'config', 'JsonAsset');
+    let resume!: () => void;
+    ui.register({
+        key: page,
+        cachePolicy: 'keepOne',
+        prefab: defineAssetKey('ui.prefab', 'pack', 'page', 'Prefab'),
+        preloadAssets: [data],
+        async prepare(scope) {
+            await assets.acquire(config, scope);
+            await new Promise<void>((resolve) => {
+                resume = resolve;
+            });
+        },
+        createView: () => ({ node: host.createNode('page'), onMount() {} }),
+    });
+    const holdings = () =>
+        monitor
+            .snapshot()
+            .diagnostics.holdings.map((h) => [h.id, h.instance])
+            .sort();
+    for (const cancel of [false, true]) {
+        const request = owner.child('open');
+        const result = ui.navigate(page, undefined, { owner: request });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const pending = ui.inspect().pages[0];
+        assert.equal(pending.state, 'preparing');
+        const expected = ['ui.config', 'ui.data', 'ui.prefab'].map((id) => [id, pending.instanceId]);
+        assert.deepEqual(holdings(), expected);
+        if (cancel) request.dispose();
+        resume();
+        assert.equal((await result).status, cancel ? 'cancelled' : 'ready');
+        if (!cancel) {
+            assert.deepEqual(holdings(), expected);
+            await ui.closeView(page);
+            assert.deepEqual(holdings(), [['ui.prefab', undefined]]);
+        }
+    }
+    assert.deepEqual(holdings(), []);
+    assert.deepEqual(ui.inspectViewOwners(), []);
+});
+
+it('attributes nested leases, marks sustained growth and redacts earlier timeline events', async (t) => {
+    const { owner, monitor, ui, assets, host, clock, switchPlayer } = setup();
+    t.after(() => owner.dispose());
+    const page = defineViewKey<void, void, 'page'>('ui.page', 'page');
+    const key = defineAssetKey('ui.card', 'pack', 'private-location', 'JsonAsset');
+    let loading: Promise<unknown> | undefined;
+    ui.register({
+        key: page,
+        createView: () => ({
+            node: host.createNode('root'),
+            onMount(session) {
+                loading = assets.acquire(key, session.scope.child('private-holder'));
+            },
+        }),
+    });
+    await ui.navigate(page, undefined, { owner });
+    assert.ok(loading);
+    await loading;
+    const first = monitor.snapshot();
+    assert.equal(first.diagnostics.holdings[0].view, page.id);
+    assert.equal(first.diagnostics.holdings[0].instance, first.ui.pages[0].instanceId);
+    assert.equal(first.diagnostics.issues.length, 0);
+    for (let i = 0; i < 2; i++) {
+        clock.now += 1000;
+        owner.child('child');
+        monitor.snapshot();
+    }
+    const growth = monitor.snapshot().diagnostics;
+    assert.ok(growth.issues.some((issue) => issue.code === 'POSSIBLE_LEAK' && issue.subject === 'scopes'));
+    monitor.diagnostics.input({ view: page.id, control: 'btn_secret', item: 'secret' }, first.ui.pages[0].instanceId);
+    monitor.diagnostics.fault('error', 41);
+    await ui.closeView(page);
+    switchPlayer('secret');
+    const report = monitor.snapshot().diagnostics;
+    assert.equal(report.holdings.length, 0);
+    assert.ok(report.timeline.some((e) => e.kind === 'window.removed'));
+    assert.equal(report.faults[0].line, 41);
+    assert.ok(report.issues.some((i) => i.code === 'RUNTIME_ERROR'));
+    assert.doesNotMatch(JSON.stringify(report), /private-|secret/);
+});
+
+it('keeps short item keys consistent with recording and rechecks privacy on every export', (t) => {
+    const { owner, monitor, switchPlayer } = setup();
+    t.after(() => owner.dispose());
+    for (const item of ['1001', '1002', '1234567', 'token', 'invalid key'])
+        monitor.diagnostics.input({ view: 'ui.shop', control: 'btn_goods', item }, 2);
+    const items = () =>
+        monitor
+            .snapshot()
+            .diagnostics.timeline.filter((e) => e.kind === 'click')
+            .map((e) => e.item);
+    const before = items();
+    assert.deepEqual(before.slice(0, 2), ['1001', '1002']);
+    for (const id of before.slice(2)) assert.match(id!, /^#\d+$/);
+    switchPlayer('1001');
+    const after = items();
+    assert.match(after[0]!, /^#\d+$/);
+    assert.equal(after[1], '1002');
 });
 
 it('matches real views without exposing redacted names or treating aliases as replay identifiers', async (t) => {
@@ -325,6 +433,7 @@ it('queries the live project over the fixed read-only bridge and never reads a l
             __FORGE_DEVTOOLS__: {
                 snapshot: () => monitor.snapshot(),
                 controlName: (name: string) => monitor.controlName(name),
+                controls: () => ({ describe: (node: { name: string }) => ({ view: 'demo', control: node.name }) }),
             },
         });
     };
@@ -333,8 +442,8 @@ it('queries the live project over the fixed read-only bridge and never reads a l
         assert.deepEqual(report.diagnostics, []);
         const summary: Record<string, unknown> = report.summary;
         assert.equal(summary.connection, 'devtools');
-        assert.deepEqual(summary.buttons, [{ name: 'btn_ok' }]);
-        assert.deepEqual(summary.labels, [{ name: 'lbl_name' }]);
+        assert.deepEqual(summary.buttons, [{ name: 'btn_ok', view: 'demo', control: 'btn_ok' }]);
+        assert.deepEqual(summary.labels, [{ name: 'lbl_name', view: 'demo', control: 'lbl_name' }]);
         clock.now = 3000;
         assert.equal((await inspectPreview(root)).app.uptimeMs, 3000);
         await assert.rejects(inspectPreview(root, { url: 'http://localhost:9999/' }), /different preview URL/);
@@ -342,6 +451,29 @@ it('queries the live project over the fixed read-only bridge and never reads a l
         failed = true;
         await assert.rejects(inspectPreview(root), /no readable snapshot/);
     });
+});
+
+it('reads an exported diagnostic locally, omitting messages, probe values and replay contents', async (t) => {
+    const { owner, monitor } = setup();
+    t.after(() => owner.dispose());
+    const root = await mkdtemp(join(tmpdir(), 'forge-report-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await writeFile(join(root, 'forge.config.json'), '{}');
+    monitor.diagnostics.fault('error', 83);
+    const snapshot = monitor.snapshot();
+    const replay = { version: 1, steps: [{ label: { name: 'lbl_score', text: 'private-assertion' } }] };
+    const report = { schema: 'forge/diagnostic/v1', snapshot, replay, extra: 'private-note' };
+    await writeFile(join(root, 'report.json'), JSON.stringify(report));
+    const result = await runForgeCli(['inspect', '--file', 'report.json'], root);
+    assert.deepEqual(result.diagnostics, []);
+    const data = result.summary as any;
+    assert.equal(data.connection, 'file');
+    assert.equal(data.recordedSteps, 1);
+    assert.equal(data.diagnostics.faults[0].line, 83);
+    assert.equal(data.diagnostics.issues[0].code, 'RUNTIME_ERROR');
+    assert.doesNotMatch(JSON.stringify(data), /private-|message/);
+    await assert.rejects(inspectPreview(root, { file: 'report.json', url: 'http://localhost' }), /either/);
+    await assert.rejects(inspectPreview(root, { file: 'forge.config.json' }), /Expected a Forge/);
 });
 
 it('opens the built-in preview panel and remembers the standalone setting on browser reload', async () => {

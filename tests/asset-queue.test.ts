@@ -7,6 +7,36 @@ import { AssetCache } from '@forge/runtime';
 const key = (id: string) => defineAssetKey(id, 'pack', id, 'JsonAsset');
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const timeout = { code: 'FORGE_ASSET_LOAD_TIMEOUT' };
+
+it('releases a chain of 4096 dependent assets in parent-first order without growing the stack', async () => {
+    const owner = new Scope();
+    const released: number[] = [];
+    const cache = owner.own(
+        new AssetCache(
+            {
+                dependencies(asset) {
+                    const i = Number(asset.id.slice(1));
+                    return i ? [key('k' + (i - 1))] : [];
+                },
+                async load<K extends AssetKind>() {
+                    return { asset: {} as AssetTypeMap[K] };
+                },
+                release(asset) {
+                    released.push(Number(asset.id.slice(1)));
+                },
+            },
+            { maxLruBytes: 0 },
+        ),
+    );
+    (await cache.acquire(key('k4095'), owner)).release();
+    assert.deepEqual(
+        released,
+        Array.from({ length: 4096 }, (_, i) => 4095 - i),
+    );
+    assert.equal(cache.inspect().activeLeaseCount, 0);
+    assert.equal(cache.inspect().residentCount, 0);
+    owner.dispose();
+});
 function gate() {
     let finish!: () => void;
     const waiting = new Promise<void>((resolve) => {

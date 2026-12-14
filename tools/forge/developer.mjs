@@ -327,6 +327,11 @@ export async function runDeveloperCommand(root, project, command, extra, flags) 
         else if (command === 'inspect') {
             const { inspectPreview } = await import('./inspect.mjs');
             summary = await inspectPreview(root, flags);
+        } else if (command === 'fuzz') {
+            const { fuzzPreview } = await import('./preview-fuzz.mjs');
+            summary = await fuzzPreview(root, project, flags);
+            if (summary.failed)
+                diagnostics.push(createDiagnostic('FORGE_FUZZ_FAILED', summary.failed, { hint: summary.reproduce }));
         } else if (command === 'replay') {
             const { runPreview } = await import('./preview-replay.mjs');
             summary = await runPreview(root, extra[0], flags);
@@ -358,11 +363,9 @@ export async function runDeveloperCommand(root, project, command, extra, flags) 
                     : await diagnose(root, diagnostics, () => doctor(root, project, flags, diagnostics));
         } else {
             const index = await buildAnalysis(root, project, diagnostics);
-            if (command === 'plan') {
-                const { tableOutputs, locateWorkbook } = await import('./project-context.mjs');
-                const outputs = /\.json$/i.test(extra[0]) ? await tableOutputs(root, project.luban) : undefined;
-                summary = index.select(extra[0], command, outputs);
-                await locateWorkbook(root, project.luban, summary, index, outputs);
+            if (['plan', 'impact', 'test'].includes(command)) {
+                const { selectTarget } = await import('./project-context.mjs');
+                summary = await selectTarget(root, project.luban, index, extra[0], command);
             } else summary = index.select(extra[0], command);
             if (command === 'test' && !diagnostics.some((d) => d.severity === 'error')) {
                 summary.dryRun = !!flags['dry-run'];

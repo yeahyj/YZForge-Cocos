@@ -21,6 +21,10 @@ Use the current project's `summary.commands.newPopup` to preview a new slice. Fo
 
 Preview deterministic text repairs with `npm run forge -- fix` and review any skipped edits. Run `npm run generate` followed by `npm run verify`. With Creator browser preview enabled, `npm run devtools` records clicks. Choose an existing recording from `summary.scenarios` in `context` and run `npm run forge -- replay <path>`.
 
+For Luban changes, pass the workbook path to `plan`, `impact` or `test`. Check `directViews`, `relatedViews` and `typeOnlyViews` before changing business code. The workbook test includes all known projections.
+
+For a browser report exported with F8, run `npm run forge -- inspect --file <path>` offline. Check `recordedSteps` before replaying it in an isolated preview. Use a view ID and control name for repeated buttons. For recycled rows, register a stable non-player item key with `bindPreviewItem` on each binding. Review `summary.commands.fuzz` before running seeded scenarios. See [DevTools](../../../docs/devtools.md).
+
 ## 2. Forge & Luban CLI Commands (`npm run forge -- <cmd>`)
 
 | Task                                                                                         | Command                                                                                                   |

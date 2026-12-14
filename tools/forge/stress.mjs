@@ -312,6 +312,8 @@ async function exercise(rounds) {
         assert.equal(sample.diskKeys, 4, 'Expected one dual-slot key per player');
         observe(growth, sample, round);
         if (round % Math.ceil(rounds / 64) === 0 || round === rounds) {
+            // node --expose-gc 可单独测量回收后的留存，且不与自然回收的计时基线混用。
+            if (typeof globalThis.gc === 'function') globalThis.gc();
             const { heapUsed, rss } = process.memoryUsage();
             observe(memory, { heapUsed, rss }, round);
             parentPort.postMessage({ checkpoint: round });
@@ -345,6 +347,7 @@ async function exercise(rounds) {
             warmups,
             counts,
             growth,
+            collection: typeof globalThis.gc === 'function' ? 'forced' : 'natural',
             memory,
             timing: { elapsedMs, meanMs: elapsedMs / rounds },
         };
@@ -408,7 +411,7 @@ export function evaluateStress(report, baseline = undefined, limits = thresholds
     if (current > limits.heapBytes)
         diagnostics.push({ metric: 'memory.heapUsed.net', current, limit: limits.heapBytes });
     if (baseline !== undefined) {
-        for (const key of ['schema', 'node', 'platform', 'arch', 'rows', 'rounds', 'warmups']) {
+        for (const key of ['schema', 'node', 'platform', 'arch', 'rows', 'rounds', 'warmups', 'collection']) {
             assert.equal(baseline?.[key], report[key], 'Incompatible baseline ' + key);
         }
         assert.equal(baseline.ok, true, 'Expected a passing stress baseline');

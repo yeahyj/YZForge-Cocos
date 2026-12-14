@@ -130,9 +130,11 @@ await withPreview(
             evaluate(`(() => {
         const scene = cc.director.getScene(), canvas = document.querySelector('#GameCanvas');
         const camera = scene.getComponentInChildren(cc.Canvas).cameraComponent, bounds = canvas.getBoundingClientRect();
+        const lookup=globalThis.__FORGE_DEVTOOLS__.controls();
         const buttons = Object.fromEntries(scene.getComponentsInChildren(cc.Button).filter(b=>b.node.activeInHierarchy && b.interactable).map(b=>{
             const p=camera.worldToScreen(b.node.worldPosition);
-            return [b.node.name, {x: bounds.left+p.x/canvas.width*bounds.width, y: bounds.bottom-p.y/canvas.height*bounds.height}];
+            const item=lookup.describe(b.node)?.item;
+            return [item===undefined?b.node.name:b.node.name+'_'+item, {x: bounds.left+p.x/canvas.width*bounds.width, y: bounds.bottom-p.y/canvas.height*bounds.height}];
         }));
         const nodes = [scene], popups = [], blockers = [];
         for(let i=0;i<nodes.length;i++) {

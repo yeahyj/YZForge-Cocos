@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { localUrl, until, withPreview } from './preview-client.mjs';
 
 // 唯一允许的页面查询。与回放隔离，不读取标签文本、输入框、账户或存档。
@@ -15,17 +15,20 @@ function observe() {
     const canvas = document.querySelector('#GameCanvas');
     const camera = scene.getComponentInChildren(cc.Canvas)?.cameraComponent;
     const rect = canvas?.getBoundingClientRect();
-    const control = (node) => globalThis.__FORGE_DEVTOOLS__.controlName(node.name);
+    const lookup = globalThis.__FORGE_DEVTOOLS__.controls();
     const buttons = scene
         .getComponentsInChildren(cc.Button)
         .filter((button) => button.enabledInHierarchy && button.interactable)
+        .filter((button) => lookup.describe(button.node))
         .slice(0, 256)
         .map((button) => {
-            const name = control(button.node);
-            if (!camera || !canvas?.width || !canvas.height) return { name };
+            const address = lookup.describe(button.node);
+            const name = address.control;
+            if (!camera || !canvas?.width || !canvas.height) return { name, ...address };
             const point = camera.worldToScreen(button.node.worldPosition);
             return {
                 name,
+                ...address,
                 x: Math.round(rect.left + (point.x / canvas.width) * rect.width),
                 y: Math.round(rect.bottom - (point.y / canvas.height) * rect.height),
             };
@@ -33,8 +36,10 @@ function observe() {
     const labels = scene
         .getComponentsInChildren(cc.Label)
         .filter((label) => label.enabledInHierarchy)
+        .map((label) => lookup.describe(label.node))
+        .filter(Boolean)
         .slice(0, 256)
-        .map((label) => ({ name: control(label.node) }));
+        .map((address) => ({ name: address.control, ...address }));
     return { ...model, buttons, labels };
 }
 
@@ -125,8 +130,77 @@ async function activeSnapshot(root, url) {
     });
 }
 
-/** 读取已打开的面板会话。没有面板时保留原有本机 Creator 预览检查，并标明使用了全新环境。 */
+// Only project structural fields. Never echo arbitrary notes, messages, assertions or other content from a report.
+async function inspectFile(file) {
+    const info = await stat(file);
+    if (!info.isFile() || info.size > 8 * 1024 * 1024) throw Error('Select a diagnostic JSON file up to 8 MiB.');
+    let report;
+    try {
+        report = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+    } catch {
+        throw Error('Cannot read diagnostic JSON.');
+    }
+    const bundle = report?.schema === 'forge/diagnostic/v1';
+    const state = bundle ? report.snapshot : report;
+    const d = state?.diagnostics;
+    if (
+        state?.schema !== 'forge/inspect/v1' ||
+        !state.counts ||
+        !state.frame ||
+        ![d?.timeline, d?.issues, d?.locks, d?.holdings, d?.faults].every(Array.isArray)
+    )
+        throw Error('Expected a Forge diagnostic or snapshot with a timeline.');
+    const number = (v) => (Number.isFinite(v) && v >= 0 ? v : undefined);
+    const id = (v) =>
+        typeof v === 'string' &&
+        /^(?:#\d+|[\w.-]{1,96}|[a-z][a-z0-9-]{0,46}\/[a-z][a-z0-9-]{0,46})$/.test(v) &&
+        !/\d{7}|password|token|secret|credential/i.test(v)
+            ? v
+            : undefined;
+    const project = (obj, fields, read = number) =>
+        Object.fromEntries(
+            fields.split(' ').flatMap((k) => {
+                const v = read(obj?.[k]);
+                return v === undefined ? [] : [[k, v]];
+            }),
+        );
+    const event = (e) => ({
+        ...project(e, 'atMs instance durationMs line'),
+        ...project(e, 'kind key control item', id),
+    });
+    let recordedSteps = 0;
+    if (bundle && report.replay) {
+        const { validateScenario } = await import('./preview-replay.mjs');
+        recordedSteps = validateScenario(report).length;
+    }
+    return {
+        schema: state.schema,
+        connection: 'file',
+        recordedSteps,
+        frame: project(state.frame, 'frames p50Ms p95Ms p99Ms maxMs'),
+        counts: project(
+            state.counts,
+            'scopes cleanups tasks windows locked pools leases loads residentBytes effects computed subscriptions',
+        ),
+        diagnostics: {
+            issues: d.issues.slice(0, 32).map((i) => project(i, 'code subject', id)),
+            locks: d.locks.slice(0, 256).map((l) => ({ ...project(l, 'instance by'), reason: id(l?.reason) })),
+            holdings: d.holdings
+                .slice(0, 256)
+                .map((o) => ({ ...project(o, 'scope instance leases'), ...project(o, 'id view', id) })),
+            faults: d.faults.slice(-32).map(event),
+            timeline: d.timeline.slice(-200).map(event),
+            truncated: !!d.truncated || d.timeline.length > 200,
+        },
+    };
+}
+
+/** 文件模式离线读取。在线模式优先读取已打开的面板会话，否则创建隔离预览。 */
 export async function inspectPreview(root, flags = {}) {
+    if (flags.file !== undefined) {
+        if (flags.url !== undefined) throw Error('Choose either --file or --url.');
+        return inspectFile(resolve(root, flags.file));
+    }
     const url = flags.url === undefined ? undefined : localUrl(flags.url);
     const current = await activeSnapshot(root, url);
     if (current) return { ...current, connection: 'devtools' };

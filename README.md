@@ -1,6 +1,14 @@
 # YZForge-Cocos (Forge Next + Luban Starter Template)
 
-通用游戏框架基于 **Cocos Creator 3.8.8** 和 **Luban 5.1.0**。框架能力位于 `assets/forge/`，果园、商店、钱包及弹窗是可替换的接入示例。
+Forge **3.2** 基于 **Cocos Creator 3.8.8** 和 **Luban 5.1.0**。框架能力位于 `assets/forge/`，果园、商店、钱包及弹窗是可替换的接入示例。
+
+## 按当前任务上手
+
+| 目标               | 先掌握什么                                                                                                 | 可直接运行的命令                                       |
+| ------------------ | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| 做第一个页面       | 用 `Scope` 管生命周期，`Signal Store` 存状态，ViewModel 提供显示值，生成绑定连接预制体，`ViewKey` 打开窗口 | `npm run forge -- context`                             |
+| 做一局可撤销的玩法 | 从 `CommandStore` 和一条纯规则开始。需要寻路、流程或回放时按需导入套件                                     | `npm run forge -- new gameplay lobby.puzzle --dry-run` |
+| 查问题和验收       | 从 F8 导出的诊断包检查窗口、输入和资源。用固定种子复现测试，最后测量设备预算                               | `npm run test:fuzz -- --seed 42 --dry-run`             |
 
 ## 开发常用入口
 
@@ -14,15 +22,16 @@
 
 ## 创建新游戏
 
-在本仓库完成 `npm ci` 后执行以下三条命令之一。默认创建空白工程，三种模板使用独立的项目 UUID 和存档命名空间。
+在本仓库完成 `npm ci` 后选择一个起点。默认创建空白工程，每个新工程都有独立的项目 UUID 和存档命名空间。
 
 ```bash
 npm run forge -- create ../MyGame
 npm run forge -- create ../Lights --template puzzle
+npm run forge -- create ../TideMail --template courier
 npm run forge -- create ../Orchard --template orchard
 ```
 
-- [工程创建和升级](docs/projects.md) 介绍模板边界、框架测试和升级冲突处理。
+- [工程创建和升级](docs/projects.md) 介绍模板边界、框架测试和升级冲突处理。想看多关卡、撤销、资源限制与通关测试如何协作，可以从 [《潮汐邮航》的规则](templates/courier/assets/code/lobby/start/CourierStore.ts) 开始。
 - [AI 开发工具](docs/ai-tools.md) 可查符号、上下文、调用示例、修改计划和验证范围。
 - [会话与导航](docs/sessions.md)、[输入和时钟](docs/input-time.md)、[语言与主题](docs/localization.md) 介绍按需使用的运行时能力。
 - [存档故障与迁移](docs/resilience.md) 和 [性能验收](docs/performance.md) 给出故障测试、资源预算和测量方法。

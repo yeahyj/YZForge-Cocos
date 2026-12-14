@@ -395,6 +395,8 @@ export function createCocosNodeHost(): NodeHostAdapter<Node> {
     };
 }
 
+export { bindPreviewItem } from './preview-controls.ts';
+
 /** 创建监听 Creator 前后台事件的时钟，监听随 owner 自动移除。 */
 export function createCocosClockDriver(owner: ScopeContract, continuesInBackground = false): SystemClockDriver {
     const clock = new SystemClockDriver(continuesInBackground);

@@ -4,13 +4,14 @@
 
 在 Forge 源码目录执行 `npm ci` 后选择一种模板。单独的项目名指向源码仓库的同级目录，也可以传完整路径。已有目录会被拒绝。加 `--dry-run` 仅返回目标路径和模板名。
 
-| 命令                                                 | 启动内容                                               | 随附场景                     |
-| ---------------------------------------------------- | ------------------------------------------------------ | ---------------------------- |
-| `npm run forge -- create MyGame`                     | 空白首屏、说明弹窗、空的 Luban 注册表                  | `tests/scenarios/start.json` |
-| `npm run forge -- create Lights --template puzzle`   | 九宫格，用独立 Store 和 ViewModel 实现翻转、完成与重置 | `tests/scenarios/start.json` |
-| `npm run forge -- create Orchard --template orchard` | 现有果园、商店、钱包、分包和配置表                     | `tests/scenarios/shop.json`  |
+| 命令                                                  | 启动内容                                                 | 随附场景                     |
+| ----------------------------------------------------- | -------------------------------------------------------- | ---------------------------- |
+| `npm run forge -- create MyGame`                      | 空白首屏、说明弹窗、空的 Luban 注册表                    | `tests/scenarios/start.json` |
+| `npm run forge -- create Lights --template puzzle`    | 九宫格，用独立 Store 和 ViewModel 实现翻转、完成与重置   | `tests/scenarios/start.json` |
+| `npm run forge -- create TideMail --template courier` | 《潮汐邮航》，三段航程、限步收信、潮汐、礁石和跨航程撤销 | `tests/scenarios/start.json` |
+| `npm run forge -- create Orchard --template orchard`  | 现有果园、商店、钱包、分包和配置表                       | `tests/scenarios/shop.json`  |
 
-空白和益智工程把默认域设为 `lobby`，只安装 `code-lobby` 和 `res-lobby`。创建器保留指向 `assets/forge` 的框架别名，补齐模板的应用契约和 Luban 类型入口，同步生成 `import-map.json` 和 `tsconfig.json` 的映射。源工程新增的业务别名、业务测试及其辅助脚本留在原工程。
+空白、点灯和邮航工程把默认域设为 `lobby`，只安装 `code-lobby` 和 `res-lobby`。创建器保留指向 `assets/forge` 的框架别名，补齐模板的应用契约和 Luban 类型入口，同步生成 `import-map.json` 和 `tsconfig.json` 的映射。源工程新增的业务别名、业务测试及其辅助脚本留在原工程。
 
 创建器按清单复制源码与 Creator 生成的资源，重新生成绑定，在目标目录旁暂存完整工程，成功后改名。新工程保留预制体与脚本间的 UUID 引用，分配新的项目 UUID 和独立存档前缀。请勿把整个模板的 assets 再导入同一项目。
 
@@ -26,9 +27,11 @@ npm run forge -- explain
 npm run forge -- new popup lobby.help --empty --dry-run
 ```
 
-`verify` 包含全部项目测试。源码和生成的工程都可用 `npm run test:framework` 单独运行本地已有的框架测试。源码工程的 `tests/projects.test.ts` 还会检查三种模板的实际创建、分包、视图、存档隔离及定制源码对模板的影响。
+`verify` 包含全部项目测试。源码和生成的工程都可用 `npm run test:framework` 单独运行本地已有的框架测试。源码工程的 `tests/projects.test.ts` 还会检查四种模板的实际创建、分包、视图、存档隔离及定制源码对模板的影响。
 
-维护框架时，请在 [framework-tests.mjs](../tools/forge/framework-tests.mjs) 的 `frameworkTests` 登记新增的框架测试，在 `frameworkHelpers` 登记它们依赖的辅助脚本。路径相对于 `tests/`，例如 `helpers/memory-node-host.ts`。空白和益智模板按这两份清单复制测试及依赖。普通业务测试直接写入本项目的 `tests/`，由 `npm test` 和 `npm run verify` 执行。
+邮航模板沿用点灯的九格预制体，玩法独立。依次阅读 `CourierStore.ts`、`CourierViewModel.ts` 和 `LobbyStartPage.ts`。每程点击高亮水域，收齐两封信并驶入灯塔。点击船可撤销，途中重开需要确认。生成工程中的 `tests/courier.test.ts` 覆盖每一步的还原，`npm run forge -- replay tests/scenarios/start.json` 检查取消重开、撤销、24 步通关与重新开始。
+
+维护框架时，请在 [framework-tests.mjs](../tools/forge/framework-tests.mjs) 的 `frameworkTests` 登记新增的框架测试，在 `frameworkHelpers` 登记它们依赖的辅助脚本。路径相对于 `tests/`，例如 `helpers/memory-node-host.ts`。空白、点灯和邮航模板按这两份清单复制测试及依赖。普通业务测试直接写入本项目的 `tests/`，由 `npm test` 和 `npm run verify` 执行。
 
 从 `Bootstrap.scene` 启动浏览器预览后，执行 `npm run test:preview`、`npm run test:devtools` 和 `npm run test:input`。也可以通过 `FORGE_SMOKE_URL` 指定当前工程的本机预览地址。益智回放会依次点击左上、中心、下中，断言三步全亮，再重新开始。构建成品与编辑器预览分开验收。
 

@@ -152,7 +152,7 @@ test('a source table and its projections plan every consumer and verification st
                 (await f.read(popup)).replace('tests: [', 'tables: { value:[' + key + ', Object] }, tests: ['),
         );
     }
-    for (const target of outputs) {
+    for (const target of [...outputs, 'config-tables/stock.xlsx']) {
         const plan = await f.inspect('plan', target);
         assert.deepEqual(plan.author, ['config-tables/stock.xlsx']);
         assert.deepEqual(plan.table.outputs, outputs);
@@ -162,9 +162,20 @@ test('a source table and its projections plan every consumer and verification st
         for (const output of outputs) {
             assert.ok(plan.affected.includes(output));
             assert.ok(plan.generated.includes(output));
-            assert.ok(plan.verify.includes('npm run forge -- test ' + output));
         }
+        assert.deepEqual(plan.directViews, [target === projection ? 'town.prices' : 'town.stock']);
+        assert.deepEqual(plan.relatedViews, [target === projection ? 'town.stock' : 'town.prices']);
+        assert.deepEqual(
+            plan.verify.filter((c: string) => c.startsWith('npm run forge -- test ')),
+            ['npm run forge -- test config-tables/stock.xlsx'],
+        );
         assert.deepEqual(plan.steps, ['npm run forge -- table', ...plan.verify]);
+        assert.ok(!plan.generated.includes('config-tables/stock.xlsx'));
+        for (const other of [await f.inspect('impact', target), await f.inspect('test', target, '--dry-run')]) {
+            assert.deepEqual(other.views, plan.views);
+            assert.deepEqual(other.tests, plan.tests);
+            assert.equal(other.table.workbook, plan.author[0]);
+        }
     }
 });
 

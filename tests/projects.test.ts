@@ -43,7 +43,7 @@ test('each template has a unique identity, valid registrations, isolated tools a
     t.after(() => rm(parent, { recursive: true, force: true }));
     const ids = new Set<string>(),
         prefixes = new Set<string>();
-    for (const template of ['blank', 'puzzle', 'orchard']) {
+    for (const template of ['blank', 'puzzle', 'courier', 'orchard']) {
         const orchard = template === 'orchard',
             root = join(parent, template);
         const report = await runForgeCli(['create', root, '--template', template]);
@@ -83,6 +83,7 @@ test('each template has a unique identity, valid registrations, isolated tools a
         for (const path of ['AGENTS.md', '.agents/skills/forge-authoring/SKILL.md']) {
             const guide = await read(path);
             assert(guide.includes('plan ' + cfg.preview.home));
+            assert(guide.includes('fuzz --seed 42 --rounds 8 --dry-run'));
             assert(guide.includes('replay tests/scenarios/' + (orchard ? 'shop' : 'start') + '.json'));
             assert(guide.includes('code-lobby'));
             if (orchard) assert(guide.includes('code-battle'));
@@ -110,6 +111,12 @@ test('each template has a unique identity, valid registrations, isolated tools a
             const table = await runForgeCli(['plan', '@code/shared/contracts/cfg/schema#TbCrops'], root);
             assert.deepEqual(table.diagnostics, []);
             assert.deepEqual((table.summary as any).author, plan.author);
+            assert.deepEqual((table.summary as any).views, ['battle.stage-page', 'lobby.home-page']);
+            assert.deepEqual((table.summary as any).typeOnlyViews, ['lobby.shop-popup']);
+            assert.deepEqual((table.summary as any).tests, plan.tests);
+            assert.ok(plan.tests.includes('tests/orchard-integration.test.ts'));
+            assert.deepEqual(plan.directViews, ['lobby.home-page']);
+            assert.deepEqual(plan.relatedViews, ['battle.stage-page']);
         }
         const ui = await auditGameBindings(root, cfg.gameBindings, undefined, cfg.layout);
         assert.deepEqual(ui.diagnostics, []);
@@ -120,8 +127,8 @@ test('each template has a unique identity, valid registrations, isolated tools a
         assert.ok('frameworkVersion' in version.summary && 'lockedVersion' in version.summary);
         assert.equal(version.summary.frameworkVersion, version.summary.lockedVersion);
     }
-    assert.equal(ids.size, 3);
-    assert.equal(prefixes.size, 3);
+    assert.equal(ids.size, 4);
+    assert.equal(prefixes.size, 4);
 });
 
 test('starter templates isolate custom business tests, helper imports, default domain and prefix aliases', async (t) => {

@@ -6,6 +6,7 @@
 2. 在 Creator 3.8.8 打开项目，等待资源和类型声明导入完成。从 `assets/boot/Bootstrap.scene` 启动。
 3. 执行 `npm run generate` 和 `npm run verify`。预览开启时可运行 `npm run test:preview`、`npm run test:devtools` 和 `npm run test:input`。
 4. 运行 `npm run --silent forge -- context` 查看本工程的分包、注册视图与回放文件，按 `summary.commands.newPopup` 预览新窗口。写入需要当前工程自己的 Creator MCP 连接。
+5. 在浏览器预览按 **F8**，点击“开始录制”，操作游戏后点击“停止录制”和“导出诊断包”。可用 `npm run forge -- inspect --file temp/forge-diagnostic.json` 离线检查保存到该处的文件。详见[调试与回放](docs/devtools.md)。
 
 查看 [项目协作规则](AGENTS.md) 和 [AI 工具](docs/ai-tools.md)。用 `npm run forge -- capabilities` 查看当前版本的公开接口和命令。调整分包或回放后用 `npm run forge -- fix` 预览文档更新。
 

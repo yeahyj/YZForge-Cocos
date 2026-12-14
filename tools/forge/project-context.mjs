@@ -31,49 +31,117 @@ export async function tableOutputs(root, config) {
         .map(([, item]) => toPosixPath(relative(root, resolve(root, item.path))));
 }
 
-export async function locateWorkbook(root, config, plan, index, outputs) {
-    if (!config?.conf || !plan.author?.includes('config-tables/')) return;
+async function readTables(root, config) {
     const { tableCommand } = await import('./table.mjs');
     const { ok, summary } = await tableCommand(root, config, {});
-    if (!ok) return;
+    if (ok) return summary;
+}
+
+// Resolve workbooks, generated projections and table symbols through the same relation for all three commands.
+export async function selectTarget(root, config, index, target, command) {
+    if (!config?.conf)
+        return index.select(target, command, /\.json$/i.test(target) ? await tableOutputs(root, config) : []);
+    const bookQuery = /\.xlsx$/i.test(target);
+    let summary = bookQuery ? await readTables(root, config) : undefined;
+    const books = [];
+    if (summary) {
+        const dir = resolve(root, summary.dataDir);
+        for (const entry of summary.tables) {
+            if (typeof entry.input !== 'string' || !/^[^,;#@]+\.xlsx$/i.test(entry.input) || isAbsolute(entry.input))
+                continue;
+            const path = resolve(dir, entry.input);
+            if (within(root, dir) && within(dir, path) && (await exists(root, path)))
+                books.push(toPosixPath(relative(root, path)));
+        }
+    }
+    const outputs = bookQuery || /\.json$/i.test(target) ? await tableOutputs(root, config) : undefined;
+    const plan = index.select(target, command, outputs ? [...outputs, ...books] : []);
+    if (
+        !plan.file ||
+        !(
+            bookQuery ||
+            plan.file.endsWith('.json') ||
+            (config.codeOut && resolve(root, plan.file) === resolve(root, config.codeOut, 'schema.ts'))
+        )
+    )
+        return plan;
+    summary ??= await readTables(root, config);
+    if (summary) await locateWorkbook(root, config, plan, index, outputs, command, summary);
+    return plan;
+}
+
+async function locateWorkbook(root, config, plan, index, outputs, command, summary) {
     const output = plan.file.endsWith('.json') ? basename(plan.file, '.json') : undefined;
     const projection = output && config.projections?.[output];
     const symbol = plan.definition?.name ?? plan.symbol;
+    const book = /\.xlsx$/i.test(plan.file);
     const matches = summary.tables.filter((entry) =>
-        output ? entry.output === (projection?.source ?? output) : symbol && entry.full_name === symbol,
+        book
+            ? typeof entry.input === 'string' &&
+              !relative(resolve(root, plan.file), resolve(root, summary.dataDir, entry.input))
+            : output
+              ? entry.output === (projection?.source ?? output)
+              : symbol && entry.full_name === symbol,
     );
-    if (matches.length !== 1) return;
+    if (!matches.length || (!book && matches.length !== 1)) return;
     const { input } = matches[0];
     if (typeof input !== 'string' || !/^[^,;#@]+\.xlsx$/i.test(input) || isAbsolute(input)) return;
     const directory = resolve(root, summary.dataDir);
     const path = resolve(directory, input);
     if (!within(root, directory) || !within(directory, path) || !(await exists(root, path))) return;
-    const sources = new Set(
-        summary.tables
-            .filter((entry) => typeof entry.input === 'string' && !relative(path, resolve(directory, entry.input)))
-            .map((entry) => entry.output)
-            .filter(Boolean),
+    const tables = summary.tables.filter(
+        (entry) => typeof entry.input === 'string' && !relative(path, resolve(directory, entry.input)),
     );
+    const sources = new Set(tables.map((entry) => entry.output).filter(Boolean));
     const projections = Object.entries(config.projections ?? {}).filter(([, rule]) => sources.has(rule.source));
     const names = new Set([...sources, ...projections.map(([name]) => name)]);
     // The graph covers explicitly declared tables. The manifest includes tables without a view yet.
     const known = new Set([...(outputs ?? (await tableOutputs(root, config))), ...index.modules.keys()]);
     const family = [...known].filter((file) => file.endsWith('.json') && names.has(basename(file, '.json'))).sort();
-    plan.table = { ...matches[0], ...(projection && { projection: output }), outputs: family };
-    plan.author = [toPosixPath(relative(root, path))];
+    const workbook = toPosixPath(relative(root, path));
+    plan.table = {
+        ...matches[0],
+        ...(projection && { projection: output }),
+        workbook,
+        sources: [...sources].sort(),
+        outputs: family,
+    };
+    // Keep schema dependencies for verification. Shared Tables references alone do not imply JSON consumption.
+    const schema = config.codeOut && toPosixPath(relative(root, resolve(root, config.codeOut, 'schema.ts')));
+    const types = tables
+        .filter((t) => index.modules.get(schema)?.exports.has(t.full_name))
+        .map((t) => index.select(schema + '#' + t.full_name, command));
+    const data = family.map((file) => (file === plan.file ? { ...plan } : index.select(file, command, family)));
+    const all = [...data, ...types, ...(book ? [{ ...plan }] : [])];
+    if (!all.length) all.push({ ...plan });
+    const union = (read, items = all) => [...new Set(items.flatMap(read))].sort();
+    const primary = data.filter(({ file }) => (output ? file === plan.file : sources.has(basename(file, '.json'))));
+    plan.views = union((item) => item.views, data);
+    plan.directViews = union((item) => item.views, primary);
+    plan.relatedViews = plan.views.filter((view) => !plan.directViews.includes(view));
+    plan.typeOnlyViews = union((item) => item.views, types).filter((view) => !plan.views.includes(view));
+    plan.tests = union((item) => item.tests);
+    plan.preview = union((item) => item.preview);
+    if (command === 'test') return;
+    if (command === 'impact') {
+        plan.affected = union((item) => item.affected);
+        if (book) plan.direct = family;
+        return;
+    }
+    plan.author = [workbook];
     plan.hint = 'Edit the source workbook and regenerate the Luban outputs.';
+    for (const key of ['review', 'generated', 'affected', 'registrations']) plan[key] = union((item) => item[key]);
     if (projections.length) plan.review = [...new Set([...plan.review, 'forge.config.json'])].sort();
-    const related = family.filter((file) => file !== plan.file).map((file) => index.select(file, 'plan', family));
-    if (!related.length) return;
-    const all = [plan, ...related];
-    const union = (read) => [...new Set(all.flatMap(read))].sort();
-    for (const key of ['views', 'tests', 'preview', 'review', 'generated', 'affected', 'registrations'])
-        plan[key] = union((item) => item[key]);
+    plan.generated = plan.generated.filter((file) => file !== workbook);
     plan.editor.prefabs = union((item) => item.editor.prefabs);
-    const checks = union((item) => item.verify.filter((command) => command.startsWith('npm run forge -- test ')));
+    const target = safeExample(workbook)
+        ? workbook
+        : /^[\p{L}\p{N}_. /-]+$/u.test(workbook)
+          ? JSON.stringify(workbook)
+          : undefined;
     plan.verify = [
         'npm run generate',
-        ...checks,
+        ...(plan.tests.length && target ? ['npm run forge -- test ' + target] : []),
         'npm run verify',
         ...(plan.preview.length ? ['npm run test:preview'] : []),
     ];
@@ -147,6 +215,11 @@ export async function projectFacts(root, project, declarations) {
         ...(safeExample(home) && declarations.get(home)?.entry && { plan: 'npm run forge -- plan ' + home }),
         ...(newPopup && { newPopup }),
         ...(example && { replay: 'npm run forge -- replay ' + example }),
+        ...(safeExample(home) &&
+            declarations.get(home)?.entry &&
+            safeExample(project.preview.openButton) && {
+                fuzz: 'npm run forge -- fuzz --seed 42 --rounds 8 --dry-run',
+            }),
         validate: 'npm run forge -- validate --changed',
         verify: ['npm run generate', 'npm run verify'],
     };

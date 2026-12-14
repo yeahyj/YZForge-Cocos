@@ -32,6 +32,9 @@ function projectBlock(facts) {
         ...(facts.commands.replay
             ? ['- 开启 Creator 浏览器预览后，运行 ' + inline(facts.commands.replay) + ' 回放现有场景。']
             : []),
+        ...(facts.commands.fuzz
+            ? ['- 用 ' + inline(facts.commands.fuzz) + ' 检查随机动作组合，去掉 `--dry-run` 后在独立预览中执行。']
+            : []),
         '- 修改分包或回放文件后，用 ' + inline('npm run forge -- fix') + ' 预览本节的更新。团队补充说明请写在标记外。',
     ];
     const body = lines.join('\n');

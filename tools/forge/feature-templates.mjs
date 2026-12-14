@@ -95,26 +95,15 @@ export function renderFeatureScripts(spec) {
         scripts.set(
             `${directory}/${store}.ts`,
             `
-            import type { ReadonlySignal, ScopeContract } from '@forge/contracts';
-            import { signal } from '@forge/core';
-            import { CommandHistory } from '@forge/kits/command';
+            import type { ScopeContract } from '@forge/contracts';
+            import { CommandStore } from '@forge/kits/command';
 
-            /** 一局独立的玩法状态。将实际操作扩展为自己的命令类型。 */
-            export class ${store} {
-                private readonly history=new CommandHistory<number, number>(0, (current, delta)=>current+delta);
-                private readonly current=signal(0);
-                /** 可直接用于 ViewModel 的只读状态。 */
-                readonly score:ReadonlySignal<number>=this.current;
-                /** 传入本局的作用域，结束后不再处理迟到的操作。 */
-                constructor(private readonly owner:ScopeContract) {
-                    owner.onDispose(()=>this.history.reset(0));
-                }
+            /** 一局独立的玩法状态。将分数和数字命令替换为自己的状态和动作。 */
+            export class ${store} extends CommandStore<number,number> {
+                readonly score=this.state;
+                constructor(owner:ScopeContract){ super(owner,0,(current,delta)=>current+delta); }
                 /** 在这里实现本局规则。 */
-                play(delta:number):void { this.owner.commit(()=>this.current.set(this.history.execute(delta))); }
-                /** 回退上一步操作。 */
-                undo():void { this.owner.commit(()=>this.current.set(this.history.undo())); }
-                /** 恢复已撤销的操作。 */
-                redo():void { this.owner.commit(()=>this.current.set(this.history.redo())); }
+                play(delta:number):void { this.execute(delta); }
             }
         `,
         );

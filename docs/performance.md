@@ -1,5 +1,9 @@
 # 资源预算与性能验收
 
+## 大状态回放基准
+
+`npm run bench -- --sample replay --save temp/replay-base.json` 使用 1000 个实体，每个动作只替换其中一个。测量记录 300 步、完整验证以及从第 240 步快照跳到第 299 步的中位耗时，附带序列化字节数和快照数。复测运行 `npm run bench -- --sample replay --baseline temp/replay-base.json`。请在同一台设备、同一 Node 版本上比较。默认框架基准和回放基准各自保留独立报告。
+
 ## 选择预算
 
 `createCocosApp` 在应用作用域内创建缓存和 `app.memory`。传入 `resources.tier` 可直接选择档位，也可以提供已获授权的 `resources.hardware` 给 `evaluateInitialHardwareTier` 推断。显式档位优先。没有设备数据时按 `medium` 启动，不主动读取设备标识。
@@ -84,13 +88,16 @@ npm run bench -- --baseline temp/bench-base.json --save temp/bench-current.json
 ```sh
 npm run test:device -- --preview gpu --output temp/preview-gpu.json
 npm run test:device -- --preview software --output temp/preview-software.json
+npm run test:device -- --preview software --size 960x540 --output temp/preview-software-540p.json
 npm run test:device -- --input temp/preview-gpu.json
 npm run test:device -- --preview gpu --baseline temp/preview-gpu.json --output temp/preview-next.json
 ```
 
 工具等待预览至少运行 60 帧、窗口可交互且资源加载结束，再在应用的真实资源缓存和作用域上采集 330 次绘制回调，每 110 次记录一个检查点。正常前台得到 329 个帧间隔。报告包含验收结果和可复用的原始 `report`，超出门槛仍会保存完整测量结果。使用 `--preview` 和 `--input` 时二选一。
 
-`gpu` 请求硬件加速，`software` 请求 SwiftShader。浏览器无法提供渲染器信息、检测到软硬件模式不符或结束时窗口和分辨率与开始时不同都会报错。报告记录平台和渲染模式，省略显卡型号。两种模式的基线分开保存。这里测量的是本机预览首屏，玩法负载和目标设备需要单独采集。
+`gpu` 请求硬件加速，`software` 请求 SwiftShader。浏览器无法提供渲染器信息、检测到软硬件模式不符或结束时窗口和分辨率与开始时不同都会报错。报告记录平台和渲染模式，省略显卡型号。这里测量的是本机预览首屏，玩法负载和目标设备需要单独采集。
+
+可用 `--size 宽x高` 在隔离的 Creator 预览里指定画布像素大小，每边最多 4096 像素。工具在调整后重新预热 60 帧并核对画布。省略参数时保留原预览设置。不同分辨率、渲染模式需要各自的性能基线。
 
 ## 真机采集与离线验收
 
@@ -136,11 +143,11 @@ const json = JSON.stringify(profile.report());
 将测试宿主导出的 `json` 保存到本地，然后运行验收命令。
 
 ```sh
-npm run test:device -- --input temp/device.json --output temp/acceptance.json
+npm run test:device -- --input temp/device.json --output temp/acceptance.json --max-p99-ms 33 --max-frame-ms 80
 npm run test:device -- --input temp/device.json --baseline temp/device-base.json --max-regression 10
 ```
 
 - 至少 3 个检查点，帧号严格递增，所有检查点的资源在途数为 0。末轮的作用域、清理函数、作用域在途任务和活跃租约数量不得高于首轮。`summary.growth` 记录净变化和增加次数，用于定位疑似泄漏。
-- 默认至少 300 个有效帧间隔。低档 p95 上限 40 ms，其他档位 24 ms。可通过 `--min-frames` 和 `--max-p95-ms` 指定项目阈值。`--max-peak-mib` 约束缓存估算峰值。`--max-process-growth-mib` 约束进程净增长，缺实测值时验收失败。
+- 默认至少 300 个有效帧间隔。低档 p95 上限 40 ms，其他档位 24 ms。可通过 `--min-frames` 和 `--max-p95-ms` 指定项目阈值。可选的 `--max-p99-ms` 和 `--max-frame-ms` 分别限制尾部帧间隔和最慢一帧，适合排查偶发卡顿。`--max-peak-mib` 约束缓存估算峰值。`--max-process-growth-mib` 约束进程净增长，缺实测值时验收失败。
 - `--baseline` 读取历史原始报告，检查平台、机型组、初始档位、场景与轮次匹配，比较 p95、p99、资源峰值及可选的进程采样峰值，默认允许增加 10%。`--output` 保存验收结果，原始报告应另存作为复测基线。输出不能指向输入或基线的同一文件，包括路径别名和硬链接。
 - 缺少输入、数据不完整或超限均返回非零退出码。Node 单测仅验证统计和判定逻辑。成功判定只覆盖输入报告及所设门槛，渠道发布前仍需在目标设备执行测试。

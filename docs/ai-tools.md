@@ -38,7 +38,17 @@ npm run forge -- plan simulation-clock.ts
 
 `plan` 的 `author` 给出应编辑的源文件，`review`、`affected` 和 `registrations` 分别列出直接复查点、传递影响和视图注册入口。`editor.required` 为真时，先核对 `editor.prefabs` 和编辑器连接。按 `steps` 核实前置条件，编辑后执行 `verify` 中的验证命令。
 
-对于表 JSON 或 schema 的表类，能从注册表唯一定位的单个 Excel 文件会出现在 `author`。`table.outputs` 汇总同一工作簿生成的已知源表与投影 JSON。计划会合并它们的视图、测试和注册入口，涉及投影时还会列出需要复查的 `forge.config.json`。无法唯一定位时，运行 `npm run forge -- table` 查看输入与输出的对应关系。
+表查询支持源工作簿、导出的 JSON、投影 JSON 和 schema 中的表类。用 `npm run forge -- table` 确认本项目已有工作簿，把路径交给 `plan`、`impact` 和 `test --dry-run`。三者共用同一组数据依赖，能唯一定位的源文件会出现在 `table.workbook`，修改计划的 `author` 指向该文件。
+
+| 字段            | 用途                                                           |
+| --------------- | -------------------------------------------------------------- |
+| `table.outputs` | 同一工作簿生成的已知源表和投影 JSON                            |
+| `directViews`   | 使用当前 JSON 的视图。查询整个工作簿或表类时，列出源表的使用方 |
+| `relatedViews`  | 该工作簿其他输出涉及的视图，和直接使用方合起来构成 `views`     |
+| `typeOnlyViews` | 只沿生成代码的依赖关系查到的视图，尚无直接使用该份数据的证据   |
+| `tests`         | 同时覆盖数据和生成类型的关联测试。执行工作簿的定向测试一次即可 |
+
+若投影受影响，另查 `forge.config.json` 的字段映射。用 `summary.commands.fuzz` 预览随机测试动作，先核实本项目声明的首屏、打开按钮和弹窗关闭按钮。浏览器里遇到问题时可直接读取 [F8 面板导出的诊断包](devtools.md)。
 
 一次查询最多返回 32 个符号、40 行引用或 12 行示例。用 `total` 和 `referenceCount` 判断是否需要缩小查询范围。符号以顶层导出为单位，类成员通过 `api` 查看。例如 `npm run forge -- api ViewBindings` 会列出构造器声明的公开属性 `owner`，`readonly: true` 表示它只读。普通构造参数和私有、受保护的字段不会单列成公开属性。
 

@@ -66,7 +66,7 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     /** 仍在准备阶段、可以被取消的打开请求。 */
     readonly preparing = new Map<
         number,
-        { entry: UIStackEntrySnapshot; scope: Scope; registration?: ViewRegistration<TNode> }
+        { entry: UIStackEntrySnapshot; scope: Scope; registration?: ViewRegistration<TNode>; shellScopeId?: number }
     >();
 
     /** 等待依次展示的弹窗队列。 */

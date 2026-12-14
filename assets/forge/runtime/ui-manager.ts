@@ -159,6 +159,37 @@ export class UIManager<TNode extends RuntimeNode = RuntimeNode> implements UIMan
         return this.windows.rootScope.inspect();
     }
 
+    /** 查询可定位控件的挂载根。节点只在本次查询期间使用。 */
+    inspectMounts() {
+        return this.windows.allActiveRecords().map((record) => ({
+            node: record.node,
+            instance: record.instanceId,
+            view: record.descriptor.key.id,
+            interactive: record.state === 'active' && !record.inputLocked,
+        }));
+    }
+
+    /** 窗口持有的作用域根。视觉和业务作用域是外壳的子级，闲置池没有活跃实例编号。 */
+    inspectViewOwners() {
+        const roots: { scope: number; view: string; instance?: number }[] = [];
+        for (const { scope, entry, shellScopeId } of this.windows.preparing.values()) {
+            roots.push({ scope: scope.id, view: entry.viewId, instance: entry.instanceId });
+            if (shellScopeId !== undefined)
+                roots.push({ scope: shellScopeId, view: entry.viewId, instance: entry.instanceId });
+        }
+        for (const record of this.windows.allActiveRecords()) {
+            const view = record.descriptor.key.id,
+                instance = record.instanceId;
+            roots.push(
+                { scope: record.requestScopeId, view, instance },
+                { scope: record.shellScope.id, view, instance },
+            );
+        }
+        for (const pooled of this.windows.idlePool.values())
+            roots.push({ scope: pooled.shellScope.id, view: pooled.viewId });
+        return roots;
+    }
+
     /** 结束管理器，清理活跃窗口、队列与缓存池。 */
     dispose(): void {
         return dispose(this.windows);

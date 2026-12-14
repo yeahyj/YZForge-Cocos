@@ -71,6 +71,7 @@ const empty = Object.freeze([]);
 /** 依赖随父资源共用同一个缓存。只有真正调用后端 load 的阶段占用队列名额。 */
 export class AssetDriver {
     private invoking?: string;
+    private releasing?: Dependencies[];
 
     constructor(
         private readonly backend: AssetBackendDriver,
@@ -177,6 +178,27 @@ export class AssetDriver {
         if (record.discardWhenIdle) {
             for (const child of group.records) child.discardWhenIdle = true;
         }
-        group.owner.dispose();
+        // 归还最后一份租约可能同步逐出下一层资源。每个驱动只在最外层排空依赖，
+        // 保证父资源先归还，并在某一路清理抛错后继续清理其余分支。
+        if (this.releasing) {
+            this.releasing.push(group);
+            return;
+        }
+        const pending = (this.releasing = [group]);
+        const failures: unknown[] = [];
+        try {
+            while (pending.length) {
+                try {
+                    pending.pop()!.owner.dispose();
+                } catch (error) {
+                    failures.push(error);
+                }
+            }
+        } finally {
+            this.releasing = undefined;
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length)
+            throw new ForgeError('FORGE_ASSET_RELEASE_FAILED', 'Dependency cleanup failed', { failures });
     }
 }

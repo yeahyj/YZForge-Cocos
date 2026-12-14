@@ -1,11 +1,12 @@
 import { PREVIEW } from 'cc/env';
 import type { ScopeSnapshot } from '../contracts';
 import type { PreviewMonitor } from './preview-snapshot';
+import type { ControlAddress } from './preview-controls';
 
 export type PanelSnapshot = ReturnType<PreviewMonitor['snapshot']>;
 export type PanelBaseline = { atMs: number; counts: Readonly<Record<string, number>> };
 export type PanelRow = [string, string | number, string, string];
-export type RecordedStep = { view: string } | { click: string };
+export type RecordedStep = { view: string } | { click: ControlAddress };
 
 /** 只把脱敏快照转成展示数据，不持有窗口或业务实例。 */
 export function createViews(steps: RecordedStep[], getBaseline: () => PanelBaseline | undefined) {
@@ -15,6 +16,8 @@ export function createViews(steps: RecordedStep[], getBaseline: () => PanelBasel
             (view): view is NonNullable<typeof view> => !!view,
         );
     const top = (s: PanelSnapshot) => views(s).find((w) => w.instanceId === s.ui.input.focused)?.viewId;
+    const ownerName = (h: PanelSnapshot['diagnostics']['holdings'][number]) =>
+        h.view + (h.instance ? ' #' + h.instance : ' · 闲置池');
     const bytes = (n: number) =>
         Math.abs(n) >= 1048576
             ? (n / 1048576).toFixed(1) + ' MiB'
@@ -97,6 +100,7 @@ export function createViews(steps: RecordedStep[], getBaseline: () => PanelBasel
                     s.ui.input.locked.length + ' 个窗口锁定  ·  ' + s.ui.queuedPopups + ' 个弹窗排队',
                 ),
                 row(baseline ? '固定基线' : '滚动基线', seconds + ' s', '下方为当前值及相对基线的变化'),
+                ...s.diagnostics.issues.map((i) => row(i.subject ?? '运行时', i.code, i.message, 'warn')),
                 ...Object.entries(roles).map(([key, title]) => {
                     const current = s.counts[key as keyof typeof s.counts],
                         d = current - source.counts[key];
@@ -154,6 +158,7 @@ export function createViews(steps: RecordedStep[], getBaseline: () => PanelBasel
             return rows;
         },
         资源(s) {
+            const owners = new Map(s.diagnostics.holdings.map((h) => [h.scope, ownerName(h)]));
             const a = s.assets,
                 r = s.resources;
             return [
@@ -181,7 +186,19 @@ export function createViews(steps: RecordedStep[], getBaseline: () => PanelBasel
                             item.bundle + ' / ' + item.type + '  ·  ' + item.elapsedMs.toFixed(1) + ' ms',
                             '租约 ' + item.activeLeases + '  ·  等待 ' + item.waiters,
                             item.owners
-                                .map((o) => '#' + o.id + ' (' + o.leases + ' 租约 / ' + o.waiters + ' 等待)')
+                                .map((o) => {
+                                    const holding = owners.get(o.id);
+                                    return (
+                                        (holding ? holding + ' · ' : '') +
+                                        '作用域 #' +
+                                        o.id +
+                                        ' (' +
+                                        o.leases +
+                                        ' 租约 / ' +
+                                        o.waiters +
+                                        ' 等待)'
+                                    );
+                                })
                                 .join('  '),
                             item.dependencies.length ? '依赖 → ' + item.dependencies.join(', ') : '',
                         ]
@@ -248,6 +265,40 @@ export function createViews(steps: RecordedStep[], getBaseline: () => PanelBasel
                         t.outcome === 'failed' ? 'warn' : '',
                     ),
                 ),
+        ],
+        时间线: (s) => [
+            row(
+                '生命周期',
+                s.diagnostics.timeline.length + ' 条',
+                s.diagnostics.truncated ? '仅显示最近事件' : '最新事件在前',
+            ),
+            ...s.diagnostics.timeline
+                .slice()
+                .reverse()
+                .map((e) =>
+                    row(
+                        e.kind + (e.instance ? ' #' + e.instance : ''),
+                        e.atMs + ' ms',
+                        [
+                            e.key,
+                            e.control,
+                            e.item,
+                            e.line ? '行 ' + e.line : '',
+                            e.durationMs === undefined ? '' : e.durationMs.toFixed(1) + ' ms',
+                        ]
+                            .filter(Boolean)
+                            .join(' · '),
+                        /error|failed|rejection/.test(e.kind) ? 'warn' : '',
+                    ),
+                ),
+        ],
+        诊断: (s) => [
+            row('待确认', s.diagnostics.issues.length + ' 项', '相同窗口组合的三个稳定采样点持续增长才会提示。'),
+            ...s.diagnostics.issues.map((i) => row(i.subject ?? '运行时', i.code, i.message, 'warn')),
+            ...s.diagnostics.locks.map((l) =>
+                row('窗口 #' + l.instance, '输入锁', l.by ? '由窗口 #' + l.by + ' 遮挡' : l.reason),
+            ),
+            ...s.diagnostics.holdings.map((h) => row(h.id, h.leases + ' 租约', ownerName(h) + ' · 作用域 #' + h.scope)),
         ],
         录制: () => JSON.stringify({ version: 1, steps }, null, 2),
         JSON: (s) => JSON.stringify(s, null, 2),

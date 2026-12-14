@@ -26,6 +26,7 @@ it('runs the framework workload in a bounded worker and compares structural and 
     assert.equal(code, 0);
     assert.equal(report.ok, true);
     assert.equal(report.schema, 'forge/stress/v1');
+    assert.equal(report.collection, 'natural');
     assert.equal(report.rounds, 4);
     assert.equal(report.rows, 100000);
     const { counts, growth } = report;
@@ -71,6 +72,10 @@ it('runs the framework workload in a bounded worker and compares structural and 
     const budget = evaluateStress(heap, undefined, { regression: 25, noiseMs: 0.05, heapBytes: 1024 });
     assert.deepEqual(budget.diagnostics, [{ metric: 'memory.heapUsed.net', current: 1025, limit: 1024 }]);
     assert.throws(() => evaluateStress(report, { ...report, rounds: 3 }), /Incompatible baseline rounds/);
+    assert.throws(
+        () => evaluateStress(report, { ...report, collection: 'forced' }),
+        /Incompatible baseline collection/,
+    );
     assert.throws(() => evaluateStress(report, { ...report, ok: false }), /passing stress baseline/);
     assert.throws(() => evaluateStress(report, { ...report, timing: {} }), /Invalid baseline/);
 });

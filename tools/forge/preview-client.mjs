@@ -138,10 +138,7 @@ export async function withPreview(
                 throw Error(value.exceptionDetails.exception?.description ?? value.exceptionDetails.text);
             return value.result.value;
         };
-        const evaluate = async (expression) => {
-            if (unexpected.length) throw Error('Unexpected preview error: ' + unexpected.slice(0, 4).join('\n'));
-            return readPreview(expression);
-        };
+        const evaluate = strictEvaluator(readPreview, unexpected);
         const watchErrors = async () => {
             await send('Runtime.enable');
             // Creator 的控制台有时只转发 PromiseRejectionEvent，保留原始异常和脚本位置。
@@ -172,4 +169,17 @@ export async function withPreview(
         if (dirname(await realpath(profile)) === base && basename(profile).startsWith('forge-preview-'))
             await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
+}
+
+// An awaited browser operation can span hundreds of frames. Check both sides of that interval.
+export function strictEvaluator(read, errors) {
+    const check = () => {
+        if (errors.length) throw Error('Unexpected preview error: ' + errors.slice(0, 4).join('\n'));
+    };
+    return async (expression) => {
+        check();
+        const result = await read(expression);
+        check();
+        return result;
+    };
 }

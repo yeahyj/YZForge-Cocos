@@ -11,6 +11,7 @@ import type {
 import type { ReactiveSnapshot, TransactionalPersistStore } from '@forge/core';
 import type { ResourceSnapshot } from './asset-inspection';
 import { observePlayerLogins, type PlayerSession } from './player-session.ts';
+import { createPreviewDiagnostics, type ViewOwner } from './preview-diagnostics.ts';
 
 interface PreviewSource {
     readonly now: () => number;
@@ -18,6 +19,7 @@ interface PreviewSource {
     readonly uiScope: () => ScopeSnapshot;
     readonly player: ReadonlySignal<Pick<PlayerSession, 'playerId' | 'slot' | 'scope' | 'storage'> | null>;
     readonly ui: () => UIStackSnapshot;
+    readonly owners: () => readonly ViewOwner[];
     readonly assets: () => AssetCacheStats;
     readonly resources: () => readonly ResourceSnapshot[];
     readonly storage: Pick<TransactionalPersistStore, 'inspect'>;
@@ -125,6 +127,10 @@ class PrivateNames {
         return false;
     }
 
+    safeId(id: string): boolean {
+        return /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}$/.test(id) && !this.hidden(id);
+    }
+
     clear() {
         this.hashes.clear();
     }
@@ -132,14 +138,20 @@ class PrivateNames {
 
 function identifiers(privateNames: PrivateNames) {
     const aliases = new Map<string, string>();
-    const format = (id: string, resource: boolean) => {
-        const shortKey = /^[a-zA-Z_][a-zA-Z0-9_.-]{0,95}$/.test(id);
-        const qualifiedKey = resource && id.length <= 96 && /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/.test(id);
-        if ((shortKey || qualifiedKey) && !privateNames.hidden(id)) return id;
+    const alias = (id: string) => {
         if (!aliases.has(id)) aliases.set(id, '#' + (aliases.size + 1));
         return aliases.get(id)!;
     };
-    return { name: (id: string) => format(id, false), asset: (id: string) => format(id, true) };
+    const format = (id: string, resource: boolean) => {
+        const shortKey = /^[a-zA-Z_][a-zA-Z0-9_.-]{0,95}$/.test(id);
+        const qualifiedKey = resource && id.length <= 96 && /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/.test(id);
+        return (shortKey || qualifiedKey) && !privateNames.hidden(id) ? id : alias(id);
+    };
+    return {
+        name: (id: string) => format(id, false),
+        asset: (id: string) => format(id, true),
+        item: (id: string) => (privateNames.safeId(id) ? id : alias(id)),
+    };
 }
 
 function timings(records: readonly RuntimeTiming[] | undefined, name: (key: string) => string) {
@@ -278,9 +290,11 @@ class PreviewMonitor {
     private readonly probes = new Map<string, () => unknown>();
     private readonly privateNames = new PrivateNames();
     private readonly offPlayer: () => void;
+    readonly diagnostics: ReturnType<typeof createPreviewDiagnostics>;
 
     constructor(private readonly source: PreviewSource) {
         this.startedAt = source.now();
+        this.diagnostics = createPreviewDiagnostics(source.now, this.startedAt);
         this.offPlayer = observePlayerLogins(source.player, (player) => {
             this.privateNames.add(player.playerId);
             if (player.slot !== 'default') this.privateNames.add(player.slot);
@@ -298,6 +312,11 @@ class PreviewMonitor {
     /** 控件名也遵循和技术标识相同的脱敏规则。 */
     controlName(name: string): string | null {
         return /^(btn|lbl|txt)_[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(name) && !this.privateNames.hidden(name) ? name : null;
+    }
+
+    /** 录制、导出和运行中的诊断共用同一份技术标识脱敏规则。 */
+    safeId(id: string): boolean {
+        return this.privateNames.safeId(id);
     }
 
     /** 时钟重置或挂起后，下次绘制只建立新起点。 */
@@ -378,9 +397,12 @@ class PreviewMonitor {
         const atMs = Math.max(0, Math.round(data.now() - this.startedAt));
         const totals = { scopes: 0, cleanups: 0 };
         const scopes = [scopeInfo(data.appScope(), totals), scopeInfo(data.uiScope(), totals)];
-        const ui = windowInfo(data.ui(), ids.name);
-        const assets = cacheInfo(data.assets(), ids.asset);
-        const resources = resourceInfo(data.resources(), ids);
+        const stack = data.ui(),
+            stats = data.assets(),
+            records = data.resources();
+        const ui = windowInfo(stack, ids.name);
+        const assets = cacheInfo(stats, ids.asset);
+        const resources = resourceInfo(records, ids);
         const { effects, computed, subscriptions, edges, truncated } = data.reactivity();
         const reactivity = {
             effects,
@@ -426,6 +448,10 @@ class PreviewMonitor {
             frame: this.frameStats(),
             counts,
             growth: this.growth(atMs, counts),
+            diagnostics: this.diagnostics.report(stack, scopes, records, data.owners(), counts, ids, [
+                ...(stack.timings ?? []),
+                ...(stats.timings ?? []),
+            ]),
             ui,
             assets,
             resources,
@@ -439,6 +465,7 @@ class PreviewMonitor {
     /** 释放所有业务回调和汇总历史。 */
     dispose(): void {
         this.offPlayer();
+        this.diagnostics.clear();
         this.privateNames.clear();
         this.history.length = 0;
         this.probes.clear();

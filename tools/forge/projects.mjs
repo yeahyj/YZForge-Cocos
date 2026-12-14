@@ -185,7 +185,8 @@ async function configure(root, stage, template, game) {
 
 async function create(root, path, flags) {
     const template = flags.template ?? 'blank';
-    if (!['blank', 'orchard', 'puzzle'].includes(template)) throw Error('Unknown project template ' + template);
+    if (!['blank', 'orchard', 'puzzle', 'courier'].includes(template))
+        throw Error('Unknown project template ' + template);
     if (!(await exists(join(root, 'templates/base')))) throw Error('Run create from the Forge source distribution');
     const target = await destination(root, path);
     const orchard = template === 'orchard';
@@ -210,6 +211,16 @@ async function create(root, path, flags) {
         for (const file of files) await copyTree(join(root, file), join(stage, file), orchard, file);
         if (!orchard) {
             await copyTree(join(root, 'templates/base'), stage, false);
+            // 两个独立示例共用已由 Creator 制作的九格预制体与根脚本标识。
+            if (template === 'courier') {
+                for (const path of [
+                    'assets/res/lobby/prefabs/LobbyStartPage.prefab',
+                    'assets/res/lobby/prefabs/LobbyStartPage.prefab.meta',
+                    'assets/code/lobby/start/LobbyStartPage.ts.meta',
+                ]) {
+                    await copyTree(join(root, 'templates/puzzle', path), join(stage, path), false);
+                }
+            }
             await copyTree(join(root, 'templates', template), stage, false);
         }
         await copyFile(join(root, 'templates/README.md'), join(stage, 'README.md'));

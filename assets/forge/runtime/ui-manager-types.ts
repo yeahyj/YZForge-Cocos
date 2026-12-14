@@ -26,6 +26,8 @@ export interface ViewRegistration<TNode> {
 export interface ActiveViewRecord<P, R, TNode extends RuntimeNode> {
     /** 当前打开的唯一编号。 */
     readonly instanceId: number;
+    /** prepare 的租约位于独立的请求作用域，随本轮打开一起结束。 */
+    readonly requestScopeId: number;
     /** 当前打开的参数，页面挂起时保留，供导航历史读取。 */
     readonly params: P;
     /** 创建该实例时使用的视图注册记录。 */

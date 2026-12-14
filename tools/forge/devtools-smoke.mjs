@@ -48,7 +48,7 @@ const recorded = await withPreview({}, async (client) => {
     assert.match(await text('#rows'), /固定基线/);
     await press('#pause');
     assert.match(await text('#status'), /已暂停/);
-    for (let i = 1; i <= 7; i++) {
+    for (let i = 1; i <= 9; i++) {
         await press('nav button:nth-child(' + i + ')');
         assert.ok((await text('#rows')).length);
     }
@@ -62,7 +62,8 @@ const recorded = await withPreview({}, async (client) => {
     assert.equal(await evaluate(panel + ".querySelector('section').hidden"), true);
     const click = async (name) => {
         const point = await evaluate(`(() => {
-            const scene=cc.director.getScene(),button=scene.getComponentsInChildren(cc.Button).find(b=>b.node.name===${JSON.stringify(name)}&&b.enabledInHierarchy&&b.interactable);
+            const scene=cc.director.getScene(),lookup=globalThis.__FORGE_DEVTOOLS__.controls();
+            const button=scene.getComponentsInChildren(cc.Button).find(b=>b.enabledInHierarchy&&b.interactable&&lookup.matches(b.node,${JSON.stringify(name)}));
             const camera=scene.getComponentInChildren(cc.Canvas).cameraComponent;
             const canvas=document.querySelector('#GameCanvas'),bounds=canvas.getBoundingClientRect();
             const p=camera.worldToScreen(button.node.worldPosition);
@@ -76,14 +77,33 @@ const recorded = await withPreview({}, async (client) => {
         () => evaluate("globalThis.__FORGE_DEVTOOLS__.snapshot().ui.popups.some(p=>p.state==='active')"),
         'popup',
     );
+    // Reproduce two scaffolded windows that each own a btn_close. Only mutate the isolated browser.
+    const popup = await evaluate(`(() => {
+        const buttons=cc.director.getScene().getComponentsInChildren(cc.Button);
+        const page=buttons.find(b=>b.node.name===${JSON.stringify(openButton)});
+        if(page)page.node.name='btn_close';
+        return globalThis.__FORGE_DEVTOOLS__.snapshot().ui.popups.at(-1).viewId;
+    })()`);
     const root = await mkdtemp(join(tmpdir(), 'forge-devtools-smoke-'));
     try {
         const current = await withInspector(root, client, () => inspectPreview(root, { url: client.url }));
         assert.equal(current.connection, 'devtools');
         assert.equal(current.ui.input.focused, current.ui.popups.at(-1).instanceId);
         assert.ok(current.ui.input.locked.includes(initial.ui.pages.at(-1).instanceId));
-        assert.ok(current.buttons.some(({ name }) => name === 'btn_close'));
-        assert.ok(current.labels.every((label) => Object.keys(label).join() === 'name'));
+        assert.deepEqual(
+            current.buttons.filter(({ name }) => name === 'btn_close').map((b) => b.view),
+            [popup],
+        );
+        assert.ok(!current.buttons.some(({ name }) => name === openButton));
+        assert.ok(
+            current.labels.every(
+                (label) =>
+                    label.view === popup &&
+                    label.name === label.control &&
+                    Object.keys(label).every((key) => ['name', 'view', 'control', 'item'].includes(key)),
+            ),
+        );
+        assert.ok(current.diagnostics.locks.some((l) => l.by === current.ui.input.focused));
     } finally {
         await rm(root, { recursive: true, force: true });
     }
@@ -94,8 +114,31 @@ const recorded = await withPreview({}, async (client) => {
     const scenario = JSON.parse(await text('pre'));
     assert.deepEqual(
         validateScenario(scenario).filter((s) => s.click),
-        [{ click: openButton }, { click: 'btn_close' }],
+        [{ click: { view: home, control: openButton } }, { click: { view: popup, control: 'btn_close' } }],
     );
+    const bundle = await evaluate(`(async()=>{
+        const original=HTMLAnchorElement.prototype.click;
+        let data;
+        HTMLAnchorElement.prototype.click=function(){data=fetch(this.href).then(r=>r.json())};
+        try{ ${panel}.querySelector('#bundle').click(); return await data; }
+        finally{HTMLAnchorElement.prototype.click=original;}
+    })()`);
+    assert.deepEqual(bundle.replay, scenario);
+    const clicks = bundle.snapshot.diagnostics.timeline.filter((e) => e.kind === 'click');
+    const closed = bundle.snapshot.diagnostics.timeline.find((e) => e.kind === 'window.removed' && e.key === popup);
+    assert.deepEqual(
+        clicks.map((e) => e.instance),
+        [initial.ui.pages.at(-1).instanceId, closed.instance],
+    );
+    assert.ok(bundle.snapshot.diagnostics.timeline.some((e) => e.kind === 'window.removed' && e.key === popup));
+    await writeFile('temp/forge-devtools-diagnostic.json', JSON.stringify(bundle));
+    const offline = await inspectPreview(process.cwd(), { file: 'temp/forge-devtools-diagnostic.json' });
+    assert.equal(offline.recordedSteps, scenario.steps.length);
+    assert.deepEqual(
+        offline.diagnostics.timeline.filter((e) => e.kind === 'click').map((e) => e.instance),
+        clicks.map((e) => e.instance),
+    );
+    assert.equal(offline.diagnostics.timeline.length, bundle.snapshot.diagnostics.timeline.length);
     await press('nav button:first-child');
     const { data } = await send('Page.captureScreenshot', { format: 'png' });
     await writeFile('temp/forge-devtools.png', Buffer.from(data, 'base64'));
@@ -116,6 +159,6 @@ const recorded = await withPreview({}, async (client) => {
     return scenario;
 });
 await writeFile('temp/forge-recording.json', JSON.stringify(recorded));
-const result = await runPreview(process.cwd(), 'temp/forge-recording.json');
+const result = await runPreview(process.cwd(), 'temp/forge-devtools-diagnostic.json');
 assert.deepEqual(result.windows, [home]);
 console.log('Forge DevTools recording replayed in a second clean preview.', recorded);

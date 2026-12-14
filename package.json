@@ -27,6 +27,7 @@
         "bench": "node --import ./tools/forge/register-tests.mjs tools/forge/bench.mjs",
         "devtools": "node tools/forge/devtools.mjs",
         "test:devtools": "node tools/forge/devtools-smoke.mjs",
+        "test:fuzz": "node tools/forge/cli.mjs fuzz",
         "test:stress": "node tools/forge/stress.mjs",
         "test:device": "node tools/forge/device-report.mjs",
         "test:preview": "node tools/forge/preview-smoke.mjs",

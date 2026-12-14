@@ -17,7 +17,7 @@ import {
 import { planAliases, projectAdvice } from './upgrade-config.mjs';
 import { apiChanges } from './upgrade-api.mjs';
 
-export const frameworkVersion = '3.1.0';
+export const frameworkVersion = '3.2.0';
 
 async function snapshot(root) {
     await checkRoot(root);

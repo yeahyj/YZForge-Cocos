@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { computed, createMiniGameStorageBackend, effect, signal, TransactionalPersistStore } from '@forge/core';
 import { DiscreteEventClock, WaypointGraph } from '@forge/kits/simulation';
+import { recordReplay, seekReplay, verifyReplay } from '@forge/kits/replay';
 import { parseArgs } from 'node:util';
 import { compareBench, numberOption, readReport, saveReport } from './performance.mjs';
 import { normalizeLayout, VirtualListGeometry } from '../../assets/forge/runtime/virtual-list-layout';
@@ -198,6 +199,30 @@ function ledger() {
     return metrics;
 }
 
+// 每步只移动一个实体，剩余实体保持不变。将快照之间的快进与整段验证分开计时。
+function replay() {
+    const initial = {
+        atMs: 0,
+        seed: 1234,
+        state: Array.from({ length: 1000 }, (_, id) => ({ id, x: id % 25, y: Math.floor(id / 25), value: id })),
+    };
+    const steps = Array.from({ length: 300 }, (_, id) => ({ atMs: id * 16, action: id }));
+    const reduce = (state, id) => {
+        const next = state.slice();
+        next[id] = { ...state[id], value: state[id].value + 1 };
+        return next;
+    };
+    const tape = recordReplay(initial, steps, reduce, 60);
+    measure('record300', () => assert.deepEqual(recordReplay(initial, steps, reduce, 60).checksums, tape.checksums));
+    measure('verify300', () => assert.equal(verifyReplay(tape, reduce).state[299].value, 300));
+    measure('seek299', () => {
+        const { state } = seekReplay(tape, 299, reduce);
+        assert.equal(state[298].value, 299);
+        assert.equal(state[299].value, 299);
+    });
+    return { bytes: Buffer.byteLength(JSON.stringify(tape)), snapshots: tape.snapshots.length };
+}
+
 async function run() {
     const { values } = parseArgs({
         options: {
@@ -208,16 +233,21 @@ async function run() {
             'noise-ms': { type: 'string' },
         },
     });
-    if (values.sample !== undefined && values.sample !== 'orchard') throw Error('Unknown benchmark sample');
+    if (values.sample !== undefined && !['orchard', 'replay'].includes(values.sample))
+        throw Error('Unknown benchmark sample');
     const baseline = values.baseline === undefined ? undefined : readReport(values.baseline);
     const regression = numberOption(values, 'max-regression', 25);
     const noiseMs = numberOption(values, 'noise-ms', 0.2);
-    const sample = values.sample ? await import('./samples/orchard-bench.mjs') : undefined;
-    reactive();
-    simulation();
-    ui();
-    platform();
-    const storage = sample ? sample.wallet(measure) : ledger();
+    let storage;
+    if (values.sample === 'replay') storage = replay();
+    else {
+        const sample = values.sample ? await import('./samples/orchard-bench.mjs') : undefined;
+        reactive();
+        simulation();
+        ui();
+        platform();
+        storage = sample ? sample.wallet(measure) : ledger();
+    }
     const report = {
         schema: 'forge/bench/v1',
         suite: values.sample ?? 'framework',

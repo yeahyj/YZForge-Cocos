@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "view": "lobby.start"
+    },
+    {
+      "click": "btn_open"
+    },
+    {
+      "view": "lobby.info"
+    },
+    {
+      "click": "btn_close"
+    },
+    {
+      "view": "lobby.start"
+    },
+    {
+      "click": "btn_b"
+    },
+    {
+      "click": "btn_reset"
+    },
+    {
+      "view": "forge.confirm"
+    },
+    {
+      "click": {
+        "view": "forge.confirm",
+        "control": "btn_cancel"
+      }
+    },
+    {
+      "view": "lobby.start"
+    },
+    {
+      "click": "btn_b"
+    },
+    {
+      "label": {
+        "name": "lbl_note",
+        "text": "第 1 航  ·  邮件 0/2  ·  余 10 步"
+      }
+    },
+    {
+      "click": "btn_b"
+    },
+    {
+      "click": "btn_c"
+    },
+    {
+      "click": "btn_b"
+    },
+    {
+      "click": "btn_a"
+    },
+    {
+      "click": "btn_d"
+    },
+    {
+      "click": "btn_g"
+    },
+    {
+      "click": "btn_h"
+    },
+    {
+      "click": "btn_i"
+    },
+    {
+      "click": "btn_b"
+    },
+    {
+      "click": "btn_a"
+    },
+    {
+      "click": "btn_b"
+    },
+    {
+      "click": "btn_c"
+    },
+    {
+      "click": "btn_f"
+    },
+    {
+      "click": "btn_i"
+    },
+    {
+      "click": "btn_h"
+    },
+    {
+      "click": "btn_g"
+    },
+    {
+      "click": "btn_f"
+    },
+    {
+      "click": "btn_c"
+    },
+    {
+      "click": "btn_f"
+    },
+    {
+      "click": "btn_i"
+    },
+    {
+      "click": "btn_h"
+    },
+    {
+      "click": "btn_g"
+    },
+    {
+      "click": "btn_d"
+    },
+    {
+      "click": "btn_a"
+    },
+    {
+      "label": {
+        "name": "lbl_title",
+        "text": "全线送达"
+      }
+    },
+    {
+      "label": {
+        "name": "lbl_note",
+        "text": "三程  ·  六封信  ·  共 24 步"
+      }
+    },
+    {
+      "screenshot": "courier"
+    },
+    {
+      "click": "btn_reset"
+    },
+    {
+      "label": {
+        "name": "lbl_title",
+        "text": "潮汐邮航"
+      }
+    }
+  ]
+}

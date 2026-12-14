@@ -2,6 +2,7 @@ import { PREVIEW } from 'cc/env';
 import { Button, Canvas, director, Node, type EventTouch } from 'cc';
 import type { ScopeContract } from '../contracts';
 import type { PreviewMonitor } from './preview-snapshot';
+import type { ControlAddress, LookupControls } from './preview-controls';
 import {
     createViews,
     type PanelRow,
@@ -11,7 +12,11 @@ import {
 } from './preview-views.ts';
 
 /** 普通浏览器预览从右上角按钮或 F8 进入，收起后停止轮询。 */
-export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor): () => void {
+export function mountPreviewPanel(
+    owner: ScopeContract,
+    monitor: PreviewMonitor,
+    controls: () => LookupControls,
+): () => void {
     if (
         !PREVIEW ||
         typeof document === 'undefined' ||
@@ -42,7 +47,7 @@ export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor)
     .summary b{font:600 20px var(--mono);color:var(--accent)}
     canvas{display:block;margin:0 14px;width:calc(100% - 28px);height:49px;background:#091422;border-radius:6px}
     .bar{margin:6px 14px 9px}.bar button{font-size:11px;padding:3px 7px}
-    nav{border-block:1px solid var(--line);padding:6px 10px;gap:1px;flex-wrap:wrap;justify-content:space-between}
+    nav{border-block:1px solid var(--line);padding:6px 10px;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}
     nav button{border-color:transparent;background:transparent;padding:4px 6px}
     main{height:min(354px,calc(100dvh - 350px));min-height:110px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
     .row{padding:9px 14px;border-bottom:1px solid #223248;overflow-wrap:anywhere}
@@ -52,7 +57,7 @@ export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor)
     .row.warn span:last-child{color:#ffb582}.row.good span:last-child{color:var(--accent)}
     pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px 14px;font:12px/1.55 var(--mono)}
     #warning{width:100%;color:#ffba86}footer{border-top:1px solid var(--line);flex-wrap:wrap;gap:5px}
-    @media(max-width:460px){nav{display:grid;grid-template-columns:repeat(5,1fr);gap:3px}.summary b{font-size:16px}}
+    @media(max-width:460px){nav button{padding-inline:1px}.summary b{font-size:16px}}
     @media(max-width:350px){header em{display:none}.summary{padding-inline:10px}.summary b{font-size:14px}}
     @media(max-height:520px){:host{top:8px}section{max-height:calc(100dvh - 16px)}canvas,.summary{display:none}}
     </style>
@@ -64,10 +69,11 @@ export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor)
       <div class="bar"><small id="status"></small><button class="push" id="compare">固定基线</button></div>
       <nav aria-label="调试视图"></nav>
       <main><div id="rows"></div><pre hidden></pre></main>
-      <footer><small id="warning" role="alert" hidden></small><button id="record">开始录制</button><button id="save" disabled>导出回放</button><button id="snapshot">保存快照</button><small class="push" id="steps">0 步</small></footer>
+      <footer><small id="warning" role="alert" hidden></small><button id="record">开始录制</button><button id="save" disabled>导出回放</button><button id="snapshot">保存快照</button><button id="bundle">导出诊断包</button><small class="push" id="steps">0 步</small></footer>
     </section>`;
     const get = <T extends HTMLElement = HTMLElement>(s: string) => root.querySelector<T>(s)!;
     const stats = root.querySelectorAll('b');
+    get('#snapshot').title = get('#bundle').title = '即使已暂停采样，也会导出点击时的状态';
     const chart = get<HTMLCanvasElement>('canvas').getContext('2d');
     const steps: RecordedStep[] = [];
     const list = get('#rows');
@@ -183,7 +189,7 @@ export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor)
         refresh();
     }
 
-    function record(view?: string, click?: string) {
+    function record(view?: string, click?: ControlAddress) {
         const last = steps[steps.length - 1];
         if (view?.startsWith('#')) {
             blockRecording('视图标识已脱敏。请使用不含账号信息的固定标识后重新录制。');
@@ -205,16 +211,27 @@ export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor)
         while (node) {
             const button = node.getComponent(Button);
             if (button?.enabledInHierarchy && button.interactable) {
-                const view = top(monitor.snapshot());
                 const target = node;
-                const name = monitor.controlName(target.name);
+                const lookup = controls();
+                const captured = lookup.capture(target);
+                const address = captured?.address;
+                // CLICK 会关闭窗口或立即复用列表项，必须在业务回调之前解析。
+                const hits =
+                    address &&
+                    scene
+                        ?.getComponentsInChildren(Button)
+                        .filter((b) => b.enabledInHierarchy && b.interactable && lookup.matches(b.node, address))
+                        .length;
                 const clicked = () => {
                     if (!recording) return;
-                    if (!name?.startsWith('btn_')) {
+                    if (!captured || !address?.control.startsWith('btn_')) {
                         blockRecording('按钮没有可录制的固定 btn_ 名称，或名称已脱敏。请调整后重新录制。');
                         return;
                     }
-                    record(view, name);
+                    if (hits !== 1)
+                        return blockRecording('同一视图内有重名按钮，请用 bindPreviewItem 登记列表项键后重新录制。');
+                    monitor.diagnostics.input(address, captured.instance);
+                    record(address.view, address);
                 };
                 target.once(Button.EventType.CLICK, clicked);
                 void Promise.resolve().then(() => {
@@ -232,11 +249,36 @@ export function mountPreviewPanel(owner: ScopeContract, monitor: PreviewMonitor)
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     }
+    function replay() {
+        if (!steps.length || !warning.hidden) return;
+        if (
+            steps.some((s) =>
+                'view' in s
+                    ? !monitor.safeId(s.view)
+                    : !monitor.safeId(s.click.view) ||
+                      !monitor.controlName(s.click.control) ||
+                      (s.click.item !== undefined && !monitor.safeId(s.click.item)),
+            )
+        ) {
+            steps.length = 0;
+            blockRecording('录制中包含已脱敏的名称。请重新录制。');
+            return;
+        }
+        return { version: 1, steps };
+    }
     get('#save').onclick = () => {
-        if (steps.length && warning.hidden) download('forge-replay', { version: 1, steps });
+        const scenario = replay();
+        if (scenario) download('forge-replay', scenario);
     };
+    get('#bundle').onclick = () =>
+        download('forge-diagnostic', {
+            schema: 'forge/diagnostic/v1',
+            createdAt: new Date().toISOString(),
+            snapshot: monitor.snapshot(),
+            replay: replay(),
+        });
     get('#snapshot').onclick = () => {
-        if (sample) download('forge-snapshot', sample);
+        if (sample) download('forge-snapshot', monitor.snapshot());
     };
     get('#compare').onclick = () => {
         if (!sample) return;

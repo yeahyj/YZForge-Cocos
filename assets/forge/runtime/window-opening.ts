@@ -94,6 +94,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
     }
     const generation = pooled ? ++pooled.generation : 1;
     const shellScope = pooled?.shellScope ?? stack.rootScope.child('shell:' + key.id + ':' + instanceId);
+    if (request) request.shellScopeId = shellScope.id;
     const visualScope = shellScope.child('visual:g' + generation);
     let viewInstance: ManagedViewInstance<P, R, TNode> | undefined = pooled?.view as
         ManagedViewInstance<P, R, TNode> | undefined;
@@ -180,6 +181,7 @@ async function openMeasured<TNode extends RuntimeNode, P, R>(
 
     const record: ActiveViewRecord<P, R, TNode> = {
         instanceId,
+        requestScopeId: owner.id,
         params,
         generation,
         registration,

@@ -17,6 +17,20 @@
       "view": "lobby.shop-popup"
     },
     {
+      "button": {
+        "view": "lobby.shop-popup",
+        "control": "btn_goods",
+        "item": "1001"
+      }
+    },
+    {
+      "button": {
+        "view": "lobby.shop-popup",
+        "control": "btn_goods",
+        "item": "1002"
+      }
+    },
+    {
       "screenshot": "shop"
     },
     {
@@ -59,6 +73,53 @@
           "balanced": "warm"
         }
       ]
+    },
+    {
+      "click": "btn_shop"
+    },
+    {
+      "view": "lobby.shop-popup"
+    },
+    {
+      "click": {
+        "view": "lobby.shop-popup",
+        "control": "btn_goods",
+        "item": "1001"
+      }
+    },
+    {
+      "signal": {
+        "name": "diamonds",
+        "equals": 20
+      }
+    },
+    {
+      "click": {
+        "view": "lobby.shop-popup",
+        "control": "btn_goods",
+        "item": "1002"
+      }
+    },
+    {
+      "signal": {
+        "name": "diamonds",
+        "equals": 120
+      }
+    },
+    {
+      "signal": {
+        "name": "gold",
+        "equals": 20
+      }
+    },
+    {
+      "click": {
+        "view": "lobby.shop-popup",
+        "control": "btn_close"
+      }
+    },
+    {
+      "view": "lobby.home-page"
     }
   ]
 }

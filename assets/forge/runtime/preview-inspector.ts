@@ -1,5 +1,5 @@
 import { PREVIEW } from 'cc/env';
-import { sys, type Node } from 'cc';
+import { Game, game, sys, type Node } from 'cc';
 import { enableReactiveInspection, inspectReactivity, type Scope, type TransactionalPersistStore } from '@forge/core';
 import type { ClockDriver, ReadonlySignal } from '../contracts';
 import type { AssetCache } from './asset-cache';
@@ -10,6 +10,7 @@ import { onCocosFrame } from './cocos-frame.ts';
 import { DeviceProfiler, type DeviceProfileReport } from './device-profiler.ts';
 import { createPreviewMonitor } from './preview-snapshot.ts';
 import { mountPreviewPanel } from './preview-panel.ts';
+import { indexControls } from './preview-controls.ts';
 
 /** Creator 会独立打包每个脚本。每个预览入口都使用 PREVIEW，便于构建时裁掉实现。 */
 export function installPreview(
@@ -28,6 +29,7 @@ export function installPreview(
             appScope: () => owner.inspect(),
             uiScope: () => ui.inspectScopes(),
             ui: () => ui.inspect(),
+            owners: () => ui.inspectViewOwners(),
             assets: () => assets.inspect(),
             resources: () => assets.inspectResources(),
             player,
@@ -44,6 +46,15 @@ export function installPreview(
         }),
     );
     enableReactiveInspection(owner);
+    ui.stack.subscribe(() => monitor.diagnostics.stack(ui.stack.peek()), owner);
+    const onError = (e: ErrorEvent) => monitor.diagnostics.fault('error', e.lineno);
+    const onReject = () => monitor.diagnostics.fault('unhandledrejection');
+    globalThis.addEventListener?.('error', onError);
+    globalThis.addEventListener?.('unhandledrejection', onReject);
+    owner.onDispose(() => {
+        globalThis.removeEventListener?.('error', onError);
+        globalThis.removeEventListener?.('unhandledrejection', onReject);
+    });
     owner.listen<void>(
         (notify) => clock.onStateChange(notify),
         () => monitor.resetFrame(),
@@ -91,11 +102,27 @@ export function installPreview(
             capture.dispose();
         }
     };
-    const openPanel = mountPreviewPanel(owner, monitor);
+    const controls = () => indexControls(ui, monitor);
+    const openPanel = mountPreviewPanel(owner, monitor, controls);
     const bridge = Object.freeze({
         openPanel,
+        controls,
         matchesView: (id: string, action: 'view' | 'absent') => !owner.disposed && monitor.matchesView(id, action),
         profile,
+        // 仅由隔离回放页面使用。inspect 管道只读取快照，不接受操作指令。
+        async exercise(event: string) {
+            if (owner.disposed) throw Error('Preview closed');
+            if (event === 'back') return ui.back();
+            if (event === 'low-memory') memory.handleMemoryWarning('low');
+            else if (event === 'resume') {
+                try {
+                    game.emit(Game.EVENT_HIDE);
+                } finally {
+                    game.emit(Game.EVENT_SHOW);
+                }
+            } else throw Error('Unknown preview event');
+            return true;
+        },
         snapshot: () => (owner.disposed ? null : monitor.snapshot()),
         controlName: (name: string) => (owner.disposed ? null : monitor.controlName(name)),
         matchesSignal: (name: string, expected: unknown) => !owner.disposed && monitor.matchesSignal(name, expected),

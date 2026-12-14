@@ -104,6 +104,8 @@ export function evaluateDevice(input, options = {}, baseline = undefined) {
     assert(Number.isSafeInteger(minFrames) && minFrames > 0, 'Invalid --min-frames');
     if (input.frames < minFrames) diagnostics.push({ metric: 'frames', current: input.frames, minimum: minFrames });
     check('p95Ms', input.p95Ms, numberOption(options, 'max-p95-ms', input.tier === 'low' ? 40 : 24));
+    if (options['max-p99-ms'] !== undefined) check('p99Ms', input.p99Ms, numberOption(options, 'max-p99-ms'));
+    if (options['max-frame-ms'] !== undefined) check('maxMs', input.maxMs, numberOption(options, 'max-frame-ms'));
     for (const key of ['scopeCount', 'cleanupCount', 'scopeTasks', 'activeLeases'])
         check('growth.' + key, summary.growth[key].net, 0);
     check('inFlight', Math.max(...input.checkpoints.map((point) => point.inFlight)), 0);
@@ -165,20 +167,52 @@ async function measure(mode, platform) {
     return report;
 }
 
-export async function capturePreview(mode, client) {
+export async function capturePreview(mode, client, size) {
     assert(['gpu', 'software'].includes(mode), 'Expected --preview gpu or --preview software');
+    const [width, height] = String(size).split('x').map(Number);
+    if (size !== undefined)
+        assert(
+            /^[1-9]\d{0,3}x[1-9]\d{0,3}$/.test(size) && Math.max(width, height) <= 4096,
+            'Expected --size WIDTHxHEIGHT up to 4096 per side',
+        );
     const { withPreview, until } = client ?? (await import('./preview-client.mjs'));
-    return withPreview({ gpu: mode === 'gpu' }, async ({ evaluate }) => {
+    return withPreview({ gpu: mode === 'gpu' }, async ({ evaluate, send }) => {
+        let firstFrame = 0;
+        if (size !== undefined) {
+            // Creator's preview toolbar can keep a fixed game container regardless of the browser viewport.
+            await send('Emulation.setDeviceMetricsOverride', {
+                width: Math.max(1280, width + 64),
+                height: Math.max(900, height + 128),
+                deviceScaleFactor: 1,
+                mobile: false,
+            });
+            await until(
+                () => evaluate('!!globalThis.__FORGE_DEVTOOLS__?.snapshot()?.ui.input.focused'),
+                'active preview before resizing',
+            );
+            firstFrame = await evaluate(`(() => {
+                cc.screen.windowSize=new cc.Size(${width},${height});
+                return globalThis.__FORGE_DEVTOOLS__.snapshot().frame.frames;
+            })()`);
+        }
         await until(
             () =>
                 evaluate(`(() => {
                 const bridge = globalThis.__FORGE_DEVTOOLS__;
                 const s = bridge?.snapshot();
-                return !!bridge?.profile && !!s && s.frame.frames >= 60 && s.ui.input.focused !== null &&
+                return !!bridge?.profile && !!s && s.frame.frames >= ${firstFrame + 60} && s.ui.input.focused !== null &&
                     !s.app.background && s.assets.inFlightCount === 0;
             })()`),
             'active, warmed-up Forge preview with profiling support',
         );
+        if (size !== undefined)
+            assert(
+                await evaluate(`(() => {
+            const c=document.querySelector('canvas#GameCanvas');
+            return c.width===${width} && c.height===${height};
+        })()`),
+                'Creator did not apply the requested canvas size',
+            );
         return evaluate(
             '(' + measure.toString() + ')(' + JSON.stringify(mode) + ',' + JSON.stringify(process.platform) + ')',
         );
@@ -195,11 +229,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         const names = [
             'input',
             'preview',
+            'size',
             'output',
             'baseline',
             'max-regression',
             'min-frames',
             'max-p95-ms',
+            'max-p99-ms',
+            'max-frame-ms',
             'max-peak-mib',
             'max-process-growth-mib',
         ];
@@ -210,7 +247,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         );
         const baseline = values.baseline === undefined ? undefined : readDevice(values.baseline);
         const live = values.preview !== undefined;
-        const input = live ? await capturePreview(values.preview) : readDevice(values.input);
+        assert(live || values.size === undefined, '--size requires --preview');
+        const input = live ? await capturePreview(values.preview, undefined, values.size) : readDevice(values.input);
         const acceptance = evaluateDevice(input, values, baseline);
         const result = live ? { ...acceptance, report: input } : acceptance;
         if (values.output !== undefined) saveReport(values.output, result, [values.input, values.baseline]);
