@@ -11,15 +11,8 @@ export async function closeTop<TNode extends RuntimeNode>(
 ): Promise<boolean> {
     if (stack.disposed) return false;
 
-    if (!targetLayer) {
-        // Loading overlay blocks system back while active; guide/toast do not intercept unless popup/page checked
-        const loadingOverlay = stack.overlayList.find(
-            (o) => o.descriptor.overlayKind === 'loading' && o.state !== 'closing',
-        );
-        if (loadingOverlay) {
-            return false;
-        }
-    }
+    if (!targetLayer && stack.overlayList.some((o) => o.descriptor.overlayKind === 'loading' && o.state !== 'closing'))
+        return false;
 
     const cancelPreparing = (layer: 'page' | 'popup', after = 0) => {
         const latest = Array.from(stack.preparing.values())
@@ -28,34 +21,23 @@ export async function closeTop<TNode extends RuntimeNode>(
         if (latest) stack.cleanup(() => latest.scope.dispose());
         return Boolean(latest);
     };
-    if (!targetLayer || targetLayer === 'popup') {
+    if (targetLayer !== 'page') {
         const topPopup = stack.popupStack[stack.popupStack.length - 1];
         if (cancelPreparing('popup', topPopup?.instanceId)) return true;
         if (topPopup) {
-            if (topPopup.state !== 'closing') {
-                await beginTwoPhaseClose(stack, topPopup, Object.freeze({ status: 'cancelled' }));
-                return true;
-            }
-            // Idempotent shared wait if top popup is already closing!
-            await topPopup.closingPromise;
+            await beginTwoPhaseClose(stack, topPopup, Object.freeze({ status: 'cancelled' }));
             return true;
         }
         if (targetLayer === 'popup') return false;
     }
 
-    if ((stack.pageStack.length > 0 || targetLayer === 'page') && cancelPreparing('page')) return true;
-    if (stack.pageStack.length > 1 || targetLayer === 'page') {
-        const topPage = stack.pageStack[stack.pageStack.length - 1];
-        if (topPage) {
-            if (topPage.state !== 'closing') {
-                await beginTwoPhaseClose(stack, topPage, Object.freeze({ status: 'cancelled' }));
-            } else {
-                await topPage.closingPromise;
-            }
-            return true;
-        }
-    }
-    return false;
+    // 系统返回保留首页，显式关闭页面时允许取消首个请求或关闭最后一页。
+    const topPage = stack.pageStack[stack.pageStack.length - 1];
+    if (!topPage && !targetLayer) return false;
+    if (cancelPreparing('page')) return true;
+    if (!topPage || (!targetLayer && stack.pageStack.length === 1)) return false;
+    await beginTwoPhaseClose(stack, topPage, Object.freeze({ status: 'cancelled' }));
+    return true;
 }
 
 /** 按视图键查找并取消匹配的窗口，返回是否处理了关闭。 */

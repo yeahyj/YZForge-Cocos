@@ -62,6 +62,38 @@ it('backs out the latest popup request across preparing and visible popups', asy
     }
 });
 
+it('waits for a single exit on repeated back and explicit close requests', async () => {
+    const { ui, owner, host } = setup();
+    let exits = 0;
+    let finish!: () => void;
+    const createView = () => ({
+        node: host.createNode('slow'),
+        onMount() {},
+        playExitTransition: () =>
+            new Promise<void>((resolve) => {
+                exits++;
+                finish = resolve;
+            }),
+    });
+    ui.register({ key: list, createView });
+    ui.register({ key: prize, createView });
+    const page = await ui.navigate(list, { tab: 1 });
+    assert.equal(page.status, 'ready');
+    const popup = ui.open(prize);
+    const back = ui.back();
+    const repeat = ui.back();
+    assert.equal(exits, 1);
+    finish();
+    assert.deepEqual(await Promise.all([back, repeat, popup]), [true, true, { status: 'cancelled' }]);
+    assert.equal(await ui.back(), false);
+    const close = ui.closeTop('page');
+    const again = ui.closeTop('page');
+    assert.equal(exits, 2);
+    finish();
+    assert.deepEqual(await Promise.all([close, again, page.result]), [true, true, { status: 'cancelled' }]);
+    owner.dispose();
+});
+
 it('returns page readiness separately from completion and restores the same instance and arguments on back', async () => {
     const { owner, ui, host } = setup();
     const events: string[] = [];

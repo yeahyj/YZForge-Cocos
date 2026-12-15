@@ -40,6 +40,18 @@ const quotaKey = 'shop.count.daily/1003';
 const primary = 'sample:' + quotaKey;
 const backup = 'sample:@backup/' + encodeURIComponent(quotaKey);
 
+it('reads each quota slot only once when purchasing before the shop opens', () => {
+    const { disk, reads } = memory();
+    const journal = TransactionalPersistStore.open(disk, 'sample:');
+    const account = new AccountStore(journal, () => '2026-12-15');
+    assert.equal(account.purchase(catalog.get(1001)!).status, 'purchased');
+    for (const key of ['shop.count.daily/1001', 'shop.count.life/1001']) {
+        assert.equal(reads.get('sample:' + key), 1);
+        assert.equal(reads.get('sample:@backup/' + encodeURIComponent(key)), 1);
+    }
+    journal.dispose();
+});
+
 it('preserves paid daily limits through date correction and a cold restart', () => {
     const { account, journal, day } = createAccount();
     for (const id of [1001, 1002, 1003, 1003, 1003, 1002])

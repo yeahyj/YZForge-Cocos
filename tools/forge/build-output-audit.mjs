@@ -97,16 +97,17 @@ export async function auditBuildOutput(buildDir, options = {}) {
     const { layout } = await readForgeProjectConfig(root);
     const issue = layoutIssue(layout);
     if (issue) return invalid(issue);
-    const expectedResources = {};
-    for (const [path, name] of Object.entries(layout?.resourceBundles ?? {})) {
-        if (await hasResources(resolve(root, path))) expectedResources[path] = name;
-    }
+    const bundles = Object.entries(layout?.resourceBundles ?? {});
     if (channel === 'android-apk' || channel === 'ios-app') {
         const { auditNativePackage } = await import('./native-package-audit.mjs');
+        const resourceBundles = {};
+        for (const [directory, name] of bundles) {
+            if (await hasResources(resolve(root, directory))) resourceBundles[directory] = name;
+        }
         return auditNativePackage(buildDir, {
             channel,
             budget,
-            layout: { ...layout, resourceBundles: expectedResources },
+            layout: { ...layout, resourceBundles },
             root,
         });
     }
@@ -141,9 +142,8 @@ export async function auditBuildOutput(buildDir, options = {}) {
     }
 
     const resources = [];
-    for (const [directory, name] of Object.entries(layout?.resourceBundles ?? {})) {
+    for (const [directory, name] of bundles) {
         const path = subpackageRoots.find((entry) => bundleNames.get(entry) === name);
-        if (!path && !(directory in expectedResources)) continue;
         const files = path ? await readdir(resolve(buildDir, path)).catch(() => []) : [];
         const configs = files.filter((file) => BUNDLE_CONFIG_NAME.test(file));
         if (configs.length > 1) return invalid('Multiple bundle configs for ' + name);
@@ -153,6 +153,9 @@ export async function auditBuildOutput(buildDir, options = {}) {
             (await readFile(resolve(buildDir, path, config), 'utf8')
                 .then(JSON.parse)
                 .catch(() => null));
+        // 只有缺包或正确命名的空清单可以按空目录放行。正常包由 auditResourceFiles 遍历一次。
+        const canOmit = !path || (resource?.name === name && !resource.uuids?.length);
+        if (canOmit && !(await hasResources(resolve(root, directory)))) continue;
         if (resource?.name !== name) {
             diagnostics.push(
                 createDiagnostic('FORGE_BUILD_RESOURCE_MISSING', 'Missing packaged resource bundle ' + name, {
@@ -160,7 +163,7 @@ export async function auditBuildOutput(buildDir, options = {}) {
                     file: gameJsonPath,
                 }),
             );
-        } else if (directory in expectedResources || resource.uuids?.length) {
+        } else {
             resources.push({ directory, path, config, resource });
         }
     }

@@ -114,29 +114,19 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
 
     /** 保留预制体的单行布局。商品超出货架时按实际卡宽换行，钱包和关闭按钮留在滚动区外。 */
     private layoutShelves(scope: ScopeContract): void {
-        const shelves = [this.nodeShelfDaily, this.nodeShelfFeatured, this.nodeShelfExchange];
-        const parent = shelves[0].parent!;
-        const width = shelves[0].getComponent(UITransform)!.width;
-        const gap = this.nodeShelfExchange.getComponent(Layout)!.spacingX;
-        const rows = shelves.map((shelf) => {
-            const transform = shelf.getComponent(UITransform)!;
-            const layout = shelf.getComponent(Layout)!;
-            const cards = shelf.children.map((node) => node.getComponent(UITransform)!);
-            return {
-                shelf,
-                transform,
-                layout,
-                cards,
-                height: transform.height,
-                anchor: transform.anchorPoint.clone(),
-                position: shelf.position.clone(),
-                index: shelf.getSiblingIndex(),
-            };
-        });
+        const rows = [this.nodeShelfDaily, this.nodeShelfFeatured, this.nodeShelfExchange].map((shelf) => ({
+            shelf,
+            transform: shelf.getComponent(UITransform)!,
+            layout: shelf.getComponent(Layout)!,
+            cards: shelf.children.map((node) => node.getComponent(UITransform)!),
+        }));
+        const [daily, , exchange] = rows;
+        const width = daily.transform.width;
+        const gap = exchange.layout.spacingX;
         const fits = rows.every(
-            ({ cards, height, shelf }) =>
-                cards.every((card) => card.height <= height) &&
-                (shelf === this.nodeShelfExchange
+            ({ cards, transform, shelf }) =>
+                cards.every((card) => card.height <= transform.height) &&
+                (shelf === exchange.shelf
                     ? cards.reduce((sum, card) => sum + card.width + gap, -gap) <= width
                     : cards.length <= 1),
         );
@@ -145,39 +135,44 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
             return;
         }
 
-        const top = rows[0].position.y + rows[0].height / 2;
-        const bottom = rows[2].position.y - rows[2].height / 2;
+        const parent = daily.shelf.parent!;
+        const top = daily.shelf.position.y + daily.transform.height / 2;
+        const bottom = exchange.shelf.position.y - exchange.transform.height / 2;
         const padding = 8;
         const height = top - bottom + padding * 2;
-        const makeNode = (name: string, owner: Node, w: number, h: number) => {
+        const makeNode = (name: string, owner: Node) => {
             const node = new Node(name);
             node.layer = owner.layer;
             const transform = node.addComponent(UITransform);
             transform.setAnchorPoint(0.5, 1);
-            transform.setContentSize(w, h);
+            transform.setContentSize(width + padding * 2, height);
             owner.addChild(node);
             return node;
         };
-        const root = makeNode('ShopScroll', parent, width + padding * 2, height);
-        root.setPosition(0, top + padding);
-        const viewport = makeNode('View', root, width + padding * 2, height);
-        viewport.addComponent(Mask);
-        const content = makeNode('Content', viewport, width + padding * 2, height);
-        // keepOne 会在下次挂载时重新解析生成绑定，退场后先恢复原路径和布局。
+        const root = makeNode('ShopScroll', parent);
         scope.onDispose(() => {
-            for (const row of rows) {
-                row.shelf.setParent(parent);
-                row.shelf.setSiblingIndex(row.index);
-                row.shelf.setPosition(row.position);
-                row.transform.setAnchorPoint(row.anchor);
-                row.transform.height = row.height;
-                row.layout.enabled = true;
-            }
             root.destroy();
         });
+        root.setPosition(0, top + padding);
+        const viewport = makeNode('View', root);
+        viewport.addComponent(Mask);
+        const content = makeNode('Content', viewport);
         let y = padding;
         for (const { shelf, layout, transform, cards } of rows) {
             if (!cards.length) continue;
+            // 仅移动溢出布局的非空货架。Scope 逆序还原各自移出时的位置，最后销毁滚动区。
+            const index = shelf.getSiblingIndex();
+            const position = shelf.position.clone();
+            const anchor = transform.anchorPoint.clone();
+            const originalHeight = transform.height;
+            scope.onDispose(() => {
+                shelf.setParent(parent);
+                shelf.setSiblingIndex(index);
+                shelf.setPosition(position);
+                transform.setAnchorPoint(anchor);
+                transform.height = originalHeight;
+                layout.enabled = true;
+            });
             layout.enabled = false;
             shelf.setParent(content);
             transform.setAnchorPoint(0.5, 1);

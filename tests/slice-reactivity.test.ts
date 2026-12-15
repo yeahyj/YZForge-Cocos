@@ -67,6 +67,23 @@ it('allocates a fresh order after a fixed order and preserves idempotent retries
     assert.deepEqual([account.gold(), account.diamonds()], [110, 110]);
 });
 
+it('rolls back a first purchase made before the offer was observed', () => {
+    const account = createAccount();
+    const featured = shop.get(1002)!;
+    assert.throws(
+        () =>
+            account.wallet.journal.transaction(() => {
+                assert.equal(account.purchase(featured).status, 'purchased');
+                assert.equal(account.inspectGoods(featured).isFirstBonusActive, false);
+                throw Error('abort purchase');
+            }),
+        /abort purchase/,
+    );
+    assert.equal(account.inspectGoods(featured).isFirstBonusActive, true);
+    assert.deepEqual([account.gold(), account.diamonds()], [50, 0]);
+    account.wallet.journal.dispose();
+});
+
 it('explicit reservations skip paid orders even when the prior number was supplied directly', () => {
     const account = createAccount();
     const vm = new LobbyShopViewModel(account, shop);

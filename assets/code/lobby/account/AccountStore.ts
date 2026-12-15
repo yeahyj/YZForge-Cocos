@@ -194,6 +194,13 @@ export class AccountStore {
         return this.readDailyFreeReceipt(dailyFreeOrderId(goodsId, state.pendingDay)) || 'pending-recovery';
     }
 
+    // 在购买事务内读取最新资格，只同步已经创建的展示信号。
+    private refreshLifeCount(goodsId: number): CountState {
+        const state = this.readLifeRaw(goodsId);
+        this.lifeSignals.get(goodsId)?.set(state);
+        return this.lifeCount(goodsId, state);
+    }
+
     private setLife(goodsId: number, life: LifeRecord): void {
         const marker = this.lifeSignal(goodsId);
         this.wallet.journal.set(lifetimeCountKey(goodsId), life);
@@ -310,9 +317,6 @@ export class AccountStore {
               ? undefined
               : channel + ':' + orderSeq;
 
-        const lifeSig = this.lifeSignal(goods.id);
-        const dailySig = limit?.cycle === LimitCycle.DAILY ? this.dailySignal(goods.id) : undefined;
-
         return journal.transaction(() => {
             let existing: ReceiptRecord<ShopOrderQuote> | undefined;
             try {
@@ -343,14 +347,12 @@ export class AccountStore {
                 if (!dailyFree) return { status: 'already-purchased', reward: existing.payload.reward };
             }
 
-            const life = this.readLifeRaw(goods.id);
-            lifeSig.set(life);
-            const previous = unlock && this.readLifeRaw(unlock.prevGoodsId);
-            if (unlock && previous !== undefined) this.lifeSignal(unlock.prevGoodsId).set(previous);
+            const life = this.refreshLifeCount(goods.id);
+            const previous = unlock && this.refreshLifeCount(unlock.prevGoodsId);
             let daily: CountState = 0;
-            const record = dailySig && this.readDailyRaw(goods.id);
-            if (dailySig && record) {
-                dailySig.set(record);
+            const record = limit?.cycle === LimitCycle.DAILY ? this.readDailyRaw(goods.id) : undefined;
+            if (record) {
+                this.dailySignals.get(goods.id)?.set(record);
                 // 变更免费额度时，单次固定收据和多次订单共用同一份当日计数。
                 const claimed = dailyFree
                     ? dailyClaimCount(existing)
@@ -360,8 +362,8 @@ export class AccountStore {
                 daily = todayCount(record, today, claimed);
             }
             const decision = evaluatePurchase(goods, rules, {
-                life: this.lifeCount(goods.id, life),
-                previous: unlock && previous !== undefined ? this.lifeCount(unlock.prevGoodsId, previous) : undefined,
+                life,
+                previous,
                 daily,
                 wallet: receipts.getState(),
                 reservedQuote: dailyFree ? undefined : existing?.payload,

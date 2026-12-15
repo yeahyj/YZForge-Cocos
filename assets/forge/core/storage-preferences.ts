@@ -16,6 +16,15 @@ export const transactionDraft = Symbol('transactionDraft');
 export const revokePreferences = Symbol('revokePreferences');
 const releaseStore = Symbol('releaseStore');
 
+function childPrefix(prefix: string, namespace: string): string {
+    forgeInvariant(
+        typeof namespace === 'string' && namespace.length > 0 && namespace.length <= 128,
+        'FORGE_STORAGE_NAMESPACE_INVALID',
+        'Namespace must be 1..128 characters',
+    );
+    return `${prefix}@ns/${encodeURIComponent(namespace)}/`;
+}
+
 /** 普通存档的帧末调度与刷盘失败通知。 */
 export interface PersistStoreOptions {
     /** 登记一次帧末回调，合并同帧的多次写入。 */
@@ -99,12 +108,7 @@ export class PersistStore implements PersistStoreContract {
     /** 打开隔离的子命名空间，例如按玩家或功能分组。 */
     in(namespace: string): PersistStore {
         this.assertOpen();
-        forgeInvariant(
-            typeof namespace === 'string' && namespace.length > 0 && namespace.length <= 128,
-            'FORGE_STORAGE_NAMESPACE_INVALID',
-            'Namespace must be 1..128 characters',
-        );
-        const prefix = `${this.prefix}@ns/${encodeURIComponent(namespace)}/`;
+        const prefix = childPrefix(this.prefix, namespace);
         const existing = this.children.get(prefix);
         if (existing) return existing;
         const child = new PersistStore(prefix, this.backend, this.options);
@@ -113,7 +117,13 @@ export class PersistStore implements PersistStoreContract {
         return child;
     }
 
-    private cached(key: PersistKey<unknown>) {
+    private current(key: PersistKey<unknown>) {
+        this.journal.assertPreference(key.id);
+        const pending = this.pending(key.id);
+        if (pending) {
+            forgeInvariant(pending.key.version === key.version, 'FORGE_STORAGE_INCOMPATIBLE', key.id);
+            return pending;
+        }
         const entry = this.cache.get(key.id);
         return entry &&
             entry.version === key.version &&
@@ -146,14 +156,6 @@ export class PersistStore implements PersistStoreContract {
         return undefined;
     }
 
-    private current(key: PersistKey<unknown>) {
-        this.journal.assertPreference(key.id);
-        const pending = this.pending(key.id);
-        if (!pending) return this.cached(key);
-        forgeInvariant(pending.key.version === key.version, 'FORGE_STORAGE_INCOMPATIBLE', key.id);
-        return pending;
-    }
-
     /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
     read<T>(key: PersistKey<T>): PersistReadResult<T> {
         this.assertOpen();
@@ -167,6 +169,10 @@ export class PersistStore implements PersistStoreContract {
                 seq: pending.seq,
             });
         }
+        return this.readDisk(key);
+    }
+
+    private readDisk<T>(key: PersistKey<T>): PersistReadResult<T> {
         const result = readDualSlot(this.reader, this.prefix, key);
         if (hasReadValue(result)) {
             this.remember(key, result.value, result.seq);
@@ -178,10 +184,8 @@ export class PersistStore implements PersistStoreContract {
     get<T>(key: PersistKey<T>): T {
         this.assertOpen();
         const cached = this.current(key);
-        if (cached !== undefined) {
-            return cached.value as T;
-        }
-        const res = this.read(key);
+        if (cached !== undefined) return cached.value as T;
+        const res = this.readDisk(key);
         forgeInvariant(
             res.status !== 'incompatible',
             'FORGE_STORAGE_INCOMPATIBLE',
@@ -337,12 +341,7 @@ export class ImmediatePersistStore implements PersistStoreContract {
 
     /** 创建使用子前缀的独立即时存储句柄，使用方负责管理该句柄。 */
     in(namespace: string): PersistStoreContract {
-        forgeInvariant(
-            typeof namespace === 'string' && namespace.length > 0 && namespace.length <= 128,
-            'FORGE_STORAGE_NAMESPACE_INVALID',
-            'Namespace must be 1..128 characters',
-        );
-        return new ImmediatePersistStore(`${this.prefix}@ns/${encodeURIComponent(namespace)}/`, this.backend);
+        return new ImmediatePersistStore(childPrefix(this.prefix, namespace), this.backend);
     }
 
     /** 读取值与恢复状态，业务可区分缺失、损坏及版本过新。 */
