@@ -3,9 +3,9 @@ import { registerViews } from '@forge/runtime/cocos-views';
 import type { FeatureBundleInstaller } from '@forge/contracts';
 import type { LobbyInstallContext } from '@code/shared/contracts/app-contract';
 import { LOBBY_ENTRY_CLASS } from '@code/shared/contracts/lobby-contract';
-import { AccountStore } from './account/AccountStore';
-import { HomePage } from './home/LobbyHomePage';
-import { ShopPopup } from './shop/LobbyShopPopup';
+import { AccountStore } from './account/AccountStore.ts';
+import { HomePage } from './home/LobbyHomePage.ts';
+import { ShopPopup } from './shop/LobbyShopPopup.ts';
 
 /** 大厅分包完成安装后的上下文，比启动参数多一个处理商店业务的 AccountStore。 */
 export type LobbyViewContext = LobbyInstallContext<Node> & { readonly account: AccountStore };

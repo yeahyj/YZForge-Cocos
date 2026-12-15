@@ -1,5 +1,5 @@
 import type { ScopeContract, StorageBackend } from '../contracts';
-import { ForgeError, forgeInvariant } from './errors';
+import { ForgeError, forgeInvariant } from './errors.ts';
 
 /** 检查浏览器共享存储是否已通过持锁会话包装，防止直接打开会执行写入或日志重放的存档。 */
 export function assertSessionStorageBackend(disk: StorageBackend): void {

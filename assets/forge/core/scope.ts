@@ -1,5 +1,5 @@
 import type { Disposable, ScopeContract, ScopeSnapshot, SyncDisposable, SyncFn } from './contracts-lifecycle';
-import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors.ts';
 
 let nextScopeId = 0;
 

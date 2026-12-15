@@ -1,6 +1,6 @@
 import type { Disposable } from '../contracts';
 import type { NodeHostAdapter, PooledOverlayHost, RuntimeNode } from './node-host';
-import { NodePool } from './sprite-slot';
+import { NodePool } from './sprite-slot.ts';
 
 // 在覆盖层里复用节点，显示跨界面飞行的奖励图标。
 

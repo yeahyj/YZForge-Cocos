@@ -1,4 +1,4 @@
-import { forgeInvariant } from '../core/errors';
+import { forgeInvariant } from '../core/errors.ts';
 
 // 安全区坐标转换、菜单胶囊避让及布局计算。
 

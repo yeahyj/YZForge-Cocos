@@ -1,5 +1,5 @@
-import { computeChecksum } from '../core/storage';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { computeChecksum } from '../core/storage.ts';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 export {
     type AndroidBackRouterOptions,
     AndroidBackRouter,
@@ -7,7 +7,7 @@ export {
     type DeliveredNativeEvent,
     type NativeOrderedEventBridgeOptions,
     NativeOrderedEventBridge,
-} from './native-events';
+} from './native-events.ts';
 
 import {
     canonicalizeManifestForSignature,
@@ -15,13 +15,13 @@ import {
     type HotUpdateFileEntry,
     type HotUpdateReleaseManifest,
     type HotUpdateBundleEntry,
-} from './hot-update-manifest';
+} from './hot-update-manifest.ts';
 export {
     canonicalizeManifestForSignature,
     type HotUpdateFileEntry,
     type HotUpdateBundleEntry,
     type HotUpdateReleaseManifest,
-} from './hot-update-manifest';
+} from './hot-update-manifest.ts';
 
 /** 热更新对本地文件系统所需的读、写和清理接口。 */
 export interface HotUpdateFsAdapter {

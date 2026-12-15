@@ -1,5 +1,5 @@
 import { forgeInvariant as invariant } from '@forge/core';
-import { IndexedMinHeap } from './work-queue';
+import { IndexedMinHeap } from './work-queue.ts';
 
 /** 离散时钟中等待执行的事件，按绝对微秒、优先级和登记顺序排序。 */
 interface Scheduled<T> {

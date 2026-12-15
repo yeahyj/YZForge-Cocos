@@ -15,9 +15,9 @@ import type {
     ViewKey,
 } from '../contracts';
 import type { RuntimeNode } from './node-host';
-import { WindowStackState } from './window-stack-state';
-import { open } from './window-opening';
-import { closeTop, closeView, dispose } from './window-closing';
+import { WindowStackState } from './window-stack-state.ts';
+import { open } from './window-opening.ts';
+import { closeTop, closeView, dispose } from './window-closing.ts';
 import { Navigation, type NavigationResult, type PageEntry } from './navigation.ts';
 import type { PopupStep, PopupValues, SequenceOptions } from './window-popup-queue';
 

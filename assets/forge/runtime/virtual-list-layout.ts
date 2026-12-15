@@ -1,4 +1,4 @@
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import type { VirtualItemKey, VirtualListLayoutConfig } from '../contracts';
 /** 已填充默认值并完成验证的列表布局，供后续几何计算直接读取。 */
 interface NormalizedLayout<T> {

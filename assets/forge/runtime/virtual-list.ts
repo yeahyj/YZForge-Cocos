@@ -1,5 +1,5 @@
-import { indexVirtualItems, normalizeLayout, VirtualListGeometry } from './virtual-list-layout';
-import { resolveEmbeddedTemplate } from './virtual-list-template';
+import { indexVirtualItems, normalizeLayout, VirtualListGeometry } from './virtual-list-layout.ts';
+import { resolveEmbeddedTemplate } from './virtual-list-template.ts';
 import type {
     ScopeContract,
     VirtualItemKey,
@@ -9,7 +9,7 @@ import type {
     VirtualListSnapshot,
     VirtualSlotContext,
 } from '../contracts';
-import { assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
+import { assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors.ts';
 import type { RuntimeNode, VirtualListHost } from './node-host';
 
 /** 一个可反复绑定不同数据的常驻物理槽位。 */
@@ -77,8 +77,7 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             baseline = { x: currentPos.x, y: currentPos.y };
             BASELINE_ORIGIN_BY_CONTENT.set(this.contentNode, baseline);
         }
-        const originX = baseline.x;
-        const originY = baseline.y;
+        const { x: originX, y: originY } = baseline;
         this.host.setPosition(this.contentNode, originX, originY);
         let items: T[] = [];
         let keys: VirtualItemKey[] = [];
@@ -268,10 +267,10 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             }
 
             const rowCount = geometry.rowCount;
-            const firstVisRow = geometry.firstVisibleRow(scrollOffset);
-            const lastVisRow = geometry.lastVisibleRow(scrollOffset + viewportMain, firstVisRow);
-            const startRow = Math.max(0, firstVisRow - layout.overscanRows);
-            const endRow = Math.min(rowCount - 1, lastVisRow + layout.overscanRows);
+            const first = geometry.firstVisibleRow(scrollOffset);
+            const last = geometry.lastVisibleRow(scrollOffset + viewportMain, first);
+            const startRow = Math.max(0, first - layout.overscanRows);
+            const endRow = Math.min(rowCount - 1, last + layout.overscanRows);
             const startIdx = startRow * layout.columns;
             const endIdx = Math.min(items.length - 1, (endRow + 1) * layout.columns - 1);
             if (
@@ -297,7 +296,9 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             windowCapacity = endIdx - startIdx + 1;
             if (!warming) ensureSlotCapacitySync(windowCapacity);
 
-            for (let i = startIdx; i <= endIdx; i++) {
+            // 数据已经替换，某一行失败也要更新其余可见行，避免同键槽位保留旧回调。
+            let failure: { error: unknown } | undefined;
+            for (let i = startIdx; i <= endIdx && !listScope.disposed; i++) {
                 const k = keys[i];
                 let slot = activeByKey.get(k);
                 if (scrollOnly && slot) continue;
@@ -305,8 +306,13 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                     slot = freeSlots.pop();
                     if (!slot) continue;
                 }
-                bindItemToSlot(slot, i, forceRebindAll || k === updatedKey);
+                try {
+                    bindItemToSlot(slot, i, forceRebindAll || k === updatedKey);
+                } catch (error) {
+                    failure ??= { error };
+                }
             }
+            if (failure) throw failure.error;
         };
 
         const mainItemSize = horizontal ? layout.itemWidth : layout.itemHeight;
@@ -338,7 +344,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             reconcileWindow(forceRebind, undefined, !forceRebind);
         };
 
-        // Synchronous Content position transform listener (Cocos ScrollView moves Content.y / Content.x!)
         listScope.onDispose(
             this.host.onPositionChanged(this.contentNode, (x, y) => {
                 if (syncingPosition || listScope.disposed) return;
@@ -347,7 +352,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
             }),
         );
 
-        // Direct pointer/touch drag listener on viewportNode when no external ScrollView intercepts input
         if (this.host.onDrag)
             listScope.onDispose(
                 this.host.onDrag(this.viewportNode, (deltaX, deltaY) => {

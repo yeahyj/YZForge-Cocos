@@ -13,8 +13,8 @@ import type { AssetCacheContract, ClockDriver, ViewSessionHandle } from '@forge/
 import { createStopwatch, effect } from '@forge/core';
 import type { BattleInstallContext, ToastPort } from '@code/shared/contracts/app-contract';
 import { TbCrops } from '@code/shared/contracts/cfg/schema';
-import { BattleStagePageBinding } from './BattleStagePageBinding';
-import { BattleStageViewModel } from './BattleStageViewModel';
+import { BattleStagePageBinding } from './BattleStagePageBinding.ts';
+import { BattleStageViewModel } from './BattleStageViewModel.ts';
 
 const { ccclass } = _decorator;
 

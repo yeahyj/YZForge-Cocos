@@ -1,6 +1,6 @@
 import { reactiveInspector } from './reactive-inspection.ts';
 import type { SyncFn } from '../contracts';
-import { assertSyncFunction, assertSyncValue } from './errors';
+import { assertSyncFunction, assertSyncValue } from './errors.ts';
 
 /** 信号依赖图中的值提供者，通过版本号决定下游是否需要重算。 */
 export interface ProducerNode {

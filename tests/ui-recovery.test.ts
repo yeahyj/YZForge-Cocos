@@ -7,6 +7,40 @@ import { FlyRewardLayer } from '../assets/forge/runtime/overlays';
 import { VirtualListEngine } from '../assets/forge/runtime/virtual-list';
 import { createMemoryNodeHost } from './helpers/memory-node-host';
 
+it('updates sibling data and listeners when a batch bind fails before them', async () => {
+    const host = createMemoryNodeHost(),
+        owner = new Scope(),
+        content = host.createNode('content');
+    const clicked: string[] = [];
+    host.appendChild(content, host.createNode('template'));
+    const list = new VirtualListEngine(host, host.createNode('view'), content).mount<{ id: number; value: string }>({
+        owner,
+        source: { mode: 'embedded-template' },
+        layout: { itemWidth: 100, itemHeight: 80, overscanRows: 0 },
+        keyOf: (row) => row.id,
+        bindSlot({ data, node, scope }) {
+            if (!data.value) throw Error('bind');
+            node.labelText = data.value;
+            scope.onDispose(node.addClickListener(() => clicked.push(data.value)));
+        },
+    });
+    await list.whenReady();
+    const rows = (first: string, second: string) => [
+        { id: 1, value: first },
+        { id: 2, value: second },
+        { id: 3, value: 'C' },
+    ];
+    list.setItems(rows('A1', 'B1'));
+    assert.throws(() => list.setItems(rows('', 'B2')), /bind/);
+    list.updateItem(0, { id: 1, value: 'A2' });
+    list.scrollToOffset(1);
+    const visible = content.children.filter((n) => n.active);
+    assert.deepEqual(visible.map((n) => n.labelText).sort(), ['A2', 'B2']);
+    for (const node of visible) node.triggerClick();
+    assert.deepEqual(clicked.sort(), ['A2', 'B2']);
+    owner.dispose();
+});
+
 it('rebinds a visible slot after a failed same-key update without a manual refresh', async () => {
     const host = createMemoryNodeHost();
     const owner = new Scope();

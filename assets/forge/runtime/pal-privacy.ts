@@ -9,8 +9,8 @@ import type {
     ScopeContract,
     SyncFn,
 } from '../contracts';
-import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
-import { batch, signal } from '../core/signals';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors.ts';
+import { batch, signal } from '../core/signals.ts';
 
 /** 小游戏宿主提供的隐私授权入口。 */
 export interface MiniGamePrivacyHost {

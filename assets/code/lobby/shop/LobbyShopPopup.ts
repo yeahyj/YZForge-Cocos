@@ -3,15 +3,15 @@ import type { LobbyViewContext } from '../LobbyModuleEntry';
 import { NodePool } from '@forge/runtime';
 import { bindPreviewItem, createCocosNodeHost, watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePopup } from '@forge/runtime/cocos-views';
-import { _decorator, Color, Graphics, Layout, view, type Node } from 'cc';
-import type { AssetCacheContract, ViewSessionHandle } from '@forge/contracts';
+import { _decorator, Color, Graphics, Layout, Mask, Node, ScrollView, UITransform, view } from 'cc';
+import type { AssetCacheContract, ScopeContract, ViewSessionHandle } from '@forge/contracts';
 import { effect, forgeInvariant } from '@forge/core';
 import type { ToastPort } from '@code/shared/contracts/app-contract';
 import { ShopCardStyle, ShopShelf, TbShopItems } from '@code/shared/contracts/cfg/schema';
 import type { AccountStore } from '../account/AccountStore';
-import { LobbyShopPopupBinding } from './LobbyShopPopupBinding';
-import { LobbyShopViewModel } from './LobbyShopViewModel';
-import { ShopGoodsCard } from './ShopGoodsCard';
+import { LobbyShopPopupBinding } from './LobbyShopPopupBinding.ts';
+import { LobbyShopViewModel } from './LobbyShopViewModel.ts';
+import { ShopGoodsCard } from './ShopGoodsCard.ts';
 
 const { ccclass } = _decorator;
 const cardHost = createCocosNodeHost();
@@ -105,14 +105,103 @@ export class LobbyShopPopup extends LobbyShopPopupBinding<void, void, LobbyShopD
             });
         }
 
-        // 触发一次货架 Layout 排版，保证首帧展示对齐
-        for (const shelf of [this.nodeShelfDaily, this.nodeShelfFeatured, this.nodeShelfExchange]) {
-            shelf.getComponent(Layout)?.updateLayout(true);
-        }
+        this.layoutShelves(visualScope);
 
         this.bindClick(this.btnClose, () => {
             void session.finish();
         });
+    }
+
+    /** 保留预制体的单行布局。商品超出货架时按实际卡宽换行，钱包和关闭按钮留在滚动区外。 */
+    private layoutShelves(scope: ScopeContract): void {
+        const shelves = [this.nodeShelfDaily, this.nodeShelfFeatured, this.nodeShelfExchange];
+        const parent = shelves[0].parent!;
+        const width = shelves[0].getComponent(UITransform)!.width;
+        const gap = this.nodeShelfExchange.getComponent(Layout)!.spacingX;
+        const rows = shelves.map((shelf) => {
+            const transform = shelf.getComponent(UITransform)!;
+            const layout = shelf.getComponent(Layout)!;
+            const cards = shelf.children.map((node) => node.getComponent(UITransform)!);
+            return {
+                shelf,
+                transform,
+                layout,
+                cards,
+                height: transform.height,
+                anchor: transform.anchorPoint.clone(),
+                position: shelf.position.clone(),
+                index: shelf.getSiblingIndex(),
+            };
+        });
+        const fits = rows.every(
+            ({ cards, height, shelf }) =>
+                cards.every((card) => card.height <= height) &&
+                (shelf === this.nodeShelfExchange
+                    ? cards.reduce((sum, card) => sum + card.width + gap, -gap) <= width
+                    : cards.length <= 1),
+        );
+        if (fits) {
+            for (const row of rows) row.layout.updateLayout(true);
+            return;
+        }
+
+        const top = rows[0].position.y + rows[0].height / 2;
+        const bottom = rows[2].position.y - rows[2].height / 2;
+        const padding = 8;
+        const height = top - bottom + padding * 2;
+        const makeNode = (name: string, owner: Node, w: number, h: number) => {
+            const node = new Node(name);
+            node.layer = owner.layer;
+            const transform = node.addComponent(UITransform);
+            transform.setAnchorPoint(0.5, 1);
+            transform.setContentSize(w, h);
+            owner.addChild(node);
+            return node;
+        };
+        const root = makeNode('ShopScroll', parent, width + padding * 2, height);
+        root.setPosition(0, top + padding);
+        const viewport = makeNode('View', root, width + padding * 2, height);
+        viewport.addComponent(Mask);
+        const content = makeNode('Content', viewport, width + padding * 2, height);
+        // keepOne 会在下次挂载时重新解析生成绑定，退场后先恢复原路径和布局。
+        scope.onDispose(() => {
+            for (const row of rows) {
+                row.shelf.setParent(parent);
+                row.shelf.setSiblingIndex(row.index);
+                row.shelf.setPosition(row.position);
+                row.transform.setAnchorPoint(row.anchor);
+                row.transform.height = row.height;
+                row.layout.enabled = true;
+            }
+            root.destroy();
+        });
+        let y = padding;
+        for (const { shelf, layout, transform, cards } of rows) {
+            if (!cards.length) continue;
+            layout.enabled = false;
+            shelf.setParent(content);
+            transform.setAnchorPoint(0.5, 1);
+            let x = 0,
+                lineHeight = 0,
+                offset = 0;
+            for (const card of cards) {
+                if (x && x + card.width > width) {
+                    offset += lineHeight + 12;
+                    x = 0;
+                    lineHeight = 0;
+                }
+                card.node.setPosition(x + (card.width - width) / 2, -offset - card.height / 2);
+                x += card.width + gap;
+                lineHeight = Math.max(lineHeight, card.height);
+            }
+            transform.height = offset + lineHeight;
+            shelf.setPosition(0, -y);
+            y += transform.height + 24;
+        }
+        content.getComponent(UITransform)!.height = Math.max(height, y - 24 + padding);
+        const scroll = root.addComponent(ScrollView);
+        scroll.horizontal = false;
+        scroll.content = content;
     }
 
     private resolveTemplate(style: ShopCardStyle): Node {

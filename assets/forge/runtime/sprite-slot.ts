@@ -1,6 +1,6 @@
 import type { AssetCacheContract, AssetKey, AssetLease, Disposable, ScopeContract } from '../contracts';
-import { forgeInvariant } from '../core/errors';
-import { Scope } from '../core/scope';
+import { forgeInvariant } from '../core/errors.ts';
+import { Scope } from '../core/scope.ts';
 import type { AssetCache } from './asset-cache';
 import type { NodeHostAdapter, NodePoolHost, RuntimeNode } from './node-host';
 

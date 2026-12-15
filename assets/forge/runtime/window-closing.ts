@@ -1,5 +1,5 @@
 import type { ManagedViewInstance, OpenResult, ViewKey } from '../contracts';
-import { foregroundDeadline } from '../core/clock';
+import { foregroundDeadline } from '../core/clock.ts';
 import type { ActiveViewRecord } from './ui-manager-types';
 import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
@@ -21,17 +21,17 @@ export async function closeTop<TNode extends RuntimeNode>(
         }
     }
 
-    const cancelPreparing = (layer: 'page' | 'popup') => {
+    const cancelPreparing = (layer: 'page' | 'popup', after = 0) => {
         const latest = Array.from(stack.preparing.values())
             .reverse()
-            .find((request) => request.entry.layer === layer);
+            .find((request) => request.entry.layer === layer && request.entry.instanceId > after);
         if (latest) stack.cleanup(() => latest.scope.dispose());
         return Boolean(latest);
     };
     if (!targetLayer || targetLayer === 'popup') {
-        if (cancelPreparing('popup')) return true;
-        for (let i = stack.popupStack.length - 1; i >= 0; i--) {
-            const topPopup = stack.popupStack[i];
+        const topPopup = stack.popupStack[stack.popupStack.length - 1];
+        if (cancelPreparing('popup', topPopup?.instanceId)) return true;
+        if (topPopup) {
             if (topPopup.state !== 'closing') {
                 await beginTwoPhaseClose(stack, topPopup, Object.freeze({ status: 'cancelled' }));
                 return true;

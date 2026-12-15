@@ -249,7 +249,7 @@ test('blank domains accept only the bootstrap scene and empty installers while r
     const inferred = await runForgeCli(['new', 'store', 'SessionStore'], f.root);
     assert.equal((inferred.summary as any).domain, 'world');
     await f.write('assets/code/world/Head.ts', "import type { TownModuleEntry } from '../town/TownModuleEntry';");
-    await f.write('assets/boot/Bad.ts', "import '../code/town/TownModuleEntry';");
+    await f.write('assets/boot/Bad.ts', "import '../code/town/TownModuleEntry.ts';");
     const broken = await auditForgeProject(f.root);
     assert.deepEqual(broken.diagnostics.map((issue) => issue.code).sort(), [
         'FORGE_BOOT_IMPORTS_FEATURE_BUNDLE',

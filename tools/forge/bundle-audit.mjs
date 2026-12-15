@@ -401,19 +401,22 @@ export async function auditForgeProject(root = process.cwd(), options = {}) {
         }
 
         for (const edge of importsByFile.get(toPosixPath(file))) {
-            if (edge.typeOnly || !edge.spec.startsWith('@')) continue;
-            const mapped = importMap[edge.spec] ?? edge.spec;
+            const relative = /^\.{1,2}\//.test(edge.spec);
+            if (edge.typeOnly || (!relative && !edge.spec.startsWith('@'))) continue;
+            const mapped = relative ? edge.spec : (importMap[edge.spec] ?? edge.spec);
             if (typeof mapped === 'string' && mapped.endsWith('.ts')) continue;
             diagnostics.push(
                 createDiagnostic(
-                    'FORGE_IMPORT_MAP_EXTENSION_REQUIRED',
-                    `Alias "${edge.spec}" must resolve to an explicit .ts target for Cocos 3.8 SystemJS`,
+                    relative ? 'FORGE_RELATIVE_EXTENSION_REQUIRED' : 'FORGE_IMPORT_MAP_EXTENSION_REQUIRED',
+                    `Import "${edge.spec}" must resolve to an explicit .ts target for Cocos 3.8 SystemJS`,
                     {
                         root,
                         file,
                         line: edge.line,
                         column: edge.column,
-                        hint: `Add "${edge.spec}" -> "./assets/...ts" to both import-map.json and tsconfig.json.`,
+                        hint: relative
+                            ? 'Use the explicit .ts file path for this value import or re-export.'
+                            : `Add "${edge.spec}" -> "./assets/...ts" to both import-map.json and tsconfig.json.`,
                     },
                 ),
             );

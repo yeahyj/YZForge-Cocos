@@ -1,5 +1,5 @@
 import type { AssetCacheContract, ClockDriver, QualityTier, ScopeContract } from '../contracts';
-import { forgeInvariant } from '../core/errors';
+import { forgeInvariant } from '../core/errors.ts';
 import type { UIManager } from './ui-manager';
 
 /** 测试环境标签。deviceClass 使用实验室机型分组，避免采集个人标识。 */

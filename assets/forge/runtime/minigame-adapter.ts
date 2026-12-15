@@ -1,5 +1,5 @@
-import { createDiscoveryFeatures } from './minigame-discovery';
-import { ForgeError } from '../core/errors';
+import { createDiscoveryFeatures } from './minigame-discovery.ts';
+import { ForgeError } from '../core/errors.ts';
 import {
     type GameConfig,
     type GamePaymentResult,
@@ -7,16 +7,16 @@ import {
     type PlatformCredential,
     type SdkAdapter,
     SdkError,
-} from './sdk-contracts';
+} from './sdk-contracts.ts';
 import {
     callbackCall,
     type CallbackOptions,
     type MiniGameSdkHost,
     resolveDouyinPaymentPlatform,
     supportsDouyinCustomerService,
-} from './minigame-host';
-import { createDouyinRecorder } from './douyin-recorder';
-import { createBanner, createInterstitial, createRewardedVideo } from './channel-ads';
+} from './minigame-host.ts';
+import { createDouyinRecorder } from './douyin-recorder.ts';
+import { createBanner, createInterstitial, createRewardedVideo } from './channel-ads.ts';
 
 function launchInfo(value: unknown): LaunchInfo {
     const input =

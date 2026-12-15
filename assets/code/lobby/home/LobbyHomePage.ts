@@ -9,8 +9,8 @@ import { BattleStagePageKey, type BattleStageParams } from '@code/shared/contrac
 import { TbShopItems } from '@code/shared/contracts/cfg/schema';
 import { LobbyAssets, LobbyHomePageKey, LobbyRedDots, LobbyShopPopupKey } from '@code/shared/contracts/lobby-contract';
 import type { AccountStore } from '../account/AccountStore';
-import { LobbyHomePageBinding } from './LobbyHomePageBinding';
-import { LobbyHomeViewModel, StageCatalog } from './LobbyHomeViewModel';
+import { LobbyHomePageBinding } from './LobbyHomePageBinding.ts';
+import { LobbyHomeViewModel, StageCatalog } from './LobbyHomeViewModel.ts';
 
 const { ccclass } = _decorator;
 

@@ -1,7 +1,7 @@
 import { game, Game, isValid, Node, screen, view } from 'cc';
 import type { ScopeContract } from '../contracts';
-import { onceCocosFrame } from './cocos-frame';
-import { viewportInvalidator } from './viewport-layout';
+import { onceCocosFrame } from './cocos-frame.ts';
+import { viewportInvalidator } from './viewport-layout.ts';
 
 /** 宿主提供的窗口调整与设备方向事件，可用于触发布局刷新。 */
 interface PlatformViewport {

@@ -6,11 +6,11 @@ import type {
     ScopeContract,
     ServerClockSample,
 } from '../contracts';
-import { dayIndex, dayKey as computeDayKey, nextBoundary, normalizeCalendarRules, validEpoch } from './calendar';
-import { forgeInvariant } from './errors';
-import { ScopedListeners } from './scope';
-import { deferDraftEffect, hasDraftWrites } from './signal-draft';
-import { batch, signal } from './signals';
+import { dayIndex, dayKey as computeDayKey, nextBoundary, normalizeCalendarRules, validEpoch } from './calendar.ts';
+import { forgeInvariant } from './errors.ts';
+import { ScopedListeners } from './scope.ts';
+import { deferDraftEffect, hasDraftWrites } from './signal-draft.ts';
+import { batch, signal } from './signals.ts';
 
 // 按服务端时间判断游戏日和跨日刷新。
 

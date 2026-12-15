@@ -13,9 +13,9 @@ import {
     type Toggle,
 } from 'cc';
 import type { AssetCacheContract, AssetKey, ScopeContract, VirtualListHandle } from '../contracts';
-import { Scope } from '../core/scope';
-import { onCocosFrame } from './cocos-frame';
-import { type BindingSource, type NumberBindingOptions, ViewBindings } from './view-bindings';
+import { Scope } from '../core/scope.ts';
+import { onCocosFrame } from './cocos-frame.ts';
+import { type BindingSource, type NumberBindingOptions, ViewBindings } from './view-bindings.ts';
 import type { MotionOptions, PressOptions, ViewMotion } from './view-motion';
 
 const { ccclass } = _decorator;

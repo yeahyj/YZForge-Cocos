@@ -15,9 +15,9 @@ import {
     Widget,
 } from 'cc';
 import { PREVIEW } from 'cc/env';
-import { Scope } from '../core/scope';
-import { watchCocosViewport } from './cocos-viewport';
-import { forgeInvariant } from '../core/errors';
+import { Scope } from '../core/scope.ts';
+import { watchCocosViewport } from './cocos-viewport.ts';
+import { forgeInvariant } from '../core/errors.ts';
 import {
     computeSafeWidgetOffsets,
     computeSymmetricSafeRect,
@@ -28,7 +28,7 @@ import {
     type MiniGameMenuWindow,
     type SafeInsets,
     type SafeRect,
-} from './safe-area';
+} from './safe-area.ts';
 
 const { ccclass, property, requireComponent, disallowMultiple, executionOrder } = _decorator;
 

@@ -1,5 +1,5 @@
 import type { CalendarRules, CalendarUnit } from '../contracts';
-import { forgeInvariant } from './errors';
+import { forgeInvariant } from './errors.ts';
 
 /** 日历上的跨度，如 { unit: 'month', count: 1 } 表示按日历推后一个月。 */
 

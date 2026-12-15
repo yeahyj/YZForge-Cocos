@@ -23,21 +23,21 @@ import {
     Widget,
 } from 'cc';
 import type { ManagedViewInstance, ScopeContract, ViewSessionHandle } from '../contracts';
-import { SystemClockDriver } from '../core/clock';
-import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors';
-import { loadCocosBundle } from './cocos-assets';
-import { onCocosFrame, onceCocosFrame } from './cocos-frame';
-import { ForgeComponent } from './forge-component';
+import { SystemClockDriver } from '../core/clock.ts';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from '../core/errors.ts';
+import { loadCocosBundle } from './cocos-assets.ts';
+import { onCocosFrame, onceCocosFrame } from './cocos-frame.ts';
+import { ForgeComponent } from './forge-component.ts';
 import type { NodeHostAdapter } from './node-host';
-import { RichTextOrder } from './rich-text-order';
-import { playCocosScaleFadeTransition } from './cocos-transition';
-export { playCocosScaleFadeTransition } from './cocos-transition';
-export { onCocosFrame, onceCocosFrame, type CocosFramePhase } from './cocos-frame';
-export { watchCocosViewport } from './cocos-viewport';
-export { ForgeComponent } from './forge-component';
-export { RichTextOrder } from './rich-text-order';
-export { createCocosAssetDriver } from './cocos-assets';
-export { createCocosNativeEventBridge, bindCocosAndroidBackKey, createCocosAudioBackend } from './cocos-native';
+import { RichTextOrder } from './rich-text-order.ts';
+import { playCocosScaleFadeTransition } from './cocos-transition.ts';
+export { playCocosScaleFadeTransition } from './cocos-transition.ts';
+export { onCocosFrame, onceCocosFrame, type CocosFramePhase } from './cocos-frame.ts';
+export { watchCocosViewport } from './cocos-viewport.ts';
+export { ForgeComponent } from './forge-component.ts';
+export { RichTextOrder } from './rich-text-order.ts';
+export { createCocosAssetDriver } from './cocos-assets.ts';
+export { createCocosNativeEventBridge, bindCocosAndroidBackKey, createCocosAudioBackend } from './cocos-native.ts';
 
 const { ccclass, property } = _decorator;
 

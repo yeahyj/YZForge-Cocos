@@ -1,9 +1,9 @@
 import type { Disposable, QualityTier, ScopeContract, FixedStepClockContract } from '../contracts';
-import { forgeInvariant } from '../core/errors';
+import { forgeInvariant } from '../core/errors.ts';
 import type { NodeHostAdapter, RuntimeNode } from './node-host';
 import type { Point2D } from './fly-reward-layer';
-export { type ToastShowOptions, type ToastQueueOptions, ToastQueue } from './toast-queue';
-export { type Point2D, type FlyRewardRequest, type FlyRewardLayerOptions, FlyRewardLayer } from './fly-reward-layer';
+export { type ToastShowOptions, type ToastQueueOptions, ToastQueue } from './toast-queue.ts';
+export { type Point2D, type FlyRewardRequest, type FlyRewardLayerOptions, FlyRewardLayer } from './fly-reward-layer.ts';
 
 // 命中反馈的闪烁、震动和停顿。
 

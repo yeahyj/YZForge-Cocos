@@ -8,6 +8,8 @@
 2. 需要新树形时，将贴图加入战斗资源包，在 [battle-contract.ts](../assets/code/shared/contracts/battle-contract.ts) 给 `BattleAssets` 和 `resolveRipeTreeAsset` 补上对应资源键。
 3. 执行 `npm run generate` 和 `npm run verify`。打开大厅，超过三关后前两个按钮用于选关，第三个按钮显示页码并翻页，末页可回首页。翻页自动选中该页第一关。大厅提示首次可采摘时间，作物成熟且采摘员到达后即可采摘。
 
+作物表的 `##type` 使用 Luban 的 `int#range=[1,2147483647]` 约束成熟时间、单颗金币和单次产量。[forge.config.json](../forge.config.json) 中的 `luban.safeProducts.crops` 还会检查单次收益乘积在 JavaScript 安全整数范围内。单行编辑预检、写表、生成和过期检查都会执行这两项校验。
+
 [Luban 配置](../forge.config.json) 的 `luban.projections.stages` 从严格导出的 `crops` 中按顺序选出 `stageId`、`name`、`growMs`。这些字段决定大厅标题、提示与开局参数。原表和索引在同一次生成中落盘，参与相同的路由、过期检测和资产身份校验。
 
 | 使用方 | 生成文件                              | 加载与查询                                                                                                |
@@ -24,6 +26,10 @@
 - `RuleUnlockAfter` 在指定前置商品成功购买一次后解锁。
 - `RuleFirstBonus` 对首次成功购买应用奖励倍率。余额不足或事务失败不会消耗首购资格。
 - `RuleLimit` 支持每日和终身限购。每日单次免费商品按商品编号与游戏日期生成固定收据，跨天由游戏日历驱动。单次与多次额度共享每日计数，从 1 次上调至 2 次时，已领过的玩家当天还能再领 1 次。
+
+每件商品保留最近 31 个有记录的游戏日，使用同一日历规则下按日期排序的键。校时返回旧日时沿用原计数，已归档日期返回 `pending-recovery`。首次读取 v1 记录时迁移其唯一的日期与次数，早期版本已覆盖的日期无法从这一记录重建。限购和首购记录按有效序号选择主备槽，同序冲突等待核对。
+
+货架容纳得下时使用预制体布局。超出时按卡片宽度换行，三个货架共享纵向滚动区，钱包和关闭按钮固定。执行 `npm run test:preview` 会临时增加两件商品并验证滚动、关闭和恢复默认布局，不会写入商品表。
 
 [AccountStore](../assets/code/lobby/account/AccountStore.ts) 的 `inspectGoods` 读取展示信号，`purchase` 在事务内重新读取当前次数、余额和原订单。两条路径都把快照交给纯函数 [evaluatePurchase](../assets/code/lobby/account/ShopPurchase.ts)。它依次处理待核对、前置解锁、限购和余额，并用 `planExchange` 先校验支付能力再计入奖励。同币种兑换也不能提前花掉本次奖励。
 

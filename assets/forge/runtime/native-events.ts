@@ -1,6 +1,6 @@
 import type { BackRouteAction, ClockDriver, Disposable, ScopeContract, UIManagerContract } from '../contracts';
-import { ScopedListeners } from '../core/scope';
-import { forgeInvariant } from '../core/errors';
+import { ScopedListeners } from '../core/scope.ts';
+import { forgeInvariant } from '../core/errors.ts';
 
 // 系统返回键先检查拦截输入的覆盖层，再处理弹窗和非根页面，最后进入渠道退出确认。
 

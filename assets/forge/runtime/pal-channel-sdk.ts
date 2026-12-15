@@ -7,9 +7,9 @@ import {
     type IapRecoveryMachineOptions,
     type IapPlatformDriver,
     type CashierInvokeResult,
-} from './iap-recovery';
+} from './iap-recovery.ts';
 import type { ChannelCashier } from './sdk-contracts';
-import { ChannelSdkSession } from './channel-sdk-session';
+import { ChannelSdkSession } from './channel-sdk-session.ts';
 
 export type { ChannelCashier };
 /** 渠道依赖类型与内部构造参数保持同源。 */
@@ -65,18 +65,29 @@ export class GameSdk implements Disposable {
     createPurchases<T, P>(
         options: Omit<IapRecoveryMachineOptions<T, P>, 'driver'> & { readonly driver: ChannelPurchaseDriver },
     ): IapRecoveryMachine<T, P> {
-        return new IapRecoveryMachine({
-            ...options,
-            privacy: options.privacy ?? this.sdk.privacy,
-            driver: {
-                queryUnfinishedTransactions: () => options.driver.queryUnfinishedTransactions(),
-                finishTransaction: (orderId, token) => options.driver.finishTransaction(orderId, token),
-                presentCashier: (use) =>
-                    this.sdk.presentCashier((cashier) =>
-                        use((orderId, productId) => options.driver.requestPayment(orderId, productId, cashier)),
-                    ),
+        const { sdk } = this;
+        return new IapRecoveryMachine(
+            {
+                ...options,
+                privacy: options.privacy ?? this.sdk.privacy,
+                driver: {
+                    queryUnfinishedTransactions: () => options.driver.queryUnfinishedTransactions(),
+                    finishTransaction: (orderId, token) => options.driver.finishTransaction(orderId, token),
+                    presentCashier: (use) =>
+                        this.sdk.presentCashier((cashier) =>
+                            use((orderId, productId) => options.driver.requestPayment(orderId, productId, cashier)),
+                        ),
+                },
             },
-        });
+            {
+                get closed() {
+                    return sdk.operations.isClosed || sdk.owner.disposed;
+                },
+                track(task) {
+                    void sdk.calls.track(task, 'iap');
+                },
+            },
+        );
     }
 
     /**
@@ -212,8 +223,8 @@ export {
     type SdkIntegrationContext,
     type SdkIntegrationFactory,
     type SdkPlatformRegistration,
-} from './sdk-contracts';
-export { resolveSdkRuntime } from './sdk-lifecycle';
+} from './sdk-contracts.ts';
+export { resolveSdkRuntime } from './sdk-lifecycle.ts';
 export {
     type AdWindow,
     type MiniGameBanner,
@@ -222,12 +233,12 @@ export {
     createInterstitial,
     bannerPosition,
     createBanner,
-} from './channel-ads';
+} from './channel-ads.ts';
 export type { MiniGameSdkHost } from './minigame-host';
-export { createMiniGameSdkAdapter } from './minigame-adapter';
+export { createMiniGameSdkAdapter } from './minigame-adapter.ts';
 export {
     createMockSdkAdapter,
     createPlatformSdkAdapter,
     createSdkScenario,
     type SdkScenarioCall,
-} from './sdk-platforms';
+} from './sdk-platforms.ts';

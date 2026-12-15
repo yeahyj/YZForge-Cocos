@@ -1,9 +1,9 @@
 import type { ClockDriver, ReadonlySignal, ScopeContract, SecondTickerContract } from '../contracts';
-import { ForgeError, forgeInvariant } from './errors';
-import { ScopedListeners } from './scope';
-import { batch, signal } from './signals';
-export { CalendarClock } from './calendar-clock';
-export { type FixedStepClockOptions, FixedStepClock } from './simulation-clock';
+import { ForgeError, forgeInvariant } from './errors.ts';
+import { ScopedListeners } from './scope.ts';
+import { batch, signal } from './signals.ts';
+export { CalendarClock } from './calendar-clock.ts';
+export { type FixedStepClockOptions, FixedStepClock } from './simulation-clock.ts';
 
 /** 为业务时钟提供单调计时、设备时间和前后台通知。 */
 

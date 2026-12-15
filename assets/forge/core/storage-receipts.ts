@@ -12,11 +12,11 @@ import type {
     StorageBackend,
 } from '../contracts';
 import type { TransactionalPersistStore } from './storage';
-import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
-import { computed, signal, untracked } from './signals';
-import { ReceiptObservers } from './storage-observers';
-import { ReceiptArchive, type ArchiveIndex } from './storage-archive';
-import { computeChecksum, hasReadValue, readDualSlot, writeDualSlot } from './storage-envelope';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors.ts';
+import { computed, signal, untracked } from './signals.ts';
+import { ReceiptObservers } from './storage-observers.ts';
+import { ReceiptArchive, type ArchiveIndex } from './storage-archive.ts';
+import { computeChecksum, hasReadValue, readDualSlot, writeDualSlot } from './storage-envelope.ts';
 
 /** 一次持久提交中的业务状态、收据序号与保留的订单记录。 */
 interface DurableReceiptLedger<TState> {

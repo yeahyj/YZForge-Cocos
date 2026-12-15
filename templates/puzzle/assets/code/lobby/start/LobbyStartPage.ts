@@ -2,11 +2,11 @@ import { _decorator, type Node } from 'cc';
 import { definePage } from '@forge/runtime/cocos-views';
 import type { ViewSessionHandle } from '@forge/contracts';
 import { StartPageKey, startPrefab, InfoPopupKey, type StartContext } from '@code/shared/contracts/app-contract';
-import { LobbyStartPageBinding } from './LobbyStartPageBinding';
-import { fit, paint } from './style';
+import { LobbyStartPageBinding } from './LobbyStartPageBinding.ts';
+import { fit, paint } from './style.ts';
 import { effect } from '@forge/core';
-import { LightsStore } from './LightsStore';
-import { LightsViewModel } from './LightsViewModel';
+import { LightsStore } from './LightsStore.ts';
+import { LightsViewModel } from './LightsViewModel.ts';
 
 const { ccclass } = _decorator;
 /** 初始页面。 */

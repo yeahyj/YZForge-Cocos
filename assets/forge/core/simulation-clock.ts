@@ -1,5 +1,5 @@
 import type { FixedStepClockContract, ScopeContract, SimStepResult } from '../contracts';
-import { forgeInvariant } from './errors';
+import { forgeInvariant } from './errors.ts';
 
 // 游戏模拟的固定步长、时间倍率与命中停顿。
 

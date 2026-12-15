@@ -1,9 +1,9 @@
 import { _decorator, Node } from 'cc';
 import type { UIManager } from '@forge/runtime';
 import { createCocosApp } from '../forge/runtime/cocos-app.ts';
-import { showStartupError } from './BootFeedback';
+import { showStartupError } from './BootFeedback.ts';
 import { ForgeComponent } from '@forge/runtime/forge-component';
-import { launch, savePrefix } from './Project';
+import { launch, savePrefix } from './Project.ts';
 const { ccclass, property } = _decorator;
 
 /** 启动应用，交由 Project 组装实际游戏。 */

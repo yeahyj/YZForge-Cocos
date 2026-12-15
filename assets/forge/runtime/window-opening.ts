@@ -10,12 +10,12 @@ import type {
     ViewSessionHandle,
     OpenArgs,
 } from '../contracts';
-import { ForgeError, assertSyncValue, isPromiseLike } from '../core/errors';
+import { ForgeError, assertSyncValue, isPromiseLike } from '../core/errors.ts';
 import type { TimingSample } from './telemetry';
 import type { ActiveViewRecord } from './ui-manager-types';
 import type { RuntimeNode } from './node-host';
 import type { WindowStackState } from './window-stack-state';
-import { beginTwoPhaseClose } from './window-closing';
+import { beginTwoPhaseClose } from './window-closing.ts';
 
 // 只在被覆盖时挂起。关闭页面也会唤醒这里的等待，使挂载流程能正常退出。
 function waitForResume<TNode extends RuntimeNode>(record: ActiveViewRecord<unknown, unknown, TNode>) {

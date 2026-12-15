@@ -1,6 +1,6 @@
 import type { ClockDriver, PersistKey, PersistStoreContract, ScopeContract } from '../contracts';
-import { foregroundDeadline } from '../core/clock';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { foregroundDeadline } from '../core/clock.ts';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 export {
     type FocusRect,
     type FocusShape,
@@ -12,8 +12,8 @@ export {
     isPointInsideFocus,
     type GuideTargetLease,
     GuideTargetRegistry,
-} from './guide-focus';
-export { type GuideFocusStepOptions, CutoutFocusController } from './guide-cutout';
+} from './guide-focus.ts';
+export { type GuideFocusStepOptions, CutoutFocusController } from './guide-cutout.ts';
 
 // 引导按步骤运行，使用带版本的断点恢复进度。
 

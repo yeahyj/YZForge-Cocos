@@ -1,5 +1,5 @@
 import type { NotPromise, PersistKey, PrivacyGateContract } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import type { ReceiptStore } from '../core/storage-receipts';
 
 /** 平台仍等待处理的一笔交易，用订单号、商品号及渠道票据进行恢复。 */
@@ -103,7 +103,11 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
     private recoveringPromise: Promise<number> | null = null;
 
     /** 以某个账本、收款人及渠道建立恢复流程。 */
-    constructor(private readonly opts: IapRecoveryMachineOptions<TState, TPayload>) {
+    constructor(
+        private readonly opts: IapRecoveryMachineOptions<TState, TPayload>,
+        private readonly session?: { readonly closed: boolean; track(task: Promise<unknown>): void },
+    ) {
+        this.assertOpen();
         const { store, channel, recipientId } = opts;
         forgeInvariant(
             recipientId.length > 0 && channel.length > 0,
@@ -138,6 +142,10 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         };
     }
 
+    private assertOpen(): void {
+        forgeInvariant(!this.session?.closed, 'FORGE_SCOPE_DISPOSED', 'Payment session has closed');
+    }
+
     private saveTicket(tx: PlatformIapTransaction, verified: boolean): void {
         const journal = this.opts.store.journal;
         journal.transaction(() => {
@@ -165,6 +173,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
 
     /** 使用稳定订单号发起或重试购买。只在 committed 时展示本次新增权益，待核对时保留原单。 */
     async purchase(orderId: string, productId: string, payload: TPayload): Promise<IapPurchaseResult<TState>> {
+        this.assertOpen();
         this.opts.privacy?.assertConsented('iap.purchase');
         const active = this.inFlightByOrder.get(orderId);
         if (active) {
@@ -178,12 +187,14 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             }
             return result.status === 'committed' ? this.result(orderId, 'duplicate') : result;
         }
-        return this.runOrder(orderId, () => this.executePurchase(orderId, productId, payload));
+        const task = this.runOrder(orderId, () => this.executePurchase(orderId, productId, payload));
+        this.session?.track(task);
+        return task;
     }
 
     private runOrder(orderId: string, work: () => Promise<IapPurchaseResult<TState>>) {
         const task = Promise.resolve()
-            .then(work)
+            .then(() => (this.session?.closed ? this.result(orderId, 'pending-recovery') : work()))
             .catch((error: unknown) => {
                 if (!(error instanceof ForgeError && error.code === 'FORGE_RECEIPT_UNCERTAIN')) throw error;
                 this.opts.onRecoveryError?.(orderId, error);
@@ -199,6 +210,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         privacy?.assertConsented('iap.purchase');
         if (this.checkProduct(orderId, productId)) {
             const platform = await driver.queryUnfinishedTransactions().catch(() => []);
+            if (this.session?.closed) return this.result(orderId, 'pending-recovery');
             const tx = this.pendingTickets(platform).get(orderId)?.values().next().value;
             if (tx) this.checkProduct(orderId, tx.productId);
             return this.settle(orderId, productId, tx?.channelToken);
@@ -271,6 +283,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
 
     private async finish(orderId: string, status: IapPurchaseResult<TState>['status'], token?: string) {
         if (token) {
+            if (this.session?.closed) return this.result(orderId, 'pending-recovery');
             this.opts.privacy?.assertConsented('iap.finishTransaction');
             const { journal } = this.opts.store;
             try {
@@ -289,6 +302,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
     }
 
     private async settle(orderId: string, productId: string, channelToken?: string) {
+        if (this.session?.closed) return this.result(orderId, 'pending-recovery');
         const { store, channel, recipientId, privacy } = this.opts;
         privacy?.assertConsented('iap.verify');
         const receipt = this.checkProduct(orderId, productId);
@@ -318,6 +332,8 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         )
             return this.result(orderId, 'pending-recovery');
 
+        // 关闭期间只保留未完成的票据，下一会话重新验单。迟到的成功结果不能发奖。
+        if (this.session?.closed) return this.result(orderId, 'pending-recovery');
         privacy?.assertConsented('iap.verify');
         const status = store.journal.transaction(() => {
             const current = this.checkProduct(orderId, productId);
@@ -343,11 +359,14 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
 
     /** 核对平台未完成交易、本地待确认票据及订单，返回此次得到提交或取消结果的数量。 */
     async recoverPendingOrders(): Promise<number> {
+        this.assertOpen();
         this.opts.privacy?.assertConsented('iap.recoverPendingOrders');
-        if (!this.recoveringPromise)
+        if (!this.recoveringPromise) {
             this.recoveringPromise = this.runRecoveryPass().finally(() => {
                 this.recoveringPromise = null;
             });
+            this.session?.track(this.recoveringPromise);
+        }
         return this.recoveringPromise;
     }
 
@@ -358,6 +377,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
             report(channel, error);
             return [];
         });
+        if (this.session?.closed) return 0;
         const tickets = this.pendingTickets(platform);
         const pending: { orderId: string; productId: string; channelToken?: string }[] = [];
         for (const receipt of store.listPending())
@@ -365,6 +385,7 @@ export class IapRecoveryMachine<TState, TPayload = unknown> {
         for (const group of tickets.values()) for (const tx of group.values()) pending.push(tx);
         const resolved = new Set<string>();
         for (const tx of pending) {
+            if (this.session?.closed) break;
             if (this.inFlightByOrder.has(tx.orderId)) continue;
             try {
                 const result = await this.runOrder(tx.orderId, () =>

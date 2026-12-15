@@ -282,6 +282,8 @@ export interface StorageBackend {
  * ```
  */
 export interface PersistKey<T> {
+    /** 经济资格等关键记录使用 newest 比较双槽序号，同序冲突时返回 corrupted。普通偏好默认优先主槽。 */
+    readonly readMode?: 'primary' | 'newest';
     /** 命名空间内的稳定标识，业务键以普通字符开头。 */
     readonly id: string;
     /** 当前数据格式版本，从正整数开始。 */

@@ -1,6 +1,6 @@
 import type { OpenArgs, OpenResult, ReadonlySignal, UIManagerContract, ViewKey } from '@forge/contracts';
 import { batch, forgeInvariant, signal, type Scope, type TransactionalPersistStore } from '@forge/core';
-import { ScopedListeners } from '../core/scope';
+import { ScopedListeners } from '../core/scope.ts';
 import { featureRegistrar } from './feature-loader.ts';
 
 /** 一次登录绑定的存档和窗口归属。相同玩家重新登录也会得到新的作用域。 */

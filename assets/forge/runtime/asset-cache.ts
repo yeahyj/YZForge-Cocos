@@ -11,7 +11,7 @@ import type {
 import { AssetLoadQueue } from './asset-queue.ts';
 import { AssetInspection, assetNowMs } from './asset-inspection.ts';
 import { AssetDriver, type AssetBackendDriver, type AssetCacheOptions, type CacheRecord } from './asset-driver.ts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 
 export type { AssetBackendDriver, AssetCacheOptions, LoadedAssetPayload } from './asset-driver.ts';
 

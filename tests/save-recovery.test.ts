@@ -277,6 +277,40 @@ const countKey: PersistKey<number> = {
     validate: (v): v is number => Number.isSafeInteger(v),
 };
 
+it('rejects async receipt callbacks before invocation, including nested transactions and microtasks', async () => {
+    const { disk } = memory();
+    const store = TransactionalPersistStore.open(disk, 's:');
+    const options = { ledgerId: 'reward', initialState: () => 0, validateState: countKey.validate };
+    const ledger = store.openLedger(options);
+    let invoked = false;
+    const apply = async (amount: number) => {
+        invoked = true;
+        await Promise.resolve();
+        store.set(countKey, amount);
+    };
+    assert.throws(
+        () =>
+            store.transaction(() => {
+                store.set(countKey, 5);
+                // @ts-expect-error 收据关联写入只允许同步回调，运行期也要在调用前拒绝。
+                assert.throws(() => store.commitReceipt(ledger, order('bad'), apply), {
+                    code: 'FORGE_ASYNC_FORBIDDEN',
+                });
+            }),
+        { code: 'FORGE_ASYNC_FORBIDDEN' },
+    );
+    await Promise.resolve();
+    assert.equal(invoked, false);
+    store.flush();
+    store.dispose();
+    const cold = TransactionalPersistStore.open(disk, 's:');
+    const reopened = cold.openLedger(options);
+    assert.equal(reopened.getState(), 0);
+    assert.equal(reopened.getReceipt('bad'), undefined);
+    assert.equal(cold.get(countKey), 0);
+    cold.dispose();
+});
+
 it('orders cached preferences, frame flushes and deletes after a cold committed WAL', () => {
     for (const next of ['get', 'set', 'remove'] as const) {
         const { disk, files } = memory();

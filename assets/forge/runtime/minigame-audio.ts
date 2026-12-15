@@ -6,7 +6,7 @@ import {
     disposeAudioResources,
     type MiniGameAudioBackendOptions,
     type MiniGameInnerAudioContext,
-} from './audio-backend';
+} from './audio-backend.ts';
 
 /** 创建使用小游戏 InnerAudioContext 的音频后端，可为特殊资产提供地址解析函数。 */
 export function createMiniGameAudioBackend(options: MiniGameAudioBackendOptions): AudioBackendDriver {

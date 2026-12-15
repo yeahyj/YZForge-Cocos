@@ -1,4 +1,4 @@
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 import type { HttpAbortSignal } from './http';
 
 /** 渠道平台标识，支持内建实现和项目自行登记的宿主。 */

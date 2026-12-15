@@ -1,4 +1,4 @@
-import { forgeInvariant } from '../../core/errors';
+import { forgeInvariant } from '../../core/errors.ts';
 
 /** 将任务加入队尾，队满时返回 false，成功入队返回 true。 */
 export function enqueueWork<T>(queue: T[], capacity: number, job: T): boolean {

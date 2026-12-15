@@ -6,11 +6,11 @@ import type {
     ReadonlySignal,
     ScopeContract,
 } from '../contracts';
-import { foregroundDeadline } from '../core/clock';
+import { foregroundDeadline } from '../core/clock.ts';
 import type { ChannelSdkSession } from './channel-sdk-session';
-import { createOperationController } from './http';
-import { Scope } from '../core/scope';
-import { signal } from '../core/signals';
+import { createOperationController } from './http.ts';
+import { Scope } from '../core/scope.ts';
+import { signal } from '../core/signals.ts';
 
 // 激励视频按阶段限制重复展示，使用前台时钟处理超时。原生展示真正结束后释放全屏占用与游戏音频暂停。
 

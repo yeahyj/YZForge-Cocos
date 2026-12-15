@@ -1,4 +1,4 @@
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 
 /** 相对节点选择器需要的最小层级查询能力。 */
 interface ChildHierarchy<T> {

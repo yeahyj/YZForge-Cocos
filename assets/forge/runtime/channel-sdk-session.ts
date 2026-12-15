@@ -1,6 +1,6 @@
-import { channelRewardedAds, type RewardedAdController, type RewardedAdOutcome } from './rewarded-ads';
+import { channelRewardedAds, type RewardedAdController, type RewardedAdOutcome } from './rewarded-ads.ts';
 import type { AudioEngineContract, ClockDriver, PrivacyGateContract, ScopeContract } from '../contracts';
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 import {
     type BannerHandle,
     type GameConfig,
@@ -18,11 +18,11 @@ import {
     type SdkRuntime,
     type SdkSimulation,
     type ShareResult,
-} from './sdk-contracts';
-import { emptyLaunch } from './sdk-lifecycle';
-import { SdkInvocations } from './sdk-invocation';
-import { SessionBanners, SessionFullscreen, adUnitId, assertActiveScope, unsupported } from './sdk-scheduling';
-import { SdkOperations } from './sdk-operations';
+} from './sdk-contracts.ts';
+import { emptyLaunch } from './sdk-lifecycle.ts';
+import { SdkInvocations } from './sdk-invocation.ts';
+import { SessionBanners, SessionFullscreen, adUnitId, assertActiveScope, unsupported } from './sdk-scheduling.ts';
+import { SdkOperations } from './sdk-operations.ts';
 
 /** 渠道会话的内部实现。游戏代码从 GameSdk 访问同一组登录、支付、广告和生命周期入口。 */
 export class ChannelSdkSession {

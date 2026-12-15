@@ -1,5 +1,5 @@
 import type { AssetLoadPriority, ScopeContract } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import type { CacheRecord, LoadedAssetPayload } from './asset-driver.ts';
 import { assetNowMs } from './asset-inspection.ts';
 

@@ -1,6 +1,6 @@
 import type { Disposable, QualityTier, ScopeContract } from '../contracts';
-import { assertSyncValue, forgeInvariant } from '../core/errors';
-import { effect, untracked } from '../core/signals';
+import { assertSyncValue, forgeInvariant } from '../core/errors.ts';
+import { effect, untracked } from '../core/signals.ts';
 
 /** 数值补间时长按毫秒计算。默认使用先快后慢的三次缓动。 */
 export interface MotionOptions {

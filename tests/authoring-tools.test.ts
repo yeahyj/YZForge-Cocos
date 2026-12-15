@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
@@ -30,6 +30,23 @@ test('validates keyed Excel edits with the data and Luban definitions in separat
     const fixtureTables = join(work, relative(root, tables));
     await cp(dirname(conf), dirname(config.conf), { recursive: true });
     await cp(tables, fixtureTables, { recursive: true });
+    const cropBook = join(fixtureTables, 'crops.xlsx');
+    const baseline = await readFile(cropBook);
+    for (const [set, value] of [
+        ['growMs', '0'],
+        ['goldPerFruit', '-1'],
+        ['yieldCount', '0'],
+    ]) {
+        const result = await tableCommand(root, config, { name: 'TbCrops', key: '103', set, value, write: true });
+        assert.equal(result.diagnostics[0].code, 'FORGE_LUBAN_ERROR');
+        assert.ok(result.diagnostics[0].message.includes('TbCrops[103].' + set));
+        assert.deepEqual(await readFile(cropBook), baseline);
+    }
+    const cropEdit = { name: 'TbCrops', key: '103', value: '2147483647', write: true };
+    assert.equal((await tableCommand(root, config, { ...cropEdit, set: 'goldPerFruit' })).summary.written, true);
+    const overflow = await tableCommand(root, config, { ...cropEdit, set: 'yieldCount' });
+    assert.equal(overflow.diagnostics[0].code, 'FORGE_LUBAN_PRODUCT');
+    await writeFile(cropBook, baseline);
     const read = { name: 'TbShopItems', key: '1002' };
     const query = await tableCommand(root, config, read);
     assert.deepEqual(query.diagnostics, []);

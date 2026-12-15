@@ -105,7 +105,7 @@ export {
     type QualityProfile,
     type MemoryPressureLevel,
     type MemoryReliefReport,
-} from './core/contracts-services';
+} from './core/contracts-services.ts';
 
 /** 由分包入口类实现，注册产生的句柄应交给上下文中的作用域。 */
 export interface FeatureBundleInstaller<C> {

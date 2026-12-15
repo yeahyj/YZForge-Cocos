@@ -1,5 +1,5 @@
 import type { RuntimeTiming, TimingPhase } from '../contracts';
-import { forgeInvariant } from '../core/errors';
+import { forgeInvariant } from '../core/errors.ts';
 
 /** 一次可分阶段记录的计时会话，通过 end 结束并写入采样器。 */
 export interface TimingSample {

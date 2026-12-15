@@ -2,8 +2,8 @@ import { _decorator, Color, Graphics, type Node } from 'cc';
 import { definePopup } from '@forge/runtime/cocos-views';
 import type { ViewSessionHandle } from '@forge/contracts';
 import { InfoPopupKey, infoPrefab, type StartContext } from '@code/shared/contracts/app-contract';
-import { LobbyInfoPopupBinding } from './LobbyInfoPopupBinding';
-import { fit, paint } from './style';
+import { LobbyInfoPopupBinding } from './LobbyInfoPopupBinding.ts';
+import { fit, paint } from './style.ts';
 
 const { ccclass } = _decorator;
 /** 可复用的说明弹窗。 */

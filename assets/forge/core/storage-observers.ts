@@ -1,7 +1,7 @@
 import type { Signal } from '../contracts';
-import { activeConsumer, linkProducerToConsumer, type ProducerNode } from './signal-dependencies';
-import { readSignalDraft, stageSignalWrite } from './signal-draft';
-import { signal } from './signals';
+import { activeConsumer, linkProducerToConsumer, type ProducerNode } from './signal-dependencies.ts';
+import { readSignalDraft, stageSignalWrite } from './signal-draft.ts';
+import { signal } from './signals.ts';
 
 // 只保留最近变动的订单号和版本。更久未读取的冷 computed 下次访问时重新核对，绝不漏掉变更。
 const HISTORY_LIMIT = 64;

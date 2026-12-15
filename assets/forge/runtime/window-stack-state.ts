@@ -7,17 +7,17 @@ import type {
     ViewDescriptor,
 } from '../contracts';
 
-import { Scope } from '../core/scope';
-import { signal } from '../core/signals';
+import { Scope } from '../core/scope.ts';
+import { signal } from '../core/signals.ts';
 
 import type { ViewRegistration, ActiveViewRecord, PooledViewEntry } from './ui-manager-types';
 
 import type { RuntimeNode } from './node-host';
-import { OVERLAY_ORDER, type UIManagerOptions } from './ui-manager-options';
-import { forgeInvariant } from '../core/errors';
-import { PopupQueue } from './window-popup-queue';
+import { OVERLAY_ORDER, type UIManagerOptions } from './ui-manager-options.ts';
+import { forgeInvariant } from '../core/errors.ts';
+import { PopupQueue } from './window-popup-queue.ts';
 import { WindowBundles } from './window-bundles.ts';
-import { beginTwoPhaseClose } from './window-closing';
+import { beginTwoPhaseClose } from './window-closing.ts';
 
 function toEntrySnapshot<TNode extends RuntimeNode>(
     rec: ActiveViewRecord<unknown, unknown, TNode>,
@@ -369,11 +369,18 @@ export class WindowStackState<TNode extends RuntimeNode = RuntimeNode> {
     buildSnapshot(): UIStackSnapshot {
         const pending = Array.from(this.preparing.values(), (request) => request.entry);
         const preparing = (layer: UIStackEntrySnapshot['layer']) => pending.filter((entry) => entry.layer === layer);
+        // 保持已挂载弹窗的实际层级，较早的准备请求不能遮住后来已经入场的栈顶。
+        const popups = this.popupStack.map((record) => toEntrySnapshot(record));
+        for (const entry of preparing('popup')) {
+            let index = popups.length;
+            while (index > 0 && popups[index - 1].instanceId > entry.instanceId) index--;
+            popups.splice(index, 0, entry);
+        }
         return Object.freeze({
             scene: this.activeScene ? toEntrySnapshot(this.activeScene) : null,
             pendingScene: preparing('scene')[0] ?? (this.candidateScene ? toEntrySnapshot(this.candidateScene) : null),
             pages: Object.freeze(this.pageStack.map((r) => toEntrySnapshot(r)).concat(preparing('page'))),
-            popups: Object.freeze(this.popupStack.map((r) => toEntrySnapshot(r)).concat(preparing('popup'))),
+            popups: Object.freeze(popups),
             overlays: Object.freeze(this.overlayList.map((r) => toEntrySnapshot(r)).concat(preparing('overlay'))),
             queuedPopups: this.popupQueue.size,
             pooledViews: Object.freeze(Array.from(this.idlePool.keys())),

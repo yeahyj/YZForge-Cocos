@@ -1,6 +1,6 @@
 import type { ScopeContract } from '../contracts';
-import { ForgeError } from '../core/errors';
-import { type LaunchInfo, SdkError, type SdkPlatformRegistration, type SdkRuntime } from './sdk-contracts';
+import { ForgeError } from '../core/errors.ts';
+import { type LaunchInfo, SdkError, type SdkPlatformRegistration, type SdkRuntime } from './sdk-contracts.ts';
 
 /** 检测已登记的平台，合并实际宿主与预览标记。没有匹配时采用传入的默认环境。 */
 export function resolveSdkRuntime(

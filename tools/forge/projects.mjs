@@ -160,6 +160,7 @@ async function configure(root, stage, template, game) {
         project.preview = { home: 'lobby.start', openButton: 'btn_open' };
         delete project.luban.dataRoutes;
         delete project.luban.projections;
+        delete project.luban.safeProducts;
         starterAliases(root, mappings, tsconfig);
     }
     const file = join(stage, 'assets/boot/Project.ts');

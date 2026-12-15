@@ -7,7 +7,7 @@ import type {
     SettleBattle,
 } from '@code/shared/contracts/battle-contract';
 import type { Crop, TbCrops } from '@code/shared/contracts/cfg/schema';
-import { OrchardSimSession } from '../domain/OrchardSimSession';
+import { OrchardSimSession } from '../domain/OrchardSimSession.ts';
 
 /** 把一场果园模拟转换为关卡标题、生长进度、按钮状态和可持久化的结算结果。 */
 export class BattleStageViewModel {

@@ -1,6 +1,6 @@
 import type { AssetCacheContract, AssetKey, AssetKind, AssetLoadPriority, AssetTypeMap } from '../contracts';
-import { assertSyncValue, ForgeError, forgeInvariant } from '../core/errors';
-import { Scope } from '../core/scope';
+import { assertSyncValue, ForgeError, forgeInvariant } from '../core/errors.ts';
+import { Scope } from '../core/scope.ts';
 import type { RuntimeTelemetry } from './telemetry';
 
 /** 资源后端完成加载后交给缓存的结果。 */

@@ -112,7 +112,7 @@ export async function tableCommand(root, config, flags) {
         if (column < 1 || flags.set === keyField) throw Error('Expected an existing non-key field: ' + flags.set);
         const cell = sheet.cell(offset + 2, column + 1);
         const before = cell.value() ?? null;
-        const type = rows.find((r) => r[0] === '##type')?.[column];
+        const type = String(rows.find((r) => r[0] === '##type')?.[column]).split('#', 1)[0];
         let after = flags.value;
         if (type === 'bool' && /^(?:true|false)$/.test(after)) after = after === 'true';
         if (/^(?:byte|short|int|long|float|double)$/.test(type) && after.trim()) {

@@ -1,6 +1,6 @@
-import { SdkError, type SdkAdapter } from './sdk-contracts';
-import { callbackCall, supportsDouyinShortcut, type MiniGameSdkHost } from './minigame-host';
-import { isScopeDisposedError } from './sdk-lifecycle';
+import { SdkError, type SdkAdapter } from './sdk-contracts.ts';
+import { callbackCall, supportsDouyinShortcut, type MiniGameSdkHost } from './minigame-host.ts';
+import { isScopeDisposedError } from './sdk-lifecycle.ts';
 
 /** 根据抖音宿主可用方法组装侧边栏、快捷方式、游戏站和推荐流等能力。 */
 export function createDiscoveryFeatures(

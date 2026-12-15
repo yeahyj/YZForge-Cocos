@@ -1,3 +1,3 @@
-export * from './contracts';
-export * from './core/index';
-export * from './runtime/index';
+export * from './contracts.ts';
+export * from './core/index.ts';
+export * from './runtime/index.ts';

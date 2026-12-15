@@ -7,8 +7,8 @@ import type {
     ViewCachePolicy,
     ViewKey,
 } from '../contracts';
-import { ForgeView, createCocosPrefabViewFactory } from './cocos-bridge';
-import { acquireLubanTable } from './luban-loader';
+import { ForgeView, createCocosPrefabViewFactory } from './cocos-bridge.ts';
+import { acquireLubanTable } from './luban-loader.ts';
 import { featureViews } from './feature-loader.ts';
 
 /** 注册切片视图所需的公共上下文。 */

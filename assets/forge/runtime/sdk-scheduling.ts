@@ -1,7 +1,7 @@
 import type { ScopeContract } from '../contracts';
 import type { HttpAbortSignal } from './http';
-import { SdkError, type BannerHandle } from './sdk-contracts';
-import { scopeDisposedError } from './sdk-lifecycle';
+import { SdkError, type BannerHandle } from './sdk-contracts.ts';
+import { scopeDisposedError } from './sdk-lifecycle.ts';
 import type { ChannelSdkSession } from './channel-sdk-session';
 
 type FullscreenKind = 'rewarded' | 'interstitial' | 'cashier';

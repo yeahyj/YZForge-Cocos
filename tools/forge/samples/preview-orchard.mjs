@@ -2,6 +2,7 @@ import { readForgeProjectConfig } from '../project-files.mjs';
 const { savePrefix } = await readForgeProjectConfig(process.cwd());
 const namespace = savePrefix.split(':')[0] + ':';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { until, withPreview } from '../preview-client.mjs';
 
@@ -271,6 +272,55 @@ await withPreview(
         );
         await click((await snap()).buttons.btn_close);
         await until(async () => (await snap()).popups.length === 0, 'reused shop closed');
+        // 只扩充本次打开的内存表，检查换行、裁切、滚动和下一次复用原布局。
+        const rows = JSON.parse(readFileSync('assets/res/lobby/config/shop-items.json', 'utf8'));
+        await evaluate(`(() => {
+            const ui = cc.director.getScene().getComponentInChildren('boot.GameRoot').uiManager;
+            const descriptor = ui.windows.descriptors.get('lobby.shop-popup').descriptor;
+            const prepare = descriptor.prepare;
+            descriptor.prepare = async function (...args) {
+                descriptor.prepare = prepare;
+                const data = await prepare.apply(this, args);
+                const rows = ${JSON.stringify(rows)};
+                data.shopTable = new data.shopTable.constructor([...rows,{...rows[0],id:1010},{...rows[2],id:1011}]);
+                return data;
+            };
+        })()`);
+        const readyShop = () =>
+            evaluate(
+                "cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup')?.session?.isInputLocked()===false",
+            );
+        await click(home.buttons.btn_shop);
+        await until(async () => (await cardIds()).length === 6 && (await readyShop()), 'expanded shop');
+        const expanded = await evaluate(`(() => {
+            const shop = cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup');
+            const scroll=shop.node.getComponentInChildren('cc.ScrollView');
+            const box=n=>n.getComponent('cc.UITransform').getBoundingBoxToWorld();
+            const viewport=box(scroll.node);
+            const featured=box(shop.nodeShelfFeatured.children[0]);
+            const extra=box(shop.nodeShelfDaily.children[1]);
+            const cards=shop.nodeShelfExchange.children;
+            const bounds=cards.map(box);
+            scroll.scrollToBottom(0);
+            const last=box(cards[2]);
+            return { separated:extra.yMin>featured.yMax && featured.yMin>bounds[0].yMax,
+                wrapped:bounds[2].yMax<bounds[0].yMin,
+                inside:bounds.every(rect=>rect.xMin>=viewport.xMin && rect.xMax<=viewport.xMax),
+                reachable:scroll.getScrollOffset().y>0 && last.yMin>=viewport.yMin && last.yMax<=viewport.yMax };
+        })()`);
+        assert.deepEqual(expanded, { separated: true, wrapped: true, inside: true, reachable: true });
+        await click((await snap()).buttons.btn_close);
+        await until(async () => (await snap()).popups.length === 0, 'expanded shop closed');
+        await click(home.buttons.btn_shop);
+        await until(async () => (await cardIds()).length === 4 && (await readyShop()), 'normal shelves restored');
+        assert.equal(
+            await evaluate(
+                "!!cc.director.getScene().getComponentInChildren('lobby.LobbyShopPopup').node.getComponentInChildren('cc.ScrollView')",
+            ),
+            false,
+        );
+        await click((await snap()).buttons.btn_close);
+        await until(async () => (await snap()).popups.length === 0, 'restored shop closed');
         const before = (await snap()).wallet;
         // Hold the real bundle callback, then deliver the same engine event the native back bridge receives.
         await evaluate(`(() => {

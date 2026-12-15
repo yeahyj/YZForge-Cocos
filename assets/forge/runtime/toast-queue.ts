@@ -1,6 +1,6 @@
 import type { Disposable } from '../contracts';
 import type { NodeHostAdapter, PooledOverlayHost, RuntimeNode } from './node-host';
-import { NodePool } from './sprite-slot';
+import { NodePool } from './sprite-slot.ts';
 
 // 使用节点池显示可排队的浮动文字提示。
 

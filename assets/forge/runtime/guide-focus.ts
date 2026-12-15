@@ -1,5 +1,5 @@
 import type { Disposable, ScopeContract } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import type { RuntimeNode } from './node-host';
 
 // 高亮区域的几何计算和圆角命中测试。

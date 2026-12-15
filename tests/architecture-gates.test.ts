@@ -51,11 +51,21 @@ test('reports invalid TypeScript config and invalid or mismatched alias prefixes
             'import type { Item } from "@code/lobby/Item";',
             'import "@code/lobby/Item.ts";',
             'import "@code/lobby/Item.js";',
+            'import "./Item";',
+            'export * from "./Item";',
+            'import type { Item as Local } from "./Item";',
+            'const lazy = () => import("./Item");',
+            'export * from "./Item.ts";',
         ].join('\n'),
     );
     assert.deepEqual(
         (await issues()).map((d) => [d.code, d.line]),
-        [['FORGE_IMPORT_MAP_EXTENSION_REQUIRED', 3]],
+        [
+            ['FORGE_IMPORT_MAP_EXTENSION_REQUIRED', 3],
+            ['FORGE_RELATIVE_EXTENSION_REQUIRED', 4],
+            ['FORGE_RELATIVE_EXTENSION_REQUIRED', 5],
+            ['FORGE_RELATIVE_EXTENSION_REQUIRED', 7],
+        ],
     );
 });
 
@@ -77,9 +87,9 @@ test('gates resolved aliases, type-only import equals, eager cycles, decorators 
             '@_decorator.ccclass("Two") export class Two {}',
         ].join('\n'),
     );
-    await write('assets/code/lobby/ExampleViewModel.ts', 'import "./Layer";');
-    await write('assets/code/lobby/Layer.ts', 'import "./ExampleViewModel"; import type { Node } from "cc";');
-    await write('assets/code/lobby/Typed.ts', 'import type { One } from "./Caller";');
+    await write('assets/code/lobby/ExampleViewModel.ts', 'import "./Layer.ts";');
+    await write('assets/code/lobby/Layer.ts', 'import "./ExampleViewModel.ts"; import type { Node } from "cc";');
+    await write('assets/code/lobby/Typed.ts', 'import type { One } from "./Caller.ts";');
     await write('assets/boot/Game.ts', 'import type Hidden = require("@code/lobby/private");');
     await write('assets/res/lobby/detail/content.json', {});
     await write('assets/res/lobby/detail.meta', { userData: { isBundle: true } });
@@ -90,7 +100,7 @@ test('gates resolved aliases, type-only import equals, eager cycles, decorators 
         [1, 2],
     );
     assert.equal(select('FORGE_MULTIPLE_CCCLASS_IN_FILE').length, 1);
-    assert.match(select('FORGE_VIEWMODEL_UI_DEPENDENCY')[0].message, /ExampleViewModel.ts -> .\/Layer -> cc/);
+    assert.match(select('FORGE_VIEWMODEL_UI_DEPENDENCY')[0].message, /ExampleViewModel.ts -> .\/Layer\.ts -> cc/);
     assert.equal(select('FORGE_EAGER_IMPORT_CYCLE').length, 1);
     assert.equal(select('FORGE_MICRO_BUNDLE_FORBIDDEN')[0].file, 'assets/res/lobby/detail.meta');
     assert.equal(select('FORGE_BOOT_IMPORTS_FEATURE_BUNDLE').length, 0);
@@ -102,9 +112,9 @@ test('matches resolved source casing on insensitive filesystems for sibling and 
     await write('assets/code/battle/Private.ts', 'export interface Hidden {} export const item = 1;');
     if (!existsSync(join(root, 'assets/code/Battle/private.ts'))) return t.skip('Case-sensitive filesystem');
     await write('tsconfig.json', { compilerOptions: { moduleResolution: 'bundler' } });
-    await write('assets/code/lobby/Caller.ts', "import type { Hidden } from '../Battle/private';");
-    await write('assets/code/Barrel.ts', "export { item } from './BATTLE/Private';");
-    await write('assets/boot/Boot.ts', "import '../CODE/barrel';");
+    await write('assets/code/lobby/Caller.ts', "import type { Hidden } from '../Battle/private.ts';");
+    await write('assets/code/Barrel.ts', "export { item } from './BATTLE/Private.ts';");
+    await write('assets/boot/Boot.ts', "import '../CODE/barrel.ts';");
     assert.deepEqual((await issues()).map((d) => [d.code, d.file]).sort(), [
         ['FORGE_BOOT_IMPORTS_FEATURE_BUNDLE', 'assets/boot/Boot.ts'],
         ['FORGE_CROSS_BUNDLE_IMPORT', 'assets/code/lobby/Caller.ts'],
@@ -117,17 +127,17 @@ test('traces boot and shared value imports through barrels, skipping type-only a
     await write('tsconfig.json', { compilerOptions: { moduleResolution: 'bundler', paths: { '@entry': [alias] } } });
     await write('import-map.json', { imports: { '@entry': alias } });
     await write('assets/code/battle/Entry.ts', 'export class Entry {}');
-    await write('assets/code/reexport.ts', 'export { Entry } from "./battle/Entry";');
-    await write('assets/code/index.ts', 'export * from "./reexport";');
-    await write('assets/code/types.ts', 'export type { Entry } from "./reexport";');
-    await write('assets/code/lazy.ts', 'export const load = () => import("./reexport");');
+    await write('assets/code/reexport.ts', 'export { Entry } from "./battle/Entry.ts";');
+    await write('assets/code/index.ts', 'export * from "./reexport.ts";');
+    await write('assets/code/types.ts', 'export type { Entry } from "./reexport.ts";');
+    await write('assets/code/lazy.ts', 'export const load = () => import("./reexport.ts");');
     await write(
         'assets/boot/Game.ts',
         [
             'import type { Entry } from "@entry";',
-            'import "../code/types";',
-            'import "../code/lazy";',
-            'import "../code/index";',
+            'import "../code/types.ts";',
+            'import "../code/lazy.ts";',
+            'import "../code/index.ts";',
             'const load = () => import("@entry");',
         ].join('\n'),
     );
@@ -136,7 +146,7 @@ test('traces boot and shared value imports through barrels, skipping type-only a
         [
             'export type { Entry } from "@entry";',
             'export { Entry as Impl } from "@entry";',
-            'const entry = require("../index");',
+            'const entry = require("../index.ts");',
         ].join('\n'),
     );
     const result = await issues();
@@ -146,7 +156,7 @@ test('traces boot and shared value imports through barrels, skipping type-only a
         ['FORGE_CONTRACT_VALUE_IMPORT', 'assets/code/shared/Public.ts', 3],
     ]);
     for (const issue of result) assert.match(issue.message, /reexport.*battle\/Entry/);
-    await write('assets/code/reexport.ts', 'import "./index"; export { Entry } from "./battle/Entry";');
+    await write('assets/code/reexport.ts', 'import "./index.ts"; export { Entry } from "./battle/Entry.ts";');
     const cycle = await issues();
     assert.equal(cycle.filter((d) => d.code === 'FORGE_EAGER_IMPORT_CYCLE').length, 1);
     assert.deepEqual(

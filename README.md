@@ -143,7 +143,7 @@ npm run bench -- --sample orchard
 
 微信、抖音的发布配置分别位于 `project-settings/release/wechat-release.json` 和 `project-settings/release/douyin-release.json`。两份发布配置均显式使用横屏，与 1920×1080 的设计分辨率一致。两个配置启用 Creator 3.8.8 的模块裁剪（`experimentalEraseModules`），按启动层实际导入的入口保留渠道能力。Creator 命令行可直接使用配置，例如在项目根目录运行 `CocosCreator --project . --build "configPath=project-settings/release/wechat-release.json"`。在编辑器手动创建构建任务时可开启相同选项。
 
-Creator 构建微信、抖音小游戏时会自动检查 `game.json`、分包里的业务脚本与资源清单、预载列表和实际字节数。预算超限会使本次构建失败。Creator 进程需能找到项目要求版本的 Node，可用 `FORGE_NODE` 指定其可执行文件。
+Creator 构建微信、抖音小游戏时会自动检查 `game.json`、分包里的业务脚本与资源清单、预载列表和实际字节数。检查会核对源配置和预制体的资源身份，解析独立文件、合包及版本后缀，并检查导入文件和图片、音频原始文件。缺失、空文件或预算超限会使本次构建失败。Creator 进程需能找到项目要求版本的 Node，可用 `FORGE_NODE` 指定其可执行文件。
 
 CI 可以把完整门禁和最终产物检查放进同一条命令。将示例路径替换为实际构建产物。
 

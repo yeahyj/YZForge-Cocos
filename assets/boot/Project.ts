@@ -1,6 +1,6 @@
 import type { Node } from 'cc';
 import { loadInstaller, type createCocosApp } from '../forge/runtime/cocos-app.ts';
-import { createToasts, showLobbyRetry } from './BootFeedback';
+import { createToasts, showLobbyRetry } from './BootFeedback.ts';
 import type { BattleInstallContext, LobbyInstallContext } from '@code/shared/contracts/app-contract';
 import { BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS, BattleStagePageKey } from '@code/shared/contracts/battle-contract';
 import { LOBBY_CODE_BUNDLE, LOBBY_ENTRY_CLASS, LobbyHomePageKey } from '@code/shared/contracts/lobby-contract';

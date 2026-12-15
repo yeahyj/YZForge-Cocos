@@ -10,9 +10,9 @@ import type {
     ScopeContract,
     Signal,
 } from '../contracts';
-import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
-import { Scope } from './scope';
-import { batch, computed, effect, signal } from './signals';
+import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors.ts';
+import { Scope } from './scope.ts';
+import { batch, computed, effect, signal } from './signals.ts';
 /** 红点引擎更新界面所需的宿主能力，可在纯逻辑测试中替换。 */
 export interface RedDotHost<TNode> {
     /** 判断节点是否已被销毁。 */

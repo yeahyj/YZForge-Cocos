@@ -25,13 +25,16 @@ export type { CurrencyAmountSnapshot, GoodsInspection, PurchaseOutcome, ShopOrde
 type LifeRecord = number | { readonly pendingDay: string };
 type LifeState = LifeRecord | 'pending-recovery';
 type DailyCountRecord = { readonly day: string; readonly count: number };
-type DailyCountState = DailyCountRecord | 'pending-recovery';
+type DailyHistory = { readonly days: readonly DailyCountRecord[]; readonly archivedThrough?: string };
+type DailyCountState = DailyHistory | 'pending-recovery';
+const DAILY_HISTORY_SIZE = 31;
 
 const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
 function lifetimeCountKey(goodsId: number): PersistKey<LifeRecord> {
     return {
         id: 'shop.count.life/' + goodsId,
+        readMode: 'newest',
         version: 1,
         defaultValue: () => 0,
         validate: (v): v is LifeRecord =>
@@ -40,22 +43,35 @@ function lifetimeCountKey(goodsId: number): PersistKey<LifeRecord> {
     };
 }
 
-function dailyCountKey(goodsId: number): PersistKey<DailyCountRecord> {
+function validDailyHistory(raw: unknown): raw is DailyHistory {
+    const history = raw as DailyHistory | null;
+    if (!Array.isArray(history?.days) || history.days.length > DAILY_HISTORY_SIZE) return false;
+    const cutoff = history.archivedThrough;
+    if (cutoff !== undefined && typeof cutoff !== 'string') return false;
+    return history.days.every(
+        (row, index, days) =>
+            typeof row?.day === 'string' &&
+            isNonNegInt(row.count) &&
+            (index === 0 || row.day < days[index - 1].day) &&
+            (cutoff === undefined || row.day > cutoff),
+    );
+}
+
+function dailyCountKey(goodsId: number): PersistKey<DailyHistory> {
     return {
         id: 'shop.count.daily/' + goodsId,
-        version: 1,
-        defaultValue: () => ({ day: '', count: 0 }),
-        validate: (raw): raw is DailyCountRecord =>
-            raw != null &&
-            typeof raw === 'object' &&
-            typeof (raw as DailyCountRecord).day === 'string' &&
-            isNonNegInt((raw as DailyCountRecord).count),
+        version: 2,
+        readMode: 'newest',
+        defaultValue: () => ({ days: [] }),
+        migrations: { 1: (row) => ({ days: [row] }) },
+        validate: validDailyHistory,
     };
 }
 
 function todayCount(record: DailyCountState, today: string, claimed: CountState): CountState {
     if (record === 'pending-recovery' || claimed === 'pending-recovery') return 'pending-recovery';
-    return Math.max(record.day === today ? record.count : 0, claimed);
+    if (record.archivedThrough !== undefined && today <= record.archivedThrough) return 'pending-recovery';
+    return Math.max(record.days.find((row) => row.day === today)?.count ?? 0, claimed);
 }
 
 function dailyClaimCount(receipt: ReceiptRecord | undefined): CountState {
@@ -142,8 +158,9 @@ export class AccountStore {
                         a === b ||
                         (a !== 'pending-recovery' &&
                             b !== 'pending-recovery' &&
-                            a.day === b.day &&
-                            a.count === b.count),
+                            a.archivedThrough === b.archivedThrough &&
+                            a.days.length === b.days.length &&
+                            a.days.every((row, i) => row.day === b.days[i].day && row.count === b.days[i].count)),
                 },
             );
             this.dailySignals.set(goodsId, sig);
@@ -183,9 +200,14 @@ export class AccountStore {
         marker.set(life);
     }
 
-    private setDaily(goodsId: number, day: string, count: number): void {
+    private setDaily(goodsId: number, prior: DailyHistory, day: string, count: number): void {
         const marker = this.dailySignal(goodsId);
-        const record = { day, count };
+        // 游戏日键按日期字典序排列。只淘汰最早的记录，回校到已淘汰日期时交由核对流程处理。
+        const days = prior.days.filter((row) => row.day !== day);
+        const index = days.findIndex((row) => row.day < day);
+        days.splice(index < 0 ? days.length : index, 0, { day, count });
+        const archivedThrough = days.length > DAILY_HISTORY_SIZE ? days.pop()!.day : prior.archivedThrough;
+        const record = { days, archivedThrough };
         this.wallet.journal.set(dailyCountKey(goodsId), record);
         marker.set(record);
     }
@@ -267,8 +289,8 @@ export class AccountStore {
             );
             const granted = result.status === 'committed' && evidence.delivery === 'not-granted';
             if (granted || count === 0) this.setLife(goodsId, count + 1);
-            if ((day === this.currentDayKey() || !daily.day) && todayCount(daily, day, 0) === 0) {
-                this.setDaily(goodsId, day, 1);
+            if (todayCount(daily, day, 0) === 0) {
+                this.setDaily(goodsId, daily, day, 1);
             }
             return { status: granted ? 'purchased' : 'already-purchased', reward: quote.reward };
         });
@@ -326,8 +348,8 @@ export class AccountStore {
             const previous = unlock && this.readLifeRaw(unlock.prevGoodsId);
             if (unlock && previous !== undefined) this.lifeSignal(unlock.prevGoodsId).set(previous);
             let daily: CountState = 0;
-            if (dailySig) {
-                const record = this.readDailyRaw(goods.id);
+            const record = dailySig && this.readDailyRaw(goods.id);
+            if (dailySig && record) {
                 dailySig.set(record);
                 // 变更免费额度时，单次固定收据和多次订单共用同一份当日计数。
                 const claimed = dailyFree
@@ -361,7 +383,7 @@ export class AccountStore {
                 },
                 () => {
                     this.setLife(goods.id, nextLife);
-                    if (dailySig) this.setDaily(goods.id, today, nextDaily);
+                    if (record && record !== 'pending-recovery') this.setDaily(goods.id, record, today, nextDaily);
                 },
             );
             return { status: outcome.status === 'committed' ? 'purchased' : 'already-purchased', reward: quote.reward };

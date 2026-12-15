@@ -10,6 +10,8 @@ import { LobbyShopViewModel } from '../assets/code/lobby/shop/LobbyShopViewModel
 import { LobbyHomeViewModel, StageCatalog } from '../assets/code/lobby/home/LobbyHomeViewModel';
 import { compileLuban, projectLubanRows } from '../tools/forge/luban.mjs';
 import { createMemoryNodeHost } from './helpers/memory-node-host';
+import { memory } from './helpers/ledger-memory.ts';
+import { encodeEnvelope } from '../assets/forge/core/storage-envelope.ts';
 
 const { luban } = JSON.parse(readFileSync('forge.config.json', 'utf8'));
 const projection = luban.projections.stages;
@@ -29,6 +31,92 @@ function createAccount() {
     );
     return { account: new AccountStore(journal, day), day, journal };
 }
+
+const catalog = parseLubanTable(
+    TbShopItems,
+    JSON.parse(readFileSync('assets/res/lobby/config/shop-items.json', 'utf8')),
+);
+const quotaKey = 'shop.count.daily/1003';
+const primary = 'sample:' + quotaKey;
+const backup = 'sample:@backup/' + encodeURIComponent(quotaKey);
+
+it('preserves paid daily limits through date correction and a cold restart', () => {
+    const { account, journal, day } = createAccount();
+    for (const id of [1001, 1002, 1003, 1003, 1003, 1002])
+        assert.equal(account.purchase(catalog.get(id)!).status, 'purchased');
+    const box = catalog.get(1003)!;
+    assert.equal(account.purchase(box).status, 'limit-reached');
+    day.set('2026-12-02');
+    for (const id of [1003, 1002]) assert.equal(account.purchase(catalog.get(id)!).status, 'purchased');
+    day.set('2026-12-01');
+    assert.equal(account.inspectGoods(box).limit?.used, 3);
+    assert.equal(account.purchase(box).status, 'limit-reached');
+    const disk = journal.disk;
+    journal.dispose();
+    const cold = new AccountStore(TransactionalPersistStore.open(disk, 'sample:'), day);
+    assert.equal(cold.purchase(box).status, 'limit-reached');
+    assert.deepEqual([cold.gold(), cold.diamonds()], [440, 60]);
+    day.set('2026-12-02');
+    assert.equal(cold.inspectGoods(box).limit?.used, 1);
+    cold.wallet.journal.dispose();
+});
+
+it('chooses the latest valid quota in either slot and blocks conflicting revisions', () => {
+    for (const stale of [primary, backup, 'conflict']) {
+        const { files, disk } = memory();
+        const open = () => new AccountStore(TransactionalPersistStore.open(disk, 'sample:'), () => '2026-12-15');
+        const account = open(),
+            box = catalog.get(1003)!;
+        for (const id of [1001, 1002, 1003]) account.purchase(catalog.get(id)!);
+        const early = files.get(primary)!;
+        for (const id of [1003, 1003, 1002]) account.purchase(catalog.get(id)!);
+        account.wallet.journal.dispose();
+        if (stale === 'conflict') {
+            const seq = JSON.parse(files.get(primary)!).seq;
+            files.set(
+                backup,
+                encodeEnvelope(
+                    { id: quotaKey, version: 2, defaultValue: () => null, validate: (v): v is unknown => v != null },
+                    JSON.parse(JSON.parse(early).payload),
+                    seq,
+                ),
+            );
+        } else files.set(stale, early);
+        const cold = open();
+        assert.equal(cold.inspectGoods(box).status, stale === 'conflict' ? 'pending-recovery' : 'sold-out');
+        assert.equal(cold.purchase(box).status, stale === 'conflict' ? 'pending-recovery' : 'limit-reached');
+        assert.deepEqual([cold.gold(), cold.diamonds()], [350, 50]);
+        cold.wallet.journal.dispose();
+    }
+});
+
+it('migrates the previous daily record and refuses to reopen retired days', () => {
+    const { disk, files } = memory();
+    const legacy = { day: '2026-10-01', count: 3 };
+    files.set(
+        primary,
+        encodeEnvelope(
+            { id: quotaKey, version: 1, defaultValue: () => legacy, validate: (v): v is typeof legacy => v != null },
+            legacy,
+            1,
+        ),
+    );
+    const day = signal(legacy.day);
+    const journal = TransactionalPersistStore.open(disk, 'sample:');
+    const account = new AccountStore(journal, day);
+    const box = catalog.get(1003)!;
+    assert.equal(account.purchase(box).status, 'limit-reached');
+    account.purchase(catalog.get(1002)!);
+    for (let i = 1; i <= 32; i++) {
+        day.set(new Date(Date.UTC(2026, 9, 1 + i)).toISOString().slice(0, 10));
+        assert.equal(account.purchase(box).status, 'purchased');
+        assert.equal(account.purchase(catalog.get(1002)!).status, 'purchased');
+    }
+    day.set(legacy.day);
+    assert.equal(account.purchase(box).status, 'pending-recovery');
+    assert.equal(JSON.parse(JSON.parse(files.get(primary)!).payload).days.length, 31);
+    journal.dispose();
+});
 
 it('shows first harvest time including travel when the crop grows before the picker arrives', () => {
     for (const growMs of [500, 1000, 2150]) {

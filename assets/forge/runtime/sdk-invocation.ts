@@ -1,8 +1,8 @@
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 import type { ScopeContract } from '../contracts';
-import { createOperationController, type HttpAbortSignal } from './http';
-import { SdkError } from './sdk-contracts';
-import { scopeDisposedError } from './sdk-lifecycle';
+import { createOperationController, type HttpAbortSignal } from './http.ts';
+import { SdkError } from './sdk-contracts.ts';
+import { scopeDisposedError } from './sdk-lifecycle.ts';
 import type { ChannelSdkSession } from './channel-sdk-session';
 
 interface InvocationOptions {

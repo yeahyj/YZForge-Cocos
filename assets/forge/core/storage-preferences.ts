@@ -6,10 +6,10 @@ import type {
     PersistStoreContract,
     StorageBackend,
 } from '../contracts';
-import { assertSessionStorageBackend } from './web-storage-writer';
-import { forgeInvariant } from './errors';
-import { NamespaceJournal, type PreferenceRevision } from './storage-journal';
-import { hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope';
+import { assertSessionStorageBackend } from './web-storage-writer.ts';
+import { forgeInvariant } from './errors.ts';
+import { NamespaceJournal, type PreferenceRevision } from './storage-journal.ts';
+import { hasReadValue, readDualSlot, slotPaths, writeDualSlot } from './storage-envelope.ts';
 
 /** 仅供事务协调器创建草稿，草稿由事务同步写出并丢弃。 */
 export const transactionDraft = Symbol('transactionDraft');
@@ -40,7 +40,13 @@ interface DirtyEntry {
 export class PersistStore implements PersistStoreContract {
     private readonly cache = new Map<
         string,
-        { version: number; value: unknown; seq: number; token: PreferenceRevision }
+        {
+            version: number;
+            readMode?: PersistKey<unknown>['readMode'];
+            value: unknown;
+            seq: number;
+            token: PreferenceRevision;
+        }
     >();
     private readonly journal: NamespaceJournal;
     private readonly reader = { getItem: (slot: string) => this.journal.getItem(this.backend, slot) };
@@ -111,6 +117,7 @@ export class PersistStore implements PersistStoreContract {
         const entry = this.cache.get(key.id);
         return entry &&
             entry.version === key.version &&
+            entry.readMode === key.readMode &&
             entry.token === this.journal.cacheToken(key.id) &&
             entry.seq >= entry.token.flushed
             ? entry
@@ -118,7 +125,13 @@ export class PersistStore implements PersistStoreContract {
     }
 
     private remember(key: PersistKey<unknown>, value: unknown, seq: number): void {
-        this.cache.set(key.id, { version: key.version, value, seq, token: this.journal.cacheToken(key.id) });
+        this.cache.set(key.id, {
+            version: key.version,
+            readMode: key.readMode,
+            value,
+            seq,
+            token: this.journal.cacheToken(key.id),
+        });
     }
 
     private stillPending(item: DirtyEntry): boolean {

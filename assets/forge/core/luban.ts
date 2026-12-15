@@ -1,4 +1,4 @@
-import { ForgeError, forgeInvariant } from './errors';
+import { ForgeError, forgeInvariant } from './errors.ts';
 
 /** 从 Creator JsonAsset 或原始 JSON 数组取出行数据。格式不符时抛错，sourceName 用于定位配置。 */
 

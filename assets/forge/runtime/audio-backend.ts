@@ -1,5 +1,5 @@
 import type { AssetKey } from '../contracts';
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 
 /** 按顺序尝试全部关闭操作。一个宿主声部出错也必须释放其余资源。 */
 export function disposeAudioResources(actions: readonly (() => void)[]): void {

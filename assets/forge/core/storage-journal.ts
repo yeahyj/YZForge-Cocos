@@ -1,6 +1,6 @@
 import type { PersistKey, StorageBackend } from '../contracts';
-import { miniGameDisk } from './storage-minigame';
-import { ForgeError, forgeInvariant } from './errors';
+import { miniGameDisk } from './storage-minigame.ts';
+import { ForgeError, forgeInvariant } from './errors.ts';
 import {
     assertBusinessKey,
     decodeEnvelope,
@@ -8,7 +8,7 @@ import {
     isReceiptArchiveId,
     parseEnvelope,
     slotPaths,
-} from './storage-envelope';
+} from './storage-envelope.ts';
 
 /** 写前日志的一批物理槽位变更。值为 null 表示删除该键。 */
 type WalEntries = readonly (readonly [string, string | null])[];

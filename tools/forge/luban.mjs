@@ -176,11 +176,38 @@ async function readData(tmpData, config, diagnostics) {
                   return value;
               })
             : JSON.parse(raw);
+        const factors = config.safeProducts?.[table];
+        if (factors !== undefined) {
+            if (
+                !Array.isArray(rows) ||
+                !Array.isArray(factors) ||
+                factors.length < 2 ||
+                factors.some((f) => typeof f !== 'string' || !f)
+            ) {
+                diagnostics.push(createDiagnostic('FORGE_LUBAN_PRODUCT', 'Invalid safeProducts rule for ' + table));
+            } else
+                for (const [i, row] of rows.entries()) {
+                    const product = factors.reduce((value, field) => value * row[field], 1);
+                    if (!Number.isSafeInteger(product) || factors.some((field) => !Number.isSafeInteger(row[field]))) {
+                        diagnostics.push(
+                            createDiagnostic(
+                                'FORGE_LUBAN_PRODUCT',
+                                `${table}[${row.id ?? i}].${factors.join(' * ')} exceeds safe integer range or has invalid factors`,
+                                { file: name },
+                            ),
+                        );
+                    }
+                }
+        }
         data.set(name, {
             raw,
             count: Array.isArray(rows) ? rows.length : 1,
             rows: inputs.has(table) ? rows : undefined,
         });
+    }
+    for (const table of Object.keys(config.safeProducts ?? {})) {
+        if (!data.has(table + '.json'))
+            diagnostics.push(createDiagnostic('FORGE_LUBAN_PRODUCT', 'Missing table for safeProducts: ' + table));
     }
     return data;
 }
@@ -289,9 +316,19 @@ export async function compileLuban(root, lubanConfig, options = {}) {
         const report = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
 
         if (run.code !== 0 || report?.ok === false) {
-            const errs = report?.errors?.length
-                ? report.errors
-                : [{ message: (run.stderr || run.stdout || 'Luban exited with non-zero code').trim() }];
+            // 严格模式下 5.1 的 JSON 可能只给出退出码，具体表、主键和列在同次运行的 ERROR 记录中。
+            const validation = [...(run.stdout + '\n' + run.stderr).matchAll(/\|ERROR\|(.+?)(?:\r?$)/gm)].map(
+                ([, message]) => ({
+                    message: message.replaceAll(dirname(confPath), dirname(sourceConf)),
+                    file: message.match(/@([^@\n]+?\.xlsx)\b/i)?.[1],
+                }),
+            );
+            const errs =
+                report?.errors?.some((error) => error.code === 'error.cli.validation_fail') && validation.length
+                    ? validation
+                    : report?.errors?.length
+                      ? report.errors
+                      : [{ message: (run.stderr || run.stdout || 'Luban exited with non-zero code').trim() }];
             for (const err of errs) {
                 const workbook = err.file?.replace(/^[^@/\\]+@/, '');
                 const file = workbook ? resolve(dirname(confPath), workbook) : confPath;

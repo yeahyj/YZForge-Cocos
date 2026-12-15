@@ -1,5 +1,5 @@
 import type { ScopeContract } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 
 /** 框架 HTTP 客户端接受的请求方法。 */
 export type HttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';

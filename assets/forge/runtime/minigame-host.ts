@@ -1,5 +1,5 @@
 import type { HttpAbortSignal } from './http';
-import { type DouyinDiamondPaymentOptions, type GamePaymentOptions, SdkError } from './sdk-contracts';
+import { type DouyinDiamondPaymentOptions, type GamePaymentOptions, SdkError } from './sdk-contracts.ts';
 import type { AdWindow, MiniGameBanner, MiniGameRecorder, MiniGameVideo } from './channel-ads';
 
 // 小游戏宿主回调与渠道能力检测。

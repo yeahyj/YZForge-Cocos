@@ -1,5 +1,5 @@
 import type { Disposable, ScopeContract } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import type { NodeHostAdapter, RuntimeNode } from './node-host';
 import {
     computeFocusGeometry,
@@ -11,7 +11,7 @@ import {
     interpolateFocusFrame,
     intersectFocusRect,
     isPointInsideFocus,
-} from './guide-focus';
+} from './guide-focus.ts';
 
 // 高亮控制器负责动画和输入命中，可脱离 Creator 测试。
 

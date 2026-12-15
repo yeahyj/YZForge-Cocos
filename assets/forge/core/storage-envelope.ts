@@ -1,6 +1,6 @@
 import type { PersistKey, PersistReadResult, StorageBackend } from '../contracts';
-import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
-import { miniGameDisk } from './storage-minigame';
+import { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant } from './errors.ts';
+import { miniGameDisk } from './storage-minigame.ts';
 
 /** 为字符串计算确定性的 32 位 FNV-1a 十六进制校验值，用来检测存档或收据数据变化。 */
 export function computeChecksum(input: string): string {
@@ -184,7 +184,7 @@ export function readDualSlot<T>(
     backend: Pick<StorageBackend, 'getItem'>,
     prefix: string,
     key: PersistKey<T>,
-    mode: 'primary' | 'newest' = 'primary',
+    mode: 'primary' | 'newest' = key.readMode ?? 'primary',
 ): PersistReadResult<T> {
     const stored = readStoredSlot(backend, prefix, key, mode);
     if (stored) return stored;

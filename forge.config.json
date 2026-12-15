@@ -23,6 +23,9 @@
     "dataRoutes": {
       "crops": "assets/res/battle/config"
     },
+    "safeProducts": {
+      "crops": ["goldPerFruit", "yieldCount"]
+    },
     "projections": {
       "stages": {
         "source": "crops",

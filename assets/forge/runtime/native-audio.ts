@@ -3,7 +3,7 @@ import {
     type AudioBackendDriver,
     type AudioBackendStartInput,
     type BackendVoiceHandle,
-} from './audio-backend';
+} from './audio-backend.ts';
 
 // 原生音效复用固定数量的声部，并按优先级决定抢占。背景音乐持有独立声部。
 

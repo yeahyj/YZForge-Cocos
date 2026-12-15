@@ -15,7 +15,7 @@ import {
     Texture2D,
 } from 'cc';
 import type { AssetKey, AssetKind, AssetTypeMap } from '../contracts';
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 import type { AssetBackendDriver, LoadedAssetPayload } from './asset-cache';
 
 declare module '../core/contracts-assets-ui' {

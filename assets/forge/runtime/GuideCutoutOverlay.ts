@@ -17,8 +17,8 @@ import {
     Widget,
 } from 'cc';
 import type { ScopeContract } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
-import { onCocosFrame } from './cocos-frame';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
+import { onCocosFrame } from './cocos-frame.ts';
 import {
     computeFocusGeometry,
     interpolateFocusFrame,
@@ -29,7 +29,7 @@ import {
     type FocusRect,
     type GuideFocusStepOptions,
     type GuideTargetLease,
-} from './guide';
+} from './guide.ts';
 
 const { ccclass, property, requireComponent } = _decorator;
 

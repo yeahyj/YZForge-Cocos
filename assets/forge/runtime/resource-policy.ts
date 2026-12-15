@@ -8,7 +8,7 @@ import type {
     ScopeContract,
     UIManagerContract,
 } from '../contracts';
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import { evaluateInitialHardwareTier, type DeviceHardwareSpec, type QualityManager } from './hardware-quality.ts';
 import type { AssetCacheOptions } from './asset-cache';
 

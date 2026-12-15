@@ -1,6 +1,6 @@
 import type { ClockDriver, Disposable, QualityProfile, QualityTier, ReadonlySignal } from '../contracts';
-import { batch, signal } from '../core/signals';
-import { forgeInvariant } from '../core/errors';
+import { batch, signal } from '../core/signals.ts';
+import { forgeInvariant } from '../core/errors.ts';
 
 // 结合设备信息与帧耗时调整画质，短震动在配置的时间窗内合并。
 

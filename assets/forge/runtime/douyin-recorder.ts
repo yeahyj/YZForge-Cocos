@@ -1,7 +1,7 @@
-import { ForgeError } from '../core/errors';
-import { Scope } from '../core/scope';
-import { callbackCall, type MiniGameSdkHost } from './minigame-host';
-import { type RecorderSnapshot, type RecorderStopResult, SdkError, type SdkRecorder } from './sdk-contracts';
+import { ForgeError } from '../core/errors.ts';
+import { Scope } from '../core/scope.ts';
+import { callbackCall, type MiniGameSdkHost } from './minigame-host.ts';
+import { type RecorderSnapshot, type RecorderStopResult, SdkError, type SdkRecorder } from './sdk-contracts.ts';
 import type { MiniGameRecorder } from './channel-ads';
 
 // 同一宿主可能跨 SDK 会话复用录屏管理器，其事件不带请求 ID。

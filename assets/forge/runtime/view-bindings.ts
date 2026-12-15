@@ -1,7 +1,7 @@
 import type { AssetCacheContract, AssetKey, ScopeContract, VirtualListHandle } from '../contracts';
-import { effect, untracked } from '../core/signals';
-import { SpriteSlotBinder } from './sprite-slot';
-import { ViewMotion, type MotionHandle, type MotionOptions } from './view-motion';
+import { effect, untracked } from '../core/signals.ts';
+import { SpriteSlotBinder } from './sprite-slot.ts';
+import { ViewMotion, type MotionHandle, type MotionOptions } from './view-motion.ts';
 
 /** 可直接传 ReadonlySignal、computed 或读取若干信号的同步函数。 */
 export type BindingSource<T> = () => T;

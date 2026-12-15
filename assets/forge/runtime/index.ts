@@ -1,11 +1,17 @@
 export type { NodeHostAdapter, NodePoolHost, RuntimeNode, VirtualListHost } from './node-host';
-export { AssetCache, type AssetBackendDriver, type AssetCacheOptions, type LoadedAssetPayload } from './asset-cache';
-export { acquireLubanTable, acquireLubanTables } from './luban-loader';
-export { NodePool, SpriteSlotBinder, type NodePoolOptions } from './sprite-slot';
-export { VirtualListEngine } from './virtual-list';
-export { ViewMotion, type MotionOptions, type MotionPolicy, type MotionHandle, type PressOptions } from './view-motion';
-export { ViewBindings, type BindingSource, type NumberBindingOptions } from './view-bindings';
-export { UIManager, type UIManagerOptions } from './ui-manager';
+export { AssetCache, type AssetBackendDriver, type AssetCacheOptions, type LoadedAssetPayload } from './asset-cache.ts';
+export { acquireLubanTable, acquireLubanTables } from './luban-loader.ts';
+export { NodePool, SpriteSlotBinder, type NodePoolOptions } from './sprite-slot.ts';
+export { VirtualListEngine } from './virtual-list.ts';
+export {
+    ViewMotion,
+    type MotionOptions,
+    type MotionPolicy,
+    type MotionHandle,
+    type PressOptions,
+} from './view-motion.ts';
+export { ViewBindings, type BindingSource, type NumberBindingOptions } from './view-bindings.ts';
+export { UIManager, type UIManagerOptions } from './ui-manager.ts';
 export {
     AudioEngine,
     createMiniGameAudioBackend,
@@ -19,8 +25,8 @@ export {
     type MiniGameInnerAudioContext,
     type NativeAudioBackendOptions,
     type NativeVoiceChannel,
-} from './audio';
-export { RedDotEngine } from '../core/red-dot';
+} from './audio.ts';
+export { RedDotEngine } from '../core/red-dot.ts';
 export {
     FeedbackController,
     FlyRewardLayer,
@@ -35,7 +41,7 @@ export {
     type ScreenShakeRequest,
     type ToastQueueOptions,
     type ToastShowOptions,
-} from './overlays';
+} from './overlays.ts';
 export {
     CutoutFocusController,
     GuideRunner,
@@ -59,9 +65,9 @@ export {
     type GuideStep,
     type GuideStepContext,
     type GuideTargetLease,
-} from './guide';
-export { PrivacyGate, type MiniGamePrivacyHost, type PrivacyGateOptions } from './pal-privacy';
-export { AndroidBackRouter, NativeOrderedEventBridge, type AndroidBackRouterOptions } from './native-events';
+} from './guide.ts';
+export { PrivacyGate, type MiniGamePrivacyHost, type PrivacyGateOptions } from './pal-privacy.ts';
+export { AndroidBackRouter, NativeOrderedEventBridge, type AndroidBackRouterOptions } from './native-events.ts';
 export {
     SAFE_HUD_ROW_GAP,
     SafeEdge,
@@ -78,7 +84,7 @@ export {
     type MiniGameMenuWindow,
     type SafeInsets,
     type SafeRect,
-} from './safe-area';
+} from './safe-area.ts';
 export {
     HttpClient,
     HttpError,
@@ -94,13 +100,13 @@ export {
     type HttpTransport,
     type MiniGameRequestApi,
     type TransportRequest,
-} from './http';
-export { RuntimeTelemetry, type TimingSample } from './telemetry';
-export { TransformOwnership, type TransformLease, type TransformField } from './transform-ownership';
+} from './http.ts';
+export { RuntimeTelemetry, type TimingSample } from './telemetry.ts';
+export { TransformOwnership, type TransformLease, type TransformField } from './transform-ownership.ts';
 
-export { viewportInvalidator, type QueueLayout } from './viewport-layout';
+export { viewportInvalidator, type QueueLayout } from './viewport-layout.ts';
 
-export { defineNodeBinding, findRuntimeChild, type RelativeNodeBinding } from './node-hierarchy';
+export { defineNodeBinding, findRuntimeChild, type RelativeNodeBinding } from './node-hierarchy.ts';
 
 export { createPlayerSessions, type PlayerSession } from './player-session.ts';
 export { popupStep, type PopupStep, type PopupValues, type SequenceOptions } from './window-popup-queue.ts';

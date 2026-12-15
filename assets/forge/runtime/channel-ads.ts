@@ -1,6 +1,6 @@
-import { ForgeError } from '../core/errors';
+import { ForgeError } from '../core/errors.ts';
 import type { HttpAbortSignal } from './http';
-import { type BannerHandle, type InterstitialResult, type RewardedResult, SdkError } from './sdk-contracts';
+import { type BannerHandle, type InterstitialResult, type RewardedResult, SdkError } from './sdk-contracts.ts';
 import type { MiniGameSdkHost } from './minigame-host';
 
 // 小游戏插屏与自适应底部空间的横幅。

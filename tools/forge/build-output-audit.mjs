@@ -2,6 +2,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { resolve, relative, basename } from 'node:path';
 import { createDiagnostic, toPosixPath } from './diagnostics.mjs';
 import { decodeUuid } from './asset-metadata.mjs';
+import { auditResourceFiles } from './bundle-resources.mjs';
 import { featureDomains, codeDirectories, layoutIssue, walkFiles, readForgeProjectConfig } from './project-files.mjs';
 
 const BUNDLE_CONFIG_NAME = /^config(?:\.[\w-]+)?\.json$/;
@@ -139,11 +140,14 @@ export async function auditBuildOutput(buildDir, options = {}) {
         throw err;
     }
 
+    const resources = [];
     for (const [directory, name] of Object.entries(layout?.resourceBundles ?? {})) {
         const path = subpackageRoots.find((entry) => bundleNames.get(entry) === name);
         if (!path && !(directory in expectedResources)) continue;
         const files = path ? await readdir(resolve(buildDir, path)).catch(() => []) : [];
-        const config = files.find((file) => BUNDLE_CONFIG_NAME.test(file));
+        const configs = files.filter((file) => BUNDLE_CONFIG_NAME.test(file));
+        if (configs.length > 1) return invalid('Multiple bundle configs for ' + name);
+        const config = configs[0];
         const resource =
             config &&
             (await readFile(resolve(buildDir, path, config), 'utf8')
@@ -156,11 +160,14 @@ export async function auditBuildOutput(buildDir, options = {}) {
                     file: gameJsonPath,
                 }),
             );
+        } else if (directory in expectedResources || resource.uuids?.length) {
+            resources.push({ directory, path, config, resource });
         }
     }
 
     // 同一份文件清单用于主包、分包、引擎、共享块、远程包和脚本归属，避免反复遍历产物。
     const files = await walkFiles(buildDir);
+    const nonempty = new Set();
     const subBytes = new Map(subpackageRoots.map((path) => [path, 0]));
     const ownerOf = (path) => subpackageRoots.find((name) => path.startsWith(name + '/'));
     let mainBytes = 0,
@@ -173,6 +180,7 @@ export async function auditBuildOutput(buildDir, options = {}) {
         for (const [i, file] of batch.entries()) {
             const path = toPosixPath(relative(buildDir, file));
             const bytes = stats[i].size;
+            if (bytes) nonempty.add(path);
             const sub = ownerOf(path);
             if (sub) subBytes.set(sub, subBytes.get(sub) + bytes);
             else if (path.startsWith('remote/')) remoteBytes += bytes;
@@ -180,6 +188,9 @@ export async function auditBuildOutput(buildDir, options = {}) {
             if (path.startsWith('src/chunks/')) sharedChunksBytes += bytes;
             if (path.startsWith('cocos-js/')) engineBytes += bytes;
         }
+    }
+    for (const bundle of resources) {
+        diagnostics.push(...(await auditResourceFiles(bundle, nonempty, root, buildDir)));
     }
     const subpackageMetrics = [];
     let subpackagesTotalBytes = 0;

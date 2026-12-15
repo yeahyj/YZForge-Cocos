@@ -20,8 +20,8 @@ import {
     readSignalDraft,
     stageSignalWrite,
     withCommittedSignals,
-} from './signal-draft';
-import { ForgeError, assertSyncFunction, assertSyncValue } from './errors';
+} from './signal-draft.ts';
+import { ForgeError, assertSyncFunction, assertSyncValue } from './errors.ts';
 import {
     activeConsumer,
     beginTracking,
@@ -37,8 +37,8 @@ import {
     swapActiveConsumer,
     unlinkSubFromProducer,
     untracked,
-} from './signal-dependencies';
-export { untracked } from './signal-dependencies';
+} from './signal-dependencies.ts';
+export { untracked } from './signal-dependencies.ts';
 
 // 每轮计算复用已有依赖，并移除本轮未读取的条件分支。
 const STATE_CLEAN = 0;

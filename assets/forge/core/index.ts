@@ -1,6 +1,6 @@
-export { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant, isPromiseLike } from './errors';
-export { Scope, createScope } from './scope';
-export { batch, computed, effect, signal, untracked } from './signals';
+export { ForgeError, assertSyncFunction, assertSyncValue, forgeInvariant, isPromiseLike } from './errors.ts';
+export { Scope, createScope } from './scope.ts';
+export { batch, computed, effect, signal, untracked } from './signals.ts';
 export {
     MAX_EPOCH_MS,
     MIN_EPOCH_MS,
@@ -22,7 +22,7 @@ export {
     validPeriod,
     type CalendarPeriod,
     type DateParts,
-} from './calendar';
+} from './calendar.ts';
 export {
     CalendarClock,
     SecondTicker,
@@ -31,7 +31,7 @@ export {
     createStopwatch,
     foregroundDeadline,
     type FixedStepClockOptions,
-} from './clock';
+} from './clock.ts';
 export {
     TransactionalPersistStore,
     ImmediatePersistStore,
@@ -47,11 +47,11 @@ export {
     type MiniGameStorageOptions,
     type PersistStoreOptions,
     type ReceiptStoreOptions,
-} from './storage';
-export { acquireWebStorageWriter } from './web-storage-writer';
-export { parseLubanTable, requireLubanRow, unwrapLubanJson } from './luban';
+} from './storage.ts';
+export { acquireWebStorageWriter } from './web-storage-writer.ts';
+export { parseLubanTable, requireLubanRow, unwrapLubanJson } from './luban.ts';
 
-export { RedDotEngine, type RedDotHost } from './red-dot';
+export { RedDotEngine, type RedDotHost } from './red-dot.ts';
 
 export {
     inspectSave,

@@ -1,5 +1,5 @@
 import type { StorageBackend } from '../contracts';
-import { forgeInvariant } from './errors';
+import { forgeInvariant } from './errors.ts';
 
 /** 对接微信、抖音等小游戏的同步键值存储接口。 */
 export interface MiniGameStorageApi {

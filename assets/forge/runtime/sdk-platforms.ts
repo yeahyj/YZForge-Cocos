@@ -9,10 +9,10 @@ import {
     type SdkPlatformRegistration,
     type SdkRuntime,
     type SdkSimulation,
-} from './sdk-contracts';
+} from './sdk-contracts.ts';
 import type { MiniGameSdkHost } from './minigame-host';
 import type { HttpAbortSignal } from './http';
-import { createMiniGameSdkAdapter } from './minigame-adapter';
+import { createMiniGameSdkAdapter } from './minigame-adapter.ts';
 
 /** 创建预览或单测用的模拟渠道。可通过 simulation 控制下一次登录或广告的结果。 */
 export function createMockSdkAdapter(): SdkAdapter {

@@ -1,6 +1,6 @@
 import type { PersistKey, ReceiptRecord, StorageBackend } from '../contracts';
-import { ForgeError } from './errors';
-import { hasReadValue, readStoredSlot, slotPaths, writeDualSlot } from './storage-envelope';
+import { ForgeError } from './errors.ts';
+import { hasReadValue, readStoredSlot, slotPaths, writeDualSlot } from './storage-envelope.ts';
 
 // 只有连续且全部已提交的 16 单才合段。以订单号直接定位，随机单号、取消单及未满段保留独立槽。
 const WIDTH = 16;

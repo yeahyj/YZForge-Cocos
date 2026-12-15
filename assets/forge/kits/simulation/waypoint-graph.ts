@@ -1,5 +1,5 @@
-import { forgeInvariant } from '../../core/errors';
-import { IndexedMinHeap } from './work-queue';
+import { forgeInvariant } from '../../core/errors.ts';
+import { IndexedMinHeap } from './work-queue.ts';
 
 /** 玩法寻路使用的有向路点，以坐标间直线距离计算边的成本。 */
 export interface Waypoint {

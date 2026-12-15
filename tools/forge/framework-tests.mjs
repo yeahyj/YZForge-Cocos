@@ -23,6 +23,7 @@ export const frameworkTests = Object.freeze([
     'gameplay-flow.test.ts',
     'generated-assets.test.ts',
     'grid-spatial.test.ts',
+    'iap-lifecycle.test.ts',
     'input-time.test.ts',
     'localization.test.ts',
     'navigation.test.ts',

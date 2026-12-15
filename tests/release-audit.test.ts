@@ -61,8 +61,29 @@ test('checks mini game resources against the delivered manifest', async (t) => {
         join(output, 'game.json'),
         JSON.stringify({ subpackages: [{ name: 'res-lobby', root: 'subpackages/res-lobby/' }] }),
     );
-    assert.deepEqual((await auditBuildOutput(output, { root })).diagnostics, []);
+    assert.equal((await auditBuildOutput(output, { root })).diagnostics[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
     const uuid = 'e16885a3-9e08-40ba-a250-9730260e814f';
+    const folder = join(resource, 'import', 'e1');
+    await mkdir(folder, { recursive: true });
+    const manifest = {
+        name: 'res-lobby',
+        uuids: [encodeUuid(uuid)],
+        paths: { 0: ['config/stages', 0] },
+        types: ['cc.JsonAsset'],
+    };
+    const writeManifest = (data: object) => writeFile(join(resource, 'config.json'), JSON.stringify(data));
+    const inspect = async () => (await auditBuildOutput(output, { root })).diagnostics;
+    await writeManifest(manifest);
+    assert.match((await inspect())[0].message, /Missing or empty import/);
+    await writeFile(join(folder, uuid + '.json'), '');
+    assert.equal((await inspect())[0].code, 'FORGE_BUILD_RESOURCE_MISSING');
+    await writeFile(join(folder, uuid + '.json'), '[1]');
+    assert.deepEqual(await inspect(), []);
+    await writeManifest({ ...manifest, packs: { e1pack: [0] }, versions: { import: ['e1pack', 'abc'] } });
+    assert.match((await inspect())[0].message, /e1pack\.abc\.json/);
+    await writeFile(join(folder, 'e1pack.abc.json'), '[1]');
+    assert.deepEqual(await inspect(), []);
+    await writeFile(join(folder, uuid + '@frame.json'), '[1]');
     await writeFile(join(root, 'forge.config.json'), JSON.stringify({ layout: { ...layout, excludedUuids: [uuid] } }));
     await writeFile(
         join(resource, 'config.json'),

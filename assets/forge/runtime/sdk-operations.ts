@@ -1,9 +1,9 @@
 import type { ScopeContract } from '../contracts';
-import { ScopedListeners } from '../core/scope';
-import { type LaunchInfo, SdkError } from './sdk-contracts';
-import { scopeDisposedError } from './sdk-lifecycle';
+import { ScopedListeners } from '../core/scope.ts';
+import { type LaunchInfo, SdkError } from './sdk-contracts.ts';
+import { scopeDisposedError } from './sdk-lifecycle.ts';
 import type { ChannelSdkSession } from './channel-sdk-session';
-import { assertActiveScope } from './sdk-scheduling';
+import { assertActiveScope } from './sdk-scheduling.ts';
 
 /** 管理渠道初始化、前后台监听及停用。关闭后不允许重新初始化。 */
 export class SdkOperations {

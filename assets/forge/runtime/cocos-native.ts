@@ -1,8 +1,8 @@
 import { AudioClip, AudioSource, EventKeyboard, Input, input, isValid, KeyCode, Node, native } from 'cc';
 import type { ClockDriver, ScopeContract } from '../contracts';
-import { onceCocosFrame } from './cocos-frame';
-import { createNativeAudioBackend, type AudioBackendDriver } from './audio';
-import { NativeOrderedEventBridge, type AndroidBackRouter } from './pal-native';
+import { onceCocosFrame } from './cocos-frame.ts';
+import { createNativeAudioBackend, type AudioBackendDriver } from './audio.ts';
+import { NativeOrderedEventBridge, type AndroidBackRouter } from './pal-native.ts';
 
 /** 创建随 owner 释放的原生事件桥。传 eventName 可接收对应 JSB 事件，并在安全帧派发。 */
 export function createCocosNativeEventBridge(

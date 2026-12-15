@@ -27,6 +27,41 @@ const details = defineViewKey<{ id: string }, number, 'page'>('demo.details', 'p
 const choice = defineViewKey<string, boolean, 'popup'>('demo.choice', 'popup');
 const prize = defineViewKey<void, number, 'popup'>('demo.prize', 'popup');
 
+it('backs out the latest popup request across preparing and visible popups', async () => {
+    for (const earlierSlow of [true, false]) {
+        const { owner, ui, host } = setup();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        ui.register({
+            key: choice,
+            prepare: () => gate,
+            createView: () => ({ node: host.createNode('loading'), onMount() {} }),
+        });
+        ui.register({ key: prize, createView: () => ({ node: host.createNode('ready'), onMount() {} }) });
+        const slow = () => ui.open(choice, 'question');
+        const fast = () => ui.open(prize);
+        const first = earlierSlow ? slow() : fast();
+        const second = earlierSlow ? fast() : slow();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(
+            ui.inspect().popups.map((p) => p.viewId),
+            earlierSlow ? [choice.id, prize.id] : [prize.id, choice.id],
+        );
+        assert.equal(await ui.back(), true);
+        assert.deepEqual(
+            ui.inspect().popups.map((p) => p.viewId),
+            [earlierSlow ? choice.id : prize.id],
+        );
+        assert.equal((await second).status, 'cancelled');
+        assert.equal(await ui.back(), true);
+        assert.equal((await first).status, 'cancelled');
+        release();
+        owner.dispose();
+    }
+});
+
 it('returns page readiness separately from completion and restores the same instance and arguments on back', async () => {
     const { owner, ui, host } = setup();
     const events: string[] = [];

@@ -1,4 +1,4 @@
-import { ForgeError, forgeInvariant } from '../core/errors';
+import { ForgeError, forgeInvariant } from '../core/errors.ts';
 import type { ScopeContract } from '../contracts';
 
 /** 可以独占修改的变换字段：位置、缩放、透明度。 */

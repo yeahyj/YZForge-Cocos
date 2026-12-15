@@ -10,9 +10,9 @@ import type {
     AudioSfxOptions,
     ScopeContract,
 } from '../contracts';
-import { forgeInvariant } from '../core/errors';
-import { Scope } from '../core/scope';
-import { disposeAudioResources, type BackendVoiceHandle } from './audio-backend';
+import { forgeInvariant } from '../core/errors.ts';
+import { Scope } from '../core/scope.ts';
+import { disposeAudioResources, type BackendVoiceHandle } from './audio-backend.ts';
 import type { ActiveBgmState, ActiveSfxInstance, AudioEngineOptions } from './audio-engine-options';
 export type {
     BackendVoiceHandle,
@@ -22,8 +22,8 @@ export type {
     MiniGameAudioHost,
     MiniGameAudioBackendOptions,
 } from './audio-backend';
-export { createMiniGameAudioBackend } from './minigame-audio';
-export { type NativeVoiceChannel, type NativeAudioBackendOptions, createNativeAudioBackend } from './native-audio';
+export { createMiniGameAudioBackend } from './minigame-audio.ts';
+export { type NativeVoiceChannel, type NativeAudioBackendOptions, createNativeAudioBackend } from './native-audio.ts';
 export type { AudioEngineOptions } from './audio-engine-options';
 
 /** 管理背景音乐、短音效和语音。调用 sfx 或 bgm 会立即返回票据，音频资源由引擎管理。 */

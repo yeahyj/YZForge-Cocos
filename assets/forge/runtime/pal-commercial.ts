@@ -1,5 +1,5 @@
 import type { Disposable, PrivacyGateContract, StorageBackend } from '../contracts';
-import { forgeInvariant } from '../core/errors';
+import { forgeInvariant } from '../core/errors.ts';
 export { MemoryGovernor, type MemoryGovernorOptions } from './resource-policy.ts';
 export {
     type RewardedAdState,
@@ -7,7 +7,7 @@ export {
     type RewardedAdDriver,
     type RewardedAdControllerOptions,
     RewardedAdController,
-} from './rewarded-ads';
+} from './rewarded-ads.ts';
 export {
     type PlatformIapTransaction,
     type CashierInvokeResult,
@@ -16,7 +16,7 @@ export {
     type IapRecoveryMachineOptions,
     type IapPurchaseResult,
     IapRecoveryMachine,
-} from './iap-recovery';
+} from './iap-recovery.ts';
 export {
     type HapticIntensity,
     type ThermalLevel,
@@ -25,7 +25,7 @@ export {
     type QualityManagerOptions,
     evaluateInitialHardwareTier,
     QualityManager,
-} from './hardware-quality';
+} from './hardware-quality.ts';
 
 // 业务埋点在帧末合并发送，可按隐私同意状态控制采集与上报。
 

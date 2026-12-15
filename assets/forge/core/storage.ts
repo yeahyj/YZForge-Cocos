@@ -4,33 +4,34 @@ import type {
     PersistStoreContract,
     ReceiptCommitOutcome,
     StorageBackend,
+    SyncUpdater,
 } from '../contracts';
-import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors';
-import { assertSessionStorageBackend } from './web-storage-writer';
-import { batch } from './signals';
-import { collectSignalWrites, isDraftVisible } from './signal-draft';
-import { NamespaceJournal } from './storage-journal';
+import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors.ts';
+import { assertSessionStorageBackend } from './web-storage-writer.ts';
+import { batch } from './signals.ts';
+import { collectSignalWrites, isDraftVisible } from './signal-draft.ts';
+import { NamespaceJournal } from './storage-journal.ts';
 import {
     assertBusinessKey,
     hasReadValue,
     parseEnvelope,
     readDualSlot,
     writeDualSlot as writeSlots,
-} from './storage-envelope';
-import { PersistStore, revokePreferences, transactionDraft } from './storage-preferences';
-import { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts';
+} from './storage-envelope.ts';
+import { PersistStore, revokePreferences, transactionDraft } from './storage-preferences.ts';
+import { ReceiptStore, type ReceiptStoreOptions } from './storage-receipts.ts';
 
-import { miniGameDisk } from './storage-minigame';
+import { miniGameDisk } from './storage-minigame.ts';
 
-export { readDualSlot, computeChecksum } from './storage-envelope';
+export { readDualSlot, computeChecksum } from './storage-envelope.ts';
 export {
     createMiniGameStorageBackend,
     type MiniGameStorageApi,
     type MiniGameStorageBackend,
     type MiniGameStorageDiagnostics,
     type MiniGameStorageOptions,
-} from './storage-minigame';
-export { PersistStore, ImmediatePersistStore, type PersistStoreOptions } from './storage-preferences';
+} from './storage-minigame.ts';
+export { PersistStore, ImmediatePersistStore, type PersistStoreOptions } from './storage-preferences.ts';
 export type { ReceiptStore, ReceiptStoreOptions } from './storage-receipts';
 
 /** 写入一份普通双槽快照。收据归档只能由账本生成。 */
@@ -207,6 +208,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
 
     /**
      * 把账本状态、收据和可选的关联写入放在一个事务中提交，返回首次提交或重复订单的结果。
+     * 关联回调必须同步完成，不能排队异步写入或发起外部操作，事务无法撤销这些副作用。
      *
      * @example
      * ```ts
@@ -217,10 +219,10 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
      * if (result.status === 'committed') showReward(earnedGold);
      * ```
      */
-    commitReceipt<T, P>(
+    commitReceipt<T, P, R = void>(
         ledger: ReceiptStore<T>,
         input: CommitOrderInput<T, P>,
-        apply?: (state: T) => void,
+        apply?: SyncUpdater<T, R>,
     ): ReceiptCommitOutcome<T, P> {
         forgeInvariant(
             ledger.journal === this,
@@ -228,6 +230,7 @@ export class TransactionalPersistStore implements PersistStoreContract, StorageB
             'Receipt belongs to another store',
         );
         return this.transaction(() => {
+            if (apply) assertSyncFunction(apply, 'TransactionalPersistStore.commitReceipt');
             const outcome = ledger.commitOrder(input);
             if (outcome.status === 'committed' && apply)
                 assertSyncValue(apply(outcome.state), 'TransactionalPersistStore.commitReceipt');

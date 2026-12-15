@@ -1,8 +1,8 @@
 import { Node, tween, UIOpacity } from 'cc';
 import { DEBUG, PREVIEW } from 'cc/env';
 import type { ScopeContract } from '../contracts';
-import { holdTransitionLayout } from './cocos-viewport';
-import { TransformOwnership } from './transform-ownership';
+import { holdTransitionLayout } from './cocos-viewport.ts';
+import { TransformOwnership } from './transform-ownership.ts';
 
 const ownership = new TransformOwnership(DEBUG || PREVIEW);
 

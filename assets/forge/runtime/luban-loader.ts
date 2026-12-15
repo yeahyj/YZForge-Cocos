@@ -1,6 +1,6 @@
 import type { AssetCacheContract, AssetKey, ScopeContract } from '../contracts';
-import { ForgeError } from '../core/errors';
-import { parseLubanTable, unwrapLubanJson } from '../core/luban';
+import { ForgeError } from '../core/errors.ts';
+import { parseLubanTable, unwrapLubanJson } from '../core/luban.ts';
 
 /**
  * 异步取得单张 Luban 表。依次传资源缓存、JsonAsset 键、生成的表类和作用域，拿到实例后可用 get(id) 查询。
