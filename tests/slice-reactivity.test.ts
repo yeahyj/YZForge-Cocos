@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { it } from 'node:test';
-import { effect, parseLubanTable, Scope, TransactionalPersistStore } from '@forge/core';
-import { TbCrops, TbShopItems } from '@code/shared/contracts/cfg/schema';
+import { effect, parseLubanTable, Scope, signal, TransactionalPersistStore } from '@forge/core';
+import { PayCurrency, TbCrops, TbShopItems } from '@code/shared/contracts/cfg/schema';
 import { BattleAssets, resolveRipeTreeAsset } from '@code/shared/contracts/battle-contract';
 import { LobbyAssets, resolveShopIconAsset } from '@code/shared/contracts/lobby-contract';
 import { BattleStageViewModel } from '../assets/code/battle/stage/BattleStageViewModel';
@@ -29,7 +29,7 @@ function createAccount(disk = new Map<string, string>()): AccountStore {
 }
 
 it('preserves the foreground time baseline after a rejected timestamp, including while ripe', () => {
-    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, () => 'credited');
+    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, createAccount().wallet);
     stage.advanceTo(600);
     assert.throws(() => stage.advanceTo(0), { code: 'FORGE_SIMULATION_DELTA' });
     stage.advanceTo(600);
@@ -44,7 +44,7 @@ it('preserves the foreground time baseline after a rejected timestamp, including
 });
 
 it('records accepted time before effects can re-enter the simulation', () => {
-    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, () => 'credited');
+    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, createAccount().wallet);
     const observer = effect(() => {
         if (stage.progressRatio() === 0.5) stage.advanceTo(900);
     });
@@ -53,6 +53,21 @@ it('records accepted time before effects can re-enter the simulation', () => {
     stage.advanceTo(900);
     assert.equal(stage.progressRatio(), 0.75);
     observer.dispose();
+});
+
+it('keeps reverse exchange below the cost of diamonds even with first-time rewards', () => {
+    const account = createAccount();
+    account.wallet.settleBattle({ runId: 1, earnedGold: 100, harvestedFruit: 10 });
+    const crate = shop.get(1003)!;
+    assert.ok(crate.payment instanceof PayCurrency);
+    for (const id of [1002, 1004, 1002]) {
+        const offer = shop.get(id)!;
+        assert.ok(offer.payment instanceof PayCurrency);
+        const diamonds = account.inspectGoods(offer).effectiveReward.amount;
+        assert.ok(diamonds * crate.reward.amount < offer.payment.amount * crate.payment.amount);
+        assert.equal(account.purchase(offer).status, 'purchased');
+    }
+    account.wallet.journal.dispose();
 });
 
 it('allocates a fresh order after a fixed order and preserves idempotent retries', () => {
@@ -64,7 +79,7 @@ it('allocates a fresh order after a fixed order and preserves idempotent retries
     const reserved = account.reserveActionId();
     assert.equal(vm.buy(1002, reserved).ok, true);
     assert.equal(vm.buy(1002, reserved).toast, '这笔兑换已到账');
-    assert.deepEqual([account.gold(), account.diamonds()], [110, 110]);
+    assert.deepEqual([account.gold(), account.diamonds()], [0, 110]);
 });
 
 it('rolls back a first purchase made before the offer was observed', () => {
@@ -92,21 +107,21 @@ it('explicit reservations skip paid orders even when the prior number was suppli
     assert.notEqual(reserved, 1);
     assert.equal(vm.buy(1003, reserved).ok, true);
     assert.equal(vm.buy(1003, reserved).ok, false);
-    assert.deepEqual([account.gold(), account.diamonds()], [140, 60]);
+    assert.deepEqual([account.gold(), account.diamonds()], [30, 60]);
 });
 
 it('does not reuse a settled run when both sequence slots are missing after restart', () => {
     const disk = new Map<string, string>();
     const first = createAccount(disk);
     const original = new LobbyHomeViewModel(first, stages).startBattle();
-    assert.equal(first.settleBattleReward(original.runId, 12), true);
+    assert.equal(first.wallet.settleBattle({ runId: original.runId, harvestedFruit: 1, earnedGold: 12 }), 'credited');
     first.wallet.journal.dispose();
     disk.delete('shop:account.action_sequence');
     disk.delete('shop:@backup/account.action_sequence');
     const resumed = createAccount(disk);
     const retry = new LobbyHomeViewModel(resumed, stages).startBattle();
     assert.notEqual(retry.runId, original.runId);
-    assert.equal(resumed.settleBattleReward(retry.runId, 12), true);
+    assert.equal(resumed.wallet.settleBattle({ runId: retry.runId, harvestedFruit: 1, earnedGold: 12 }), 'credited');
     assert.equal(resumed.gold(), 74);
 });
 
@@ -127,9 +142,7 @@ it('reserves around pending orders, unresolved battles and damaged receipts with
 it('retries the original battle if the outer transaction aborts after a successful settlement', () => {
     const account = createAccount();
     const wallet = account.wallet;
-    const stage = new BattleStageViewModel(crops, new LobbyHomeViewModel(account, stages).startBattle(), (reward) =>
-        wallet.settleBattle(reward),
-    );
+    const stage = new BattleStageViewModel(crops, new LobbyHomeViewModel(account, stages).startBattle(), wallet);
     stage.advanceTo(1200);
     assert.equal(stage.harvest(), true);
     assert.throws(
@@ -209,8 +222,41 @@ it('bounds probes of sparse fixed orders and can resume without reusing a receip
     assert.equal(account.wallet.receipts.getReceipt('shop.order:14')?.productId, '1001');
 });
 
+it('stops before an unsafe harvest and settles the last complete round exactly once', () => {
+    const wallet = createAccount().wallet;
+    const row = { ...crops.getDataList()[0], goldPerFruit: 100_000_000, yieldCount: 50_000_000 };
+    const stage = new BattleStageViewModel(new TbCrops([row]), { stageId: 1, runId: 1 }, wallet);
+    stage.advanceTo(1200);
+    assert.equal(stage.harvest(), true);
+    stage.advanceTo(2400);
+    assert.equal(stage.canHarvest(), false);
+    assert.equal(stage.harvest(), false);
+    assert.match(stage.statusText(), /上限/);
+    assert.equal(stage.settle().earnedGold, 5_000_000_000_000_000);
+    assert.equal(stage.settle().settlement, 'credited');
+    assert.equal(wallet.gold(), 5_000_000_000_000_050);
+    wallet.journal.dispose();
+});
+
+it('allows exact wallet capacity and lets a full wallet leave without a reward', () => {
+    const wallet = createAccount().wallet;
+    wallet.settleBattle({ runId: 1, earnedGold: Number.MAX_SAFE_INTEGER - 80, harvestedFruit: 1 });
+    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 2 }, wallet);
+    stage.advanceTo(1200);
+    assert.equal(stage.harvest(), true);
+    assert.equal(stage.settle().settlement, 'credited');
+    assert.equal(wallet.gold(), Number.MAX_SAFE_INTEGER);
+    const full = new BattleStageViewModel(crops, { stageId: 1, runId: 3 }, wallet);
+    full.advanceTo(1200);
+    assert.equal(full.canHarvest(), false);
+    assert.equal(full.harvest(), false);
+    assert.equal(full.settle().settlement, 'no-reward');
+    assert.equal(wallet.receipts.getReceipt('battle:3'), undefined);
+    wallet.journal.dispose();
+});
+
 it('publishes one coherent frame per ripening or harvest, without stale progress or round numbers', () => {
-    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, () => 'credited');
+    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, createAccount().wallet);
     const scope = new Scope('stage');
     const seen: [boolean, number, string][] = [];
     effect(() => {
@@ -232,7 +278,7 @@ it('publishes one coherent frame per ripening or harvest, without stale progress
 });
 
 it('refreshes basket text only at mount and harvest across 240 foreground progress updates', () => {
-    const stage = new BattleStageViewModel(crops, { stageId: 3, runId: 1 }, () => 'credited');
+    const stage = new BattleStageViewModel(crops, { stageId: 3, runId: 1 }, createAccount().wallet);
     const scope = new Scope('hud');
     let combined = 0;
     let basket = 0;
@@ -263,11 +309,18 @@ it('refreshes basket text only at mount and harvest across 240 foreground progre
 
 it('retains the submitted reward through a failed settlement and prevents further harvesting', () => {
     const attempts: number[] = [];
-    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 1 }, (reward) => {
-        attempts.push(reward.earnedGold);
-        if (attempts.length === 1) throw Error('write failed');
-        return 'credited';
-    });
+    const stage = new BattleStageViewModel(
+        crops,
+        { stageId: 1, runId: 1 },
+        {
+            gold: signal(0),
+            settleBattle(reward) {
+                attempts.push(reward.earnedGold);
+                if (attempts.length === 1) throw Error('write failed');
+                return 'credited';
+            },
+        },
+    );
     stage.advanceTo(1200);
     stage.harvest();
     stage.advanceTo(2400);
@@ -289,7 +342,7 @@ it('does not repaint a shop item while its displayed quote, availability and lim
     const featured = vm.itemView(1002);
     const seen: string[] = [];
     const observer = effect(() => void seen.push(featured().rewardText));
-    for (let i = 1; i <= 10; i++) account.settleBattleReward(i, 30);
+    for (let i = 1; i <= 10; i++) account.wallet.settleBattle({ runId: i, earnedGold: 30, harvestedFruit: 3 });
     assert.deepEqual(seen, ['+100 钻石']);
     vm.buy(1002);
     assert.deepEqual(seen, ['+100 钻石', '+50 钻石']);

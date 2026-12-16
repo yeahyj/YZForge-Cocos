@@ -1,10 +1,10 @@
 import type { ReadonlySignal } from '@forge/contracts';
-import { ForgeError, batch, computed, signal } from '@forge/core';
+import { ForgeError, computed, signal } from '@forge/core';
 import type {
     BattleReward,
     BattleStageParams,
     BattleStageResult,
-    SettleBattle,
+    BattleWallet,
 } from '@code/shared/contracts/battle-contract';
 import type { Crop, TbCrops } from '@code/shared/contracts/cfg/schema';
 import { OrchardSimSession } from '../domain/OrchardSimSession.ts';
@@ -12,7 +12,7 @@ import { OrchardSimSession } from '../domain/OrchardSimSession.ts';
 /** 把一场果园模拟转换为关卡标题、生长进度、按钮状态和可持久化的结算结果。 */
 export class BattleStageViewModel {
     private readonly sim: OrchardSimSession;
-    private elapsedMs = 0;
+    private readonly wouldExceedGoldLimit: ReadonlySignal<boolean>;
     private readonly submitted = signal<BattleReward | null>(null);
     // 外层事务回滚时，结算凭据和本地成功缓存须一起撤销。
     private readonly settled = signal<BattleStageResult | null>(null);
@@ -38,11 +38,11 @@ export class BattleStageViewModel {
     /** 当前是否允许采摘。 */
     readonly canHarvest: ReadonlySignal<boolean>;
 
-    /** 传入作物表、关卡与局号，以及钱包提供的结算函数；按 stageId 自动匹配作物，零硬编码。 */
+    /** 按 stageId 匹配作物，用当前余额判断下一轮奖励能否完整入账。 */
     constructor(
         cropsTable: TbCrops,
         private readonly stage: BattleStageParams,
-        private readonly settleBattle: SettleBattle,
+        private readonly wallet: BattleWallet,
     ) {
         const crop = cropsTable.getDataList().find((row) => row.stageId === stage.stageId);
         if (!crop) {
@@ -54,41 +54,43 @@ export class BattleStageViewModel {
         this.stageTitle = `第 ${stage.stageId} 关 · 阳光${crop.name}园`;
         this.stageSubtitle = `${crop.subtitle}  ·  每轮 +${crop.yieldCount} 颗 (${crop.goldPerFruit} 金币/颗)`;
         this.sim = new OrchardSimSession(crop);
-        this.canHarvest = computed(() => !this.submitted() && this.sim.ripe());
+        const roundGold = crop.yieldCount * crop.goldPerFruit;
+        this.wouldExceedGoldLimit = computed(
+            () => roundGold > Number.MAX_SAFE_INTEGER - wallet.gold() - this.sim.earnedGold(),
+        );
+        this.canHarvest = computed(() => !this.submitted() && !this.wouldExceedGoldLimit() && this.sim.ripe());
         this.progressRatio = this.sim.growthProgress;
         this.statusText = computed(() => {
             if (this.submitted()) return '本场收获已锁定，请完成结算';
+            if (this.wouldExceedGoldLimit()) return '下一轮奖励将超出金币上限，请结算返回大厅';
             return this.sim.ripe()
                 ? `第 ${this.sim.currentRound()} 轮：${crop.name}已成熟，点击采摘！`
                 : `第 ${this.sim.currentRound()} 轮：${crop.name}沐浴阳光生长中…`;
         });
         this.progressCaption = computed(() => {
             if (this.submitted()) return '本场采摘结束';
+            if (this.wouldExceedGoldLimit()) return '下轮将超出金币上限';
             if (this.sim.ripe()) return `已成熟！可采摘 +${crop.yieldCount} 颗${crop.name}`;
             const pct = Math.round(this.sim.growthProgress() * 100);
             return `生长进度 ${pct}%`;
         });
         this.basketCountText = computed(() => `${this.sim.harvestedFruit()} 颗`);
-        this.estimatedGoldText = computed(() => `+${this.sim.harvestedFruit() * this.sim.goldPerFruit}`);
+        this.estimatedGoldText = computed(() => `+${this.sim.earnedGold()}`);
         this.harvestButtonCaption = computed(() => {
             if (this.submitted()) return '采摘结束';
+            if (this.wouldExceedGoldLimit()) return '请先结算';
             return this.sim.ripe() ? `采摘${crop.name} (+${crop.yieldCount})` : `${crop.name}生长中…`;
         });
     }
 
-    /** 传入本场累计的前台毫秒数，ViewModel 会算出本次需要推进的时间。 */
+    /** 传入本场累计的前台毫秒数。 */
     advanceTo(elapsedMs: number): void {
-        if (this.submitted.peek()) return;
-        // 只有时钟接受此次推进才更新基准，并在通知订阅方之前完成更新。
-        batch(() => {
-            this.sim.advance(elapsedMs - this.elapsedMs);
-            this.elapsedMs = elapsedMs;
-        });
+        if (!this.submitted.peek()) this.sim.advanceTo(elapsedMs);
     }
 
     /** 尝试采摘一轮，返回是否成功。 */
     harvest(): boolean {
-        return !this.submitted.peek() && this.sim.harvest();
+        return !this.submitted.peek() && !this.wouldExceedGoldLimit.peek() && this.sim.harvest();
     }
 
     /** 首次提交即锁定本场奖励。存档失败后重试同一笔，成功后直接返回原结果。 */
@@ -97,15 +99,14 @@ export class BattleStageViewModel {
         if (cached) return cached;
         let reward = this.submitted.peek();
         if (!reward) {
-            const harvestedFruit = this.sim.harvestedFruit();
             reward = Object.freeze({
                 runId: this.stage.runId,
-                harvestedFruit,
-                earnedGold: harvestedFruit * this.sim.goldPerFruit,
+                harvestedFruit: this.sim.harvestedFruit(),
+                earnedGold: this.sim.earnedGold(),
             });
             this.submitted.set(reward);
         }
-        const result = Object.freeze({ ...reward, settlement: this.settleBattle(reward) });
+        const result = Object.freeze({ ...reward, settlement: this.wallet.settleBattle(reward) });
         this.settled.set(result);
         return result;
     }

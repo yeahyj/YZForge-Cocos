@@ -11,6 +11,7 @@ import type {
     Signal,
 } from '../contracts';
 import { assertSyncFunction, assertSyncValue, forgeInvariant } from './errors.ts';
+import { deferDraftEffect, withCommittedSignals } from './signal-draft.ts';
 import { Scope } from './scope.ts';
 import { batch, computed, effect, signal } from './signals.ts';
 /** 红点引擎更新界面所需的宿主能力，可在纯逻辑测试中替换。 */
@@ -23,27 +24,21 @@ export interface RedDotHost<TNode> {
     setLabelText(node: TNode, text: string): void;
 }
 
-/** 红点引擎内部的节点记录，保存计数来源、依赖与注销关系。 */
+type RedDotBinding =
+    | { kind: 'leaf'; count: Signal<number> }
+    | { kind: 'signal'; source: ReadonlySignal<number | boolean> }
+    | { kind: 'group'; children: readonly RedDotSlot[]; aggregator: RedDotAggregateMode | RedDotComputeFn };
+
+type Registration = RedDotBinding & { detach: () => void };
+
+/** 槽位稳定，计数来源与注册状态共用同一个事务信号。 */
 interface RedDotSlot {
-    /** 红点标识。 */
     readonly id: string;
-    /** 记录当前是叶子、汇总还是尚待配置的节点。 */
-    kind: 'unconfigured' | 'leaf' | 'signal' | 'group';
-    /** 本节点对外暴露的数值来源。 */
-    source?: ReadonlySignal<number | boolean>;
-    /** 叶子节点可写的计数信号。 */
-    readonly leafSignal: Signal<number>;
-    /** 驱动当前有效状态刷新的信号。 */
-    readonly activeFlag: Signal<boolean>;
-    /** 登记时解析一次的子节点，汇总时不再逐个查表。 */
-    children: readonly RedDotSlot[];
-    /** 将子计数合并成父计数的同步函数。 */
-    aggregator: RedDotAggregateMode | RedDotComputeFn;
-    /** 发布最终计数的派生信号。 */
+    readonly registration: Signal<Registration | null>;
     readonly computedOut: Computed<number>;
-    /** 移除当前登记时使用的清理函数。 */
-    detachRegistration: (() => void) | null;
 }
+
+const onCommit = () => {};
 
 function normalizeCount(raw: number | boolean): number {
     if (typeof raw === 'boolean') {
@@ -75,44 +70,31 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         const slot = this.slots.get(id);
         if (slot) return slot;
 
-        const leafSignal = signal<number>(0);
-        const activeFlag = signal<boolean>(false);
-
+        const registration = signal<Registration | null>(null);
         const createdSlot: RedDotSlot = {
             id,
-            kind: 'unconfigured',
-            leafSignal,
-            activeFlag,
-            children: [],
-            aggregator: 'sum',
+            registration,
             computedOut: computed<number>(() => {
-                if (!createdSlot.activeFlag()) {
-                    return 0;
+                const current = registration();
+                if (!current) return 0;
+                if (current.kind === 'signal') return normalizeCount(current.source());
+                if (current.kind === 'leaf') return current.count();
+                const agg = current.aggregator;
+                if (typeof agg === 'function') {
+                    const counts = current.children.map((child) => child.computedOut());
+                    const val = assertSyncValue(agg(counts), 'RedDot compute');
+                    return normalizeCount(val);
                 }
-                if (createdSlot.source) return normalizeCount(createdSlot.source());
-                if (createdSlot.kind === 'leaf') {
-                    return createdSlot.leafSignal();
+                let total = 0;
+                for (const child of current.children) {
+                    const count = child.computedOut();
+                    if (agg === 'any') {
+                        if (count > 0) return 1;
+                    } else if (agg === 'max') total = Math.max(total, count);
+                    else total = Math.min(Number.MAX_SAFE_INTEGER, total + count);
                 }
-                if (createdSlot.kind === 'group') {
-                    const agg = createdSlot.aggregator;
-                    if (typeof agg === 'function') {
-                        const counts = createdSlot.children.map((child) => child.computedOut());
-                        const val = assertSyncValue(agg(counts), 'RedDot compute');
-                        return normalizeCount(val);
-                    }
-                    let total = 0;
-                    for (const child of createdSlot.children) {
-                        const count = child.computedOut();
-                        if (agg === 'any') {
-                            if (count > 0) return 1;
-                        } else if (agg === 'max') total = Math.max(total, count);
-                        else total = Math.min(Number.MAX_SAFE_INTEGER, total + count);
-                    }
-                    return total;
-                }
-                return 0;
+                return total;
             }),
-            detachRegistration: null,
         };
 
         this.slots.set(id, createdSlot);
@@ -123,7 +105,9 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
         if (start === target) return true;
         if (visited.has(start)) return false;
         visited.add(start);
-        for (const child of start.children) {
+        const current = start.registration.peek();
+        if (current?.kind !== 'group') return false;
+        for (const child of current.children) {
             if (this.hasPath(child, target, visited)) return true;
         }
         return false;
@@ -137,40 +121,33 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             `Cannot register red-dot "${key.id}" on disposed Scope`,
         );
         const slot = this.ensureSlot(key.id);
+        const current = slot.registration.peek();
         forgeInvariant(
-            slot.kind === 'unconfigured',
+            !current,
             'FORGE_REDDOT_DUPLICATE',
-            `Red-dot node "${key.id}" is already defined as ${slot.kind}`,
+            `Red-dot node "${key.id}" is already defined as ${current?.kind}`,
         );
         return slot;
     }
 
     private resetSlot(slot: RedDotSlot): void {
-        batch(() => {
-            slot.detachRegistration?.();
-            slot.detachRegistration = null;
-            slot.kind = 'unconfigured';
-            slot.source = undefined;
-            slot.children = [];
-            slot.aggregator = 'sum';
-            slot.leafSignal.set(0);
-            slot.activeFlag.set(false);
-        });
+        const current = slot.registration.peek();
+        if (!current) return;
+        current.detach();
+        slot.registration.set(null);
+        // 作用域和注销句柄不可复活。提交时使用最终登记，回滚时也要清掉旧来源。
+        deferDraftEffect(onCommit, () => withCommittedSignals(() => slot.registration.set(null)));
     }
 
-    private registerSlot(slot: RedDotSlot, owner: ScopeContract | undefined, configure: () => void): Disposable {
-        let released = false;
+    private registerSlot(slot: RedDotSlot, owner: ScopeContract | undefined, binding: RedDotBinding): Disposable {
         const release = () => {
-            if (released) return;
-            released = true;
-            this.resetSlot(slot);
+            if (slot.registration.peek() === registration) this.resetSlot(slot);
         };
-        slot.detachRegistration = (owner ?? this.rootScope).onDispose(release);
+        const detach = (owner ?? this.rootScope).onDispose(release);
+        const registration = { ...binding, detach };
+        deferDraftEffect(onCommit, detach);
         try {
-            batch(() => {
-                configure();
-                slot.activeFlag.set(true);
-            });
+            slot.registration.set(registration);
         } catch (error) {
             release();
             throw error;
@@ -182,19 +159,13 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
     defineLeaf(key: RedDotKey, initialCount = 0, owner?: ScopeContract): Disposable {
         const count = normalizeCount(initialCount);
         const slot = this.assertAvailableForRegistration(key, owner);
-        return this.registerSlot(slot, owner, () => {
-            slot.kind = 'leaf';
-            slot.leafSignal.set(count);
-        });
+        return this.registerSlot(slot, owner, { kind: 'leaf', count: signal(count) });
     }
 
     /** 让红点跟随数值或布尔信号，返回句柄用于解除关联。 */
     bindSignal(key: RedDotKey, source: ReadonlySignal<number | boolean>, owner?: ScopeContract): Disposable {
         const slot = this.assertAvailableForRegistration(key, owner);
-        return this.registerSlot(slot, owner, () => {
-            slot.kind = 'signal';
-            slot.source = source;
-        });
+        return this.registerSlot(slot, owner, { kind: 'signal', source });
     }
 
     /** 定义一组子红点的汇总方式，可选预置规则或同步计算函数。 */
@@ -225,24 +196,20 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             );
         }
 
-        return this.registerSlot(slot, owner, () => {
-            slot.kind = 'group';
-            slot.children = childSlots;
-            slot.aggregator = mode;
-        });
+        return this.registerSlot(slot, owner, { kind: 'group', children: childSlots, aggregator: mode });
     }
 
     /** 更新已定义叶子节点的提醒数量。 */
     setCount(key: RedDotKey, count: number): void {
         forgeInvariant(!this.disposed, 'FORGE_REDDOT_DISPOSED', 'RedDotEngine is disposed');
         const validCount = normalizeCount(count);
-        const slot = this.slots.get(key.id);
+        const current = this.slots.get(key.id)?.registration.peek();
         forgeInvariant(
-            slot !== undefined && slot.kind === 'leaf',
+            current?.kind === 'leaf',
             'FORGE_REDDOT_NOT_LEAF',
             `Cannot call setCount on "${key.id}": must be registered via defineLeaf()`,
         );
-        slot.leafSignal.set(validCount);
+        current.count.set(validCount);
     }
 
     /** 读取指定红点当前的数量。 */
@@ -303,7 +270,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
     inspect(): { readonly slotCount: number; readonly activeCount: number; readonly disposed: boolean } {
         let activeCount = 0;
         for (const slot of this.slots.values()) {
-            if (slot.kind !== 'unconfigured') activeCount++;
+            if (slot.registration.peek()) activeCount++;
         }
         return Object.freeze({
             slotCount: this.slots.size,
@@ -322,7 +289,7 @@ export class RedDotEngine<TNode = object> implements RedDotEngineContract<TNode>
             } finally {
                 // 业务 Scope 可能比红点引擎长寿。外部持有的信号也必须断开来源并归零。
                 for (const slot of this.slots.values()) {
-                    if (slot.kind !== 'unconfigured') this.resetSlot(slot);
+                    this.resetSlot(slot);
                 }
                 this.slots.clear();
             }

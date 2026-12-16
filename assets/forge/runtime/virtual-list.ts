@@ -190,40 +190,37 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
         };
 
         const bindItemToSlot = (slot: ResidentSlot<TNode, TCellState>, itemIndex: number, forceRebind: boolean) => {
-            const item = items[itemIndex];
-            const itemKey = keys[itemIndex];
-            const rect = geometry.itemRect(itemIndex);
-            this.host.setSize(slot.node, rect.width, rect.height);
-            this.host.setPosition(slot.node, rect.x, rect.y);
-            if (slot.boundKey === null) this.host.setActive(slot.node, true);
-            if (!forceRebind && slot.boundKey === itemKey && slot.scope !== null && !slot.scope.disposed) {
-                slot.boundIndex = itemIndex;
-                return;
-            }
+            try {
+                const itemKey = keys[itemIndex];
+                const rect = geometry.itemRect(itemIndex);
+                this.host.setSize(slot.node, rect.width, rect.height);
+                this.host.setPosition(slot.node, rect.x, rect.y);
+                if (slot.boundKey === null) this.host.setActive(slot.node, true);
+                if (!forceRebind && slot.boundKey === itemKey && slot.scope !== null && !slot.scope.disposed) {
+                    slot.boundIndex = itemIndex;
+                    return;
+                }
 
-            if (slot.scope !== null) {
                 const prev = slot.scope;
                 slot.scope = null;
-                prev.dispose();
-            }
-            const nextGen = ++slot.generation;
-            const nextScope = listScope.child(`slot:${slot.slotIndex}:g${nextGen}`);
-            slot.scope = nextScope;
-            slot.boundIndex = itemIndex;
-            slot.boundKey = itemKey;
-            activeByKey.set(itemKey, slot);
-            bindCount++;
+                prev?.dispose();
+                const nextGen = ++slot.generation;
+                const nextScope = listScope.child(`slot:${slot.slotIndex}:g${nextGen}`);
+                slot.scope = nextScope;
+                slot.boundIndex = itemIndex;
+                slot.boundKey = itemKey;
+                activeByKey.set(itemKey, slot);
+                bindCount++;
 
-            const ctx: VirtualSlotContext<T, TNode> = Object.freeze({
-                slotIndex: slot.slotIndex,
-                node: slot.node,
-                generation: nextGen,
-                scope: nextScope,
-                index: itemIndex,
-                key: itemKey,
-                data: item,
-            });
-            try {
+                const ctx: VirtualSlotContext<T, TNode> = Object.freeze({
+                    slotIndex: slot.slotIndex,
+                    node: slot.node,
+                    generation: nextGen,
+                    scope: nextScope,
+                    index: itemIndex,
+                    key: itemKey,
+                    data: items[itemIndex],
+                });
                 assertSyncValue(options.bindSlot(ctx, slot.cellState), 'VirtualList.bindSlot');
             } catch (error) {
                 if (!listScope.disposed) parkSlot(slot);
@@ -258,19 +255,28 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                 if (!scrollOnly || !ownsScroll()) syncContentPosition();
             }
 
+            // 数据已经替换，回收或绑定某一行失败也要更新其余可见行。
+            let failure: { error: unknown } | undefined;
+            const park = (slot: ResidentSlot<TNode, TCellState>) => {
+                try {
+                    parkSlot(slot);
+                } catch (error) {
+                    failure ??= { error };
+                }
+            };
             if (items.length === 0) {
                 windowCapacity = 0;
                 visibleStartIndex = 0;
                 visibleEndIndex = -1;
-                for (const slot of activeByKey.values()) parkSlot(slot);
+                for (const slot of activeByKey.values()) park(slot);
+                if (failure) throw failure.error;
                 return;
             }
 
-            const rowCount = geometry.rowCount;
             const first = geometry.firstVisibleRow(scrollOffset);
             const last = geometry.lastVisibleRow(scrollOffset + viewportMain, first);
             const startRow = Math.max(0, first - layout.overscanRows);
-            const endRow = Math.min(rowCount - 1, last + layout.overscanRows);
+            const endRow = Math.min(geometry.rowCount - 1, last + layout.overscanRows);
             const startIdx = startRow * layout.columns;
             const endIdx = Math.min(items.length - 1, (endRow + 1) * layout.columns - 1);
             if (
@@ -285,27 +291,23 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
 
             if (scrollOnly) {
                 for (const slot of activeByKey.values()) {
-                    if (slot.boundIndex < startIdx || slot.boundIndex > endIdx) parkSlot(slot);
+                    if (slot.boundIndex < startIdx || slot.boundIndex > endIdx) park(slot);
                 }
             } else {
                 neededKeys.clear();
                 for (let i = startIdx; i <= endIdx; i++) neededKeys.add(keys[i]);
-                for (const [key, slot] of activeByKey) if (!neededKeys.has(key)) parkSlot(slot);
+                for (const [key, slot] of activeByKey) if (!neededKeys.has(key)) park(slot);
             }
 
             windowCapacity = endIdx - startIdx + 1;
             if (!warming) ensureSlotCapacitySync(windowCapacity);
 
-            // 数据已经替换，某一行失败也要更新其余可见行，避免同键槽位保留旧回调。
-            let failure: { error: unknown } | undefined;
             for (let i = startIdx; i <= endIdx && !listScope.disposed; i++) {
                 const k = keys[i];
-                let slot = activeByKey.get(k);
-                if (scrollOnly && slot) continue;
-                if (!slot) {
-                    slot = freeSlots.pop();
-                    if (!slot) continue;
-                }
+                const active = activeByKey.get(k);
+                if (scrollOnly && active) continue;
+                const slot = active ?? freeSlots.pop();
+                if (!slot) continue;
                 try {
                     bindItemToSlot(slot, i, forceRebindAll || k === updatedKey);
                 } catch (error) {
@@ -428,8 +430,6 @@ export class VirtualListEngine<TNode extends RuntimeNode = RuntimeNode> implemen
                     keyIndexCheck.delete(prevKey);
                     keyIndexCheck.add(nextKey);
                     keys[index] = nextKey;
-                    const oldSlot = activeByKey.get(prevKey);
-                    if (oldSlot) parkSlot(oldSlot);
                 }
                 items[index] = item;
                 if (resized) resizeContent();

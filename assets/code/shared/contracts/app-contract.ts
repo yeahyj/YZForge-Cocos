@@ -7,7 +7,7 @@ import type {
     UIManagerContract,
 } from '@forge/contracts';
 import type { WalletLedger } from '@code/shared/wallet/WalletLedger';
-import type { SettleBattle } from './battle-contract';
+import type { BattleWallet } from './battle-contract';
 
 /** 业务视图所需的短提示接口，可在测试中替换。 */
 export interface ToastPort {
@@ -41,6 +41,6 @@ export interface LobbyInstallContext<TNode> extends ViewModuleContext<TNode> {
 export interface BattleInstallContext<TNode> extends ViewModuleContext<TNode> {
     /** 为本场模拟提供前台经过时间。 */
     readonly clock: ClockDriver;
-    /** 把本局原始奖励交给钱包并返回结算状态。 */
-    readonly settleBattle: SettleBattle;
+    /** 检查金币余量并结算本局奖励。 */
+    readonly wallet: BattleWallet;
 }

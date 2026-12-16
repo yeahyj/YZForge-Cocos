@@ -152,13 +152,6 @@ export class WalletLedger {
         });
     }
 
-    /** 按局号发放非零奖励，重复发放返回 false。收据损坏时抛错。 */
-    settleBattleReward(runId: number, earnedGold: number): boolean {
-        if (earnedGold === 0) return false;
-        const outcome = this.journal.commitReceipt(this.receipts, battleOrder(runId, earnedGold));
-        return outcome.status === 'committed';
-    }
-
     /** 按原局号提交奖励，有歧义时保存原始数量并返回 pending-recovery。 */
     settleBattle(reward: BattleReward): BattleSettlement {
         if (reward.earnedGold === 0) return 'no-reward';

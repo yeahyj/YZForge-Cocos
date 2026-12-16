@@ -18,6 +18,8 @@ import { ReceiptObservers } from './storage-observers.ts';
 import { ReceiptArchive, type ArchiveIndex } from './storage-archive.ts';
 import { computeChecksum, hasReadValue, readDualSlot, writeDualSlot } from './storage-envelope.ts';
 
+type PendingReceipt<T = unknown> = ReceiptRecord<T> & { readonly status: 'pending' };
+
 /** 一次持久提交中的业务状态、收据序号与保留的订单记录。 */
 interface DurableReceiptLedger<TState> {
     /** 该账本最新的变更序号。 */
@@ -27,7 +29,7 @@ interface DurableReceiptLedger<TState> {
     /** 按单号区间索引的完整归档段。 */
     readonly segments: ArchiveIndex;
     /** 仍随账本保留的订单，已归档订单按单号独立读取。 */
-    readonly receipts: readonly ReceiptRecord[];
+    readonly receipts: readonly PendingReceipt[];
 }
 
 /** 描述一个持久账本的标识、状态结构、升级路径和时钟。 */
@@ -46,7 +48,7 @@ export interface ReceiptStoreOptions<TState> {
     readonly nowMs?: () => number;
 }
 
-function isReceiptRecord(value: unknown): value is ReceiptRecord {
+function isPendingReceipt(value: unknown): value is PendingReceipt {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
     const rec = value as Record<string, unknown>;
     return (
@@ -57,7 +59,7 @@ function isReceiptRecord(value: unknown): value is ReceiptRecord {
         rec.seq > 0 &&
         typeof rec.channel === 'string' &&
         typeof rec.productId === 'string' &&
-        (rec.status === 'pending' || rec.status === 'committed' || rec.status === 'cancelled') &&
+        rec.status === 'pending' &&
         typeof rec.createdAtMs === 'number' &&
         (rec.committedAtMs === undefined || typeof rec.committedAtMs === 'number') &&
         typeof rec.checksum === 'string'
@@ -69,8 +71,7 @@ function validOrders(records: unknown, lastSeq: number): boolean {
     if (records.length === 0) return true;
     const ids = new Set<string>();
     for (const row of records) {
-        if (!isReceiptRecord(row) || row.status !== 'pending' || row.seq > lastSeq || ids.has(row.orderId))
-            return false;
+        if (!isPendingReceipt(row) || row.seq > lastSeq || ids.has(row.orderId)) return false;
         ids.add(row.orderId);
     }
     return true;
@@ -222,7 +223,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
     }
     /** 列出仍为 pending 的收据，用于启动或回前台时核对。 */
     listPending(): readonly ReceiptRecord[] {
-        return Object.freeze(this.ledger.receipts.filter((r) => r.status === 'pending'));
+        return Object.freeze(this.ledger.receipts);
     }
     /** 先持久保存待处理订单，再调用外部支付或发放流程。 */
     prepareOrder<TPayload>(input: PrepareOrderInput<TPayload>): ReceiptRecord<TPayload> {
@@ -242,7 +243,7 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
             return existing;
         }
         const nextSeq = this.ledger.lastSeq + 1;
-        const record: ReceiptRecord<TPayload> = Object.freeze({
+        const record: PendingReceipt<TPayload> = Object.freeze({
             orderId: input.orderId,
             seq: nextSeq,
             channel: input.channel,
@@ -416,13 +417,9 @@ export class ReceiptStore<TState> implements ReceiptStoreContract<TState> {
         const before = this.ledger;
         let workingState = before.state;
         let workingSeq = before.lastSeq;
-        const remaining: ReceiptRecord[] = [];
+        const remaining: PendingReceipt[] = [];
         const finalized: ReceiptRecord[] = [];
         for (const pending of before.receipts) {
-            if (pending.status !== 'pending') {
-                remaining.push(pending);
-                continue;
-            }
             const decision = assertSyncValue(resolver(pending, workingState), 'ReceiptStore.reconcilePending');
             forgeInvariant(this.ledger === before, 'FORGE_RECEIPT_REENTRANT', 'Resolver changed its own ledger');
             if (decision.action === 'keep') {

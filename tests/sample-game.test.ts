@@ -67,7 +67,7 @@ it('preserves paid daily limits through date correction and a cold restart', () 
     journal.dispose();
     const cold = new AccountStore(TransactionalPersistStore.open(disk, 'sample:'), day);
     assert.equal(cold.purchase(box).status, 'limit-reached');
-    assert.deepEqual([cold.gold(), cold.diamonds()], [440, 60]);
+    assert.deepEqual([cold.gold(), cold.diamonds()], [0, 60]);
     day.set('2026-12-02');
     assert.equal(cold.inspectGoods(box).limit?.used, 1);
     cold.wallet.journal.dispose();
@@ -97,7 +97,7 @@ it('chooses the latest valid quota in either slot and blocks conflicting revisio
         const cold = open();
         assert.equal(cold.inspectGoods(box).status, stale === 'conflict' ? 'pending-recovery' : 'sold-out');
         assert.equal(cold.purchase(box).status, stale === 'conflict' ? 'pending-recovery' : 'limit-reached');
-        assert.deepEqual([cold.gold(), cold.diamonds()], [350, 50]);
+        assert.deepEqual([cold.gold(), cold.diamonds()], [20, 50]);
         cold.wallet.journal.dispose();
     }
 });
@@ -118,6 +118,7 @@ it('migrates the previous daily record and refuses to reopen retired days', () =
     const account = new AccountStore(journal, day);
     const box = catalog.get(1003)!;
     assert.equal(account.purchase(box).status, 'limit-reached');
+    account.wallet.settleBattle({ runId: 1, harvestedFruit: 64, earnedGold: 640 });
     account.purchase(catalog.get(1002)!);
     for (let i = 1; i <= 32; i++) {
         day.set(new Date(Date.UTC(2026, 9, 1 + i)).toISOString().slice(0, 10));
@@ -133,8 +134,9 @@ it('migrates the previous daily record and refuses to reopen retired days', () =
 it('shows first harvest time including travel when the crop grows before the picker arrives', () => {
     for (const growMs of [500, 1000, 2150]) {
         const rows = [{ ...crop, growMs }];
-        const home = new LobbyHomeViewModel(createAccount().account, new StageCatalog(rows));
-        const stage = new BattleStageViewModel(parseLubanTable(TbCrops, rows), home.startBattle(), () => 'no-reward');
+        const { account } = createAccount();
+        const home = new LobbyHomeViewModel(account, new StageCatalog(rows));
+        const stage = new BattleStageViewModel(parseLubanTable(TbCrops, rows), home.startBattle(), account.wallet);
         const readyMs = Math.max(1000, growMs);
         assert.ok(home.stageHint().includes(`${readyMs / 1000}s 可采摘`));
         stage.advanceTo(readyMs - 1);
@@ -158,9 +160,7 @@ it('projects a fourth row into the next lobby page and settles it from the detai
     home.activateTab(1);
     assert.equal(home.selectedStageId(), 47);
     assert.match(home.stageHint(), /2\.15s.*杏子/);
-    const stage = new BattleStageViewModel(parseLubanTable(TbCrops, rows), home.startBattle(), (reward) =>
-        account.wallet.settleBattle(reward),
-    );
+    const stage = new BattleStageViewModel(parseLubanTable(TbCrops, rows), home.startBattle(), account.wallet);
     assert.equal(stage.crop.name, '杏子');
     stage.advanceTo(2149);
     assert.equal(stage.harvest(), false);
@@ -254,7 +254,7 @@ it('uses the same unlock, shortfall, bonus and quota order in display and fresh 
     assert.equal(short.status, 'insufficient-currency');
     assert.deepEqual(short.missingCurrency, { currency: CurrencyId.GOLD, shortfall: 10 });
     assert.deepEqual(account.purchase(item), { status: short.status, ...short.missingCurrency });
-    account.settleBattleReward(99, 10);
+    account.wallet.settleBattle({ runId: 99, earnedGold: 10, harvestedFruit: 1 });
     const states: string[] = [];
     const observer = effect(() => void states.push(account.inspectGoods(item).status));
     const before = account.inspectGoods(item);
@@ -297,7 +297,7 @@ it('re-reads limits inside the transaction even if the displayed cached offer is
 it('preserves the pending quote without charging twice when another order consumes the first bonus', () => {
     const { account } = createAccount();
     const goods = new ShopItem(paidItem);
-    account.settleBattleReward(9, 100);
+    account.wallet.settleBattle({ runId: 9, earnedGold: 100, harvestedFruit: 10 });
     const seq = account.reserveActionId();
     const orderId = 'shop.order:' + seq;
     const original = account.wallet.receipts.prepareOrder({
@@ -451,7 +451,7 @@ it('isolates invalid offers and tracks reward capacity while a real red dot is m
     const dots = new RedDotEngine(host);
     dots.bindSignal(
         LobbyRedDots.shopFree,
-        computed(() => vm.hasClaimableFree()),
+        computed(() => account.hasClaimableFreeGoods(table)),
         scope,
     );
     dots.bindNode(LobbyRedDots.shopFree, badge, scope);

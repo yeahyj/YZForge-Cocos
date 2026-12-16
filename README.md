@@ -203,6 +203,6 @@ Web 使用同源共享存储时，先 `await acquireWebStorageWriter(localStorag
 
 新建渠道会话可用 `new GameSdk({config, runtime, owner, adapter, clock})`，另可传入 `audio`、`integrations` 和 `privacy`。
 
-账号在 `code-lobby` 中独立初始化，大厅视图按需注册。启动层把同一账号的 `SettleBattle` 注入战斗模块，即使大厅注册失败，玩法仍可按局号提交奖励。共享存储后端与命名空间的模块通过 `TransactionalPersistStore.open(backend, prefix)` 取得同一事务协调器。自定义适配器若包装同一存储，应提供同一个 `storageIdentity` 对象。账本在持久提交后发布钱包状态，完成的订单按单号归档，供跨会话幂等查询。
+账号在 `code-lobby` 中独立初始化，大厅视图按需注册。启动层通过 `BattleWallet` 给战斗模块提供同一账号的金币余额和结算入口，即使大厅注册失败，玩法仍可按局号提交奖励。共享存储后端与命名空间的模块通过 `TransactionalPersistStore.open(backend, prefix)` 取得同一事务协调器。自定义适配器若包装同一存储，应提供同一个 `storageIdentity` 对象。账本在持久提交后发布钱包状态，完成的订单按单号归档，供跨会话幂等查询。
 
 通过 `@forge/runtime/channels` 的 `GameSdk.createPurchases` 传入接收权益的账本 `store`、服务端钱包身份 `recipientId` 和渠道的支付、查询、确认方法。验单的最终结果应携带服务端核实的 `recipientId`。收银台返回 `busy` 时可用原单号重试，已调起渠道但结果未知时返回 `pending-recovery`。激励广告使用 `ads.showRewarded`。独立接入可以从 `@forge/runtime/commerce` 使用对应的控制器。原生热更新入口是 `@forge/runtime/native`。下载中断后重试会用签名清单的大小和摘要复核暂存文件，仅补下缺失或损坏的文件。

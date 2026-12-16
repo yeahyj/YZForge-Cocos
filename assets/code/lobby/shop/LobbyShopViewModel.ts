@@ -88,11 +88,6 @@ export class LobbyShopViewModel {
         return presentation;
     }
 
-    /** 检查当前商店是否仍有可领取的免费商品。 */
-    hasClaimableFree(): boolean {
-        return this.account.hasClaimableFreeGoods(this.shopTable);
-    }
-
     /** 按商品 ID 触发领取或兑换，可选传入固定 orderId 用于订单重试。 */
     buy(goodsId: number, orderId?: number): ShopActionFeedback {
         const goods = this.shopTable.get(goodsId);

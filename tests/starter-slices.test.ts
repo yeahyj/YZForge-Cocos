@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import type { StorageBackend } from '@forge/contracts';
 import {
+    signal,
     TransactionalPersistStore,
     createStopwatch,
     effect,
@@ -79,7 +80,7 @@ it('keeps the paid quote across price changes and grants the first bonus only on
     assert.throws(() => resumed.purchase(makePackItem({ id: 2002, costGold: 45, rewardDiamonds: 25 }), 1), {
         code: 'FORGE_RECEIPT_CONFLICT',
     });
-    resumed.settleBattleReward(7, 30);
+    resumed.wallet.settleBattle({ runId: 7, earnedGold: 30, harvestedFruit: 3 });
     assert.deepEqual(resumed.purchase(newPrice, 2), {
         status: 'purchased',
         reward: { currency: CurrencyId.DIAMOND, amount: 25 },
@@ -111,7 +112,7 @@ it('caches daily free eligibility per save and day with zero additional reads du
     day = '2026-12-01';
     assert.equal(account.hasClaimableFreeGoods(shopTable), false);
     reads = 0;
-    account.settleBattleReward(101, 30);
+    account.wallet.settleBattle({ runId: 101, earnedGold: 30, harvestedFruit: 3 });
     assert.equal(account.hasClaimableFreeGoods(shopTable), false);
     assert.equal(reads, 0);
     const other = new AccountStore(TransactionalPersistStore.open(counted, 'B:'), () => day);
@@ -176,13 +177,13 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
         );
 
         assert.deepEqual([account.gold(), account.diamonds()], [50, 0]);
-        assert.equal(shopVm.hasClaimableFree(), true);
+        assert.equal(account.hasClaimableFreeGoods(shopTable), true);
         assert.equal(shopVm.itemView(secretChest.id)().locked, true);
         assert.equal(shopVm.buy(secretChest.id).ok, false);
 
         assert.equal(shopVm.buy(dailyFree.id).ok, true);
         assert.equal(account.diamonds(), 20);
-        assert.equal(shopVm.hasClaimableFree(), false);
+        assert.equal(account.hasClaimableFreeGoods(shopTable), false);
         assert.equal(shopVm.buy(dailyFree.id).ok, false);
 
         assert.equal(shopVm.itemView(featuredPack.id)().isFirstBonusActive, true);
@@ -192,22 +193,24 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
         assert.equal(shopVm.itemView(secretChest.id)().locked, false);
 
         assert.equal(shopVm.buy(goldCrate.id).ok, true);
-        assert.deepEqual([account.gold(), account.diamonds()], [140, 80]);
+        assert.deepEqual([account.gold(), account.diamonds()], [30, 80]);
         assert.match(shopVm.itemView(goldCrate.id)().hintText, /2\/3/);
 
+        assert.equal(shopVm.buy(secretChest.id).ok, false);
+        account.wallet.settleBattle({ runId: 1, harvestedFruit: 3, earnedGold: 30 });
         assert.equal(shopVm.buy(secretChest.id).ok, true);
-        assert.deepEqual([account.gold(), account.diamonds()], [80, 230]);
+        assert.deepEqual([account.gold(), account.diamonds()], [0, 230]);
         assert.equal(shopVm.itemView(secretChest.id)().soldOut, true);
         assert.equal(shopVm.buy(secretChest.id).ok, false);
 
         day = '2026-12-03';
-        assert.equal(shopVm.hasClaimableFree(), true);
+        assert.equal(account.hasClaimableFreeGoods(shopTable), true);
         assert.equal(shopVm.buy(dailyFree.id).ok, true);
         assert.match(shopVm.itemView(goldCrate.id)().hintText, /3\/3/);
         assert.equal(shopVm.itemView(secretChest.id)().soldOut, true);
 
         day = '2026-12-02';
-        assert.equal(shopVm.hasClaimableFree(), false);
+        assert.equal(account.hasClaimableFreeGoods(shopTable), false);
         assert.equal(shopVm.buy(dailyFree.id).ok, false);
     });
 
@@ -218,9 +221,7 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
         const homeVm = new LobbyHomeViewModel(account, stages);
         const cropsTable = await loadCropsTable();
 
-        const stage1 = new BattleStageViewModel(cropsTable, homeVm.startBattle(1), (r) =>
-            account.wallet.settleBattle(r),
-        );
+        const stage1 = new BattleStageViewModel(cropsTable, homeVm.startBattle(1), account.wallet);
         assert.equal(stage1.crop.name, '青梅');
         assert.equal(stage1.canHarvest(), false);
         assert.equal(stage1.progressRatio(), 0);
@@ -239,9 +240,7 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
 
         homeVm.selectStage(2);
         assert.equal(homeVm.selectedStageId(), 2);
-        const stage2 = new BattleStageViewModel(cropsTable, homeVm.startBattle(), (r) =>
-            account.wallet.settleBattle(r),
-        );
+        const stage2 = new BattleStageViewModel(cropsTable, homeVm.startBattle(), account.wallet);
         assert.equal(stage2.crop.name, '蜜桃');
         stage2.advanceTo(1700);
         assert.equal(stage2.harvest(), true);
@@ -252,7 +251,7 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
             new AccountStore(TransactionalPersistStore.open(disk, 'test:')),
             stages,
         );
-        assert.equal(account.settleBattleReward(result1.runId, result1.earnedGold), false);
+        assert.equal(account.wallet.settleBattle(result1), 'already-credited');
         assert.deepEqual([reopened.goldText(), reopened.diamondsText()], ['140', '0']);
         assert.notEqual(reopened.startBattle(1).runId, result2.runId);
     });
@@ -262,7 +261,7 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
         const table = await loadShopTable();
         const featured = table.getDataList().find((row) => row.shelf === ShopShelf.FEATURED)!;
         const first = new AccountStore(TransactionalPersistStore.open(disk, 'test:'));
-        first.settleBattleReward(first.reserveActionId(), 30);
+        first.wallet.settleBattle({ runId: first.reserveActionId(), earnedGold: 30, harvestedFruit: 3 });
         const orderId = first.reserveActionId();
         assert.equal(new LobbyShopViewModel(first, table).buy(featured.id, orderId).ok, true);
         const reopened = new AccountStore(TransactionalPersistStore.open(disk, 'test:'));
@@ -282,7 +281,11 @@ describe('Data-Driven Starter Slices with Polymorphic Luban Tables', () => {
             const clock = new SystemClockDriver(false, () => now),
                 scope = new Scope('stage'),
                 elapsed = createStopwatch(clock, scope);
-            const stage = new BattleStageViewModel(table, { stageId: 1, runId: 1 }, () => 'no-reward');
+            const stage = new BattleStageViewModel(
+                table,
+                { stageId: 1, runId: 1 },
+                { gold: signal(0), settleBattle: () => 'no-reward' },
+            );
             for (let f = 1; f <= fps; f++) {
                 now = (f * 1000) / fps;
                 stage.advanceTo(elapsed());
@@ -310,7 +313,7 @@ it('persists a harvest with a damaged receipt across restarts and reconciles the
         disk.setItem('s:receipt/account.wallet/' + encodeURIComponent(orderId), 'broken');
         const open = () => new WalletLedger(TransactionalPersistStore.open({ ...disk }, 's:'));
         const wallet = open(),
-            vm = new BattleStageViewModel(crops, { stageId: 1, runId: 42 }, (reward) => wallet.settleBattle(reward));
+            vm = new BattleStageViewModel(crops, { stageId: 1, runId: 42 }, wallet);
         vm.advanceTo(1500);
         vm.harvest();
         const original = { runId: 42, harvestedFruit: 3, earnedGold: 30 };
@@ -357,7 +360,7 @@ it('isolates a damaged lifetime-count marker and restores it from a matching pai
         status: 'purchased',
         reward: { currency: CurrencyId.DIAMOND, amount: 100 },
     });
-    first.settleBattleReward(12, 100);
+    first.wallet.settleBattle({ runId: 12, earnedGold: 100, harvestedFruit: 10 });
 
     const marker = 'shop.count.life/' + featured.id;
     disk.setItem('s:' + marker, 'damaged');
@@ -409,7 +412,7 @@ it('keeps a harvested battle retryable until its settlement is durable', async (
     };
     const wallet = new WalletLedger(TransactionalPersistStore.open(backend, 's:'));
     const crops = parseLubanTable(TbCrops, await loadLubanJson('assets/res/battle/config/crops.json'));
-    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 7 }, (reward) => wallet.settleBattle(reward));
+    const stage = new BattleStageViewModel(crops, { stageId: 1, runId: 7 }, wallet);
     stage.advanceTo(1500);
     stage.harvest();
     assert.throws(() => stage.settle(), { code: 'FORGE_STORAGE_WRITE_FAILED' });
@@ -422,7 +425,7 @@ it('keeps a harvested battle retryable until its settlement is durable', async (
 
 it('enforces daily limit cycle exhaustively without leaking across different goods', () => {
     const account = new AccountStore(TransactionalPersistStore.open(createMemoryStorage(), 'lim:'), () => '2026-12-09');
-    account.settleBattleReward(1, 500);
+    account.wallet.settleBattle({ runId: 1, earnedGold: 500, harvestedFruit: 50 });
     const limited = new ShopItem({
         ...makePackItem({ id: 3001, costGold: 10, rewardDiamonds: 10, bonus: 0 }),
         payment: { $type: 'PayCurrency', currency: CurrencyId.GOLD, amount: 10 },

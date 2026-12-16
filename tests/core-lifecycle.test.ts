@@ -16,6 +16,7 @@ import {
     signal,
 } from '@forge/core';
 import { DiscreteEventClock, WaypointGraph, gridRoute } from '@forge/kits/simulation';
+import { memory } from './helpers/ledger-memory';
 
 it('finishes publishing a committed draft after a comparator fails and starts deferred effects', (t) => {
     const errors = t.mock.method(console, 'error', () => {});
@@ -227,6 +228,55 @@ it('releases externally owned red dot sources and publishes zero on engine teard
     assert.throws(() => engine.signalOf(key), { code: 'FORGE_REDDOT_DISPOSED' });
     assert.equal(engine.inspect().slotCount, 0);
     owner.dispose();
+});
+
+it('tracks red dot registrations across commit, rollback and irreversible scope disposal', () => {
+    const tx = TransactionalPersistStore.open(memory().disk, 'dots:');
+    const engine = new RedDotEngine();
+    const key = defineRedDotKey('mail');
+    const owner = new Scope(),
+        next = new Scope();
+    const source = signal(7);
+    const seen: number[] = [];
+    engine.bindSignal(key, signal(5), owner);
+    const output = engine.signalOf(key);
+    const sub = effect(() => void seen.push(output()));
+    tx.transaction(() => {
+        owner.dispose();
+        engine.bindSignal(key, source, next);
+        assert.equal(output(), 7);
+    });
+    source.set(8);
+    assert.deepEqual(seen, [5, 7, 8]);
+    const replacement = new Scope();
+    assert.throws(
+        () =>
+            tx.transaction(() => {
+                next.dispose();
+                engine.defineLeaf(key, 9, replacement);
+                assert.equal(output(), 9);
+                throw Error('abort');
+            }),
+        /abort/,
+    );
+    assert.equal(replacement.inspect().cleanupCount, 0);
+    assert.equal(engine.inspect().activeCount, 0);
+    assert.equal(output(), 0);
+    engine.defineLeaf(key, 2, replacement);
+    assert.throws(
+        () =>
+            tx.transaction(() => {
+                engine.setCount(key, 3);
+                throw Error('abort');
+            }),
+        /abort/,
+    );
+    source.set(10);
+    assert.deepEqual(seen, [5, 7, 8, 0, 2]);
+    sub.dispose();
+    replacement.dispose();
+    engine.dispose();
+    tx.dispose();
 });
 
 it('tracks short-circuited red dot groups and detects cycles after releasing a child', () => {

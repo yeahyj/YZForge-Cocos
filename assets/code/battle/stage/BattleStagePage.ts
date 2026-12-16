@@ -4,7 +4,7 @@ import {
     resolveRipeTreeAsset,
     type BattleStageParams,
     type BattleStageResult,
-    type SettleBattle,
+    type BattleWallet,
 } from '@code/shared/contracts/battle-contract';
 import { assignScopedSpriteFrame, watchCocosViewport } from '@forge/runtime/cocos-bridge';
 import { definePage } from '@forge/runtime/cocos-views';
@@ -20,8 +20,8 @@ const { ccclass } = _decorator;
 
 /** 每次打开果园前准备的数据，由分包的 prepare 注入视图。 */
 export interface BattleStageDeps {
-    /** 按本场原始奖励结算，返回实际到账状态。 */
-    readonly settleBattle: SettleBattle;
+    /** 提供金币余额和本局结算入口。 */
+    readonly wallet: BattleWallet;
     /** 提供前台计时，驱动作物生长。 */
     readonly clock: ClockDriver;
     /** 本次页面使用的作物配置表。 */
@@ -46,8 +46,8 @@ export class BattleStagePage extends BattleStagePageBinding<BattleStageParams, B
         session: ViewSessionHandle<BattleStageParams, BattleStageResult>,
         deps: BattleStageDeps,
     ): void {
-        const { clock, cropsTable, assets, toasts, settleBattle } = deps;
-        const vm = new BattleStageViewModel(cropsTable, session.params, settleBattle);
+        const { clock, cropsTable, assets, toasts, wallet } = deps;
+        const vm = new BattleStageViewModel(cropsTable, session.params, wallet);
         const elapsed = createStopwatch(clock, session.scope);
         this.animTime = 0;
         this.harvestBounce = 0;
@@ -196,7 +196,7 @@ export const StagePage = definePage({
     ],
     cache: 'none',
     tables: { cropsTable: [BattleAssets.cropsTable, TbCrops] },
-    prepare({ clock, assets, toasts, settleBattle }: BattleInstallContext<Node>, _params, tables) {
-        return { clock, assets, toasts, settleBattle, ...tables };
+    prepare({ clock, assets, toasts, wallet }: BattleInstallContext<Node>, _params, tables) {
+        return { clock, assets, toasts, wallet, ...tables };
     },
 });

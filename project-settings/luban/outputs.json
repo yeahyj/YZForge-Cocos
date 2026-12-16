@@ -12,7 +12,7 @@
   "json/shop-items.json": {
     "path": "assets/res/lobby/config/shop-items.json",
     "uuid": "e16885a3-9e08-40ba-a250-9730260e814f",
-    "sha256": "377d3e0dcc00e0daa36bb62b6e62ab74b08d409f4deaa4a8ccfc65ff908f43e5"
+    "sha256": "003f36d796d64319d18526a6399a226c798be26321f7c96b618cb9083ac96da6"
   },
   "json/stages.json": {
     "path": "assets/res/lobby/config/stages.json",

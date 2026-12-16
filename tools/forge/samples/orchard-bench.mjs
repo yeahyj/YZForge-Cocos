@@ -41,7 +41,7 @@ export function wallet(measure) {
             },
         };
         const account = new AccountStore(TransactionalPersistStore.open(disk, 'bench:'));
-        account.settleBattleReward(0, 5000);
+        account.wallet.settleBattle({ runId: 0, earnedGold: 5000, harvestedFruit: 500 });
         const gold = account.gold(),
             diamonds = account.diamonds();
         bytes = wal = reads = walWrites = 0;
@@ -94,7 +94,11 @@ function miniGamePurchases(item, purchases, interleaved = false) {
     const disk = createMiniGameStorageBackend(host);
     const store = TransactionalPersistStore.open(disk, 'bench:');
     const account = new AccountStore(store);
-    account.settleBattleReward(0, Math.max(5000, purchases));
+    account.wallet.settleBattle({
+        runId: 0,
+        earnedGold: Math.max(5000, purchases),
+        harvestedFruit: Math.max(5000, purchases),
+    });
     const gold = account.gold(),
         diamonds = account.diamonds();
     reads = 0;
@@ -103,7 +107,7 @@ function miniGamePurchases(item, purchases, interleaved = false) {
     for (let i = 1; i <= purchases; i++) {
         if (interleaved) {
             beforeOrder = resident;
-            account.settleBattleReward(orderNumber(i) - 1, 1);
+            account.wallet.settleBattle({ runId: orderNumber(i) - 1, earnedGold: 1, harvestedFruit: 1 });
         }
         beforeOrder = resident;
         assert.equal(account.purchase(item, interleaved ? orderNumber(i) : undefined).status, 'purchased');

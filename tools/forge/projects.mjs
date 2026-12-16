@@ -47,8 +47,6 @@ const common = [
     'assets/code/lobby.meta',
     'assets/res/lobby.meta',
     'assets/code/shared.meta',
-    'assets/code/shared/contracts.meta',
-    'assets/code/lobby/LobbyModuleEntry.ts.meta',
 ];
 const sample = [
     'assets/boot/Project.ts',
@@ -197,6 +195,7 @@ async function create(root, path, flags) {
             if (name.endsWith('.ts') && name !== 'projects.test.ts') files.push('tests/' + name);
         }
     } else {
+        files.push('assets/code/shared/contracts.meta', 'assets/code/lobby/LobbyModuleEntry.ts.meta');
         for (const file of [...frameworkTests, ...frameworkHelpers]) files.push('tests/' + file);
     }
     for (const name of await readdir(join(root, 'docs'))) {

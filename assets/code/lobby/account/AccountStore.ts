@@ -124,11 +124,6 @@ export class AccountStore {
         return this.wallet.reserveActionId();
     }
 
-    /** 按局号尝试发放金币，首次实际发放返回 true。 */
-    settleBattleReward(runId: number, earnedGold: number): boolean {
-        return this.wallet.settleBattleReward(runId, earnedGold);
-    }
-
     private readLifeRaw(goodsId: number): LifeState {
         const res = this.wallet.journal.read(lifetimeCountKey(goodsId));
         return 'value' in res ? res.value : 'pending-recovery';

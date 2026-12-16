@@ -41,6 +41,47 @@ it('updates sibling data and listeners when a batch bind fails before them', asy
     owner.dispose();
 });
 
+it('keeps virtual keys, data and listeners together when the old scope fails to dispose', async () => {
+    for (const nextId of [1, 2]) {
+        const host = createMemoryNodeHost(),
+            owner = new Scope(),
+            content = host.createNode('content');
+        host.appendChild(content, host.createNode('template'));
+        const clicks: string[] = [];
+        const list = new VirtualListEngine(host, host.createNode('view'), content).mount<{ id: number; value: string }>(
+            {
+                owner,
+                source: { mode: 'embedded-template' },
+                layout: { itemWidth: 100, itemHeight: 80, overscanRows: 0 },
+                keyOf: (row) => row.id,
+                bindSlot({ data, key, scope, node }) {
+                    assert.equal(key, data.id);
+                    node.labelText = data.value;
+                    scope.onDispose(node.addClickListener(() => clicks.push(data.value)));
+                    if (data.value === 'old')
+                        scope.onDispose(() => {
+                            throw Error('cleanup');
+                        });
+                },
+            },
+        );
+        await list.whenReady();
+        list.setItems([{ id: 1, value: 'old' }]);
+        const slots = list.inspect().residentSlotCount;
+        assert.throws(() => list.updateItem(0, { id: nextId, value: 'new' }), { code: 'FORGE_SCOPE_DISPOSE_FAILED' });
+        list.scrollToOffset(0);
+        for (const node of content.children.filter((n) => n.active)) node.triggerClick();
+        assert.deepEqual(clicks, ['new']);
+        list.refresh();
+        assert.deepEqual(
+            content.children.filter((n) => n.active).map((n) => n.labelText),
+            ['new'],
+        );
+        assert.equal(list.inspect().residentSlotCount, slots);
+        owner.dispose();
+    }
+});
+
 it('rebinds a visible slot after a failed same-key update without a manual refresh', async () => {
     const host = createMemoryNodeHost();
     const owner = new Scope();

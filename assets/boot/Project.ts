@@ -27,14 +27,7 @@ export function launch(
     registerFeature(
         'battle.',
         () => loadInstaller<BattleInstallContext<Node>>(BATTLE_CODE_BUNDLE, BATTLE_ENTRY_CLASS),
-        (scope) => ({
-            scope,
-            ui,
-            assets,
-            toasts,
-            clock,
-            settleBattle: (reward) => wallet.settleBattle(reward),
-        }),
+        (scope) => ({ scope, ui, assets, toasts, clock, wallet }),
     );
 
     const openLobby = () => {

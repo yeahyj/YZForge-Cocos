@@ -1,12 +1,12 @@
 # 果园示例怎么改
 
-果园、钱包和补给商店都在 `assets/code/`。启动入口负责装配分包、钱包和结算回调。换题材时按业务替换这部分、配表和对应资源即可。通用的信号、账本、视图绑定和兑换计算保留在 `assets/forge/`。
+果园、钱包和补给商店都在 `assets/code/`。启动入口负责装配分包和共享钱包。换题材时按业务替换这部分、配表和对应资源即可。通用的信号、账本、视图绑定和兑换计算保留在 `assets/forge/`。
 
 ## 新增一关
 
 1. 在 [crops.xlsx](../config-tables/crops.xlsx) 的业务页新增一行，填写新的作物 `id`、唯一的 `stageId`、`name`、`subtitle`、正整数 `growMs`、`goldPerFruit`、`yieldCount` 和 `spriteKey`。关卡编号可以不连续。先复用已有的 `plum`、`peach` 或 `orange` 就能运行。
 2. 需要新树形时，将贴图加入战斗资源包，在 [battle-contract.ts](../assets/code/shared/contracts/battle-contract.ts) 给 `BattleAssets` 和 `resolveRipeTreeAsset` 补上对应资源键。
-3. 执行 `npm run generate` 和 `npm run verify`。打开大厅，超过三关后前两个按钮用于选关，第三个按钮显示页码并翻页，末页可回首页。翻页自动选中该页第一关。大厅提示首次可采摘时间，作物成熟且采摘员到达后即可采摘。
+3. 执行 `npm run generate` 和 `npm run verify`。打开大厅，超过三关后前两个按钮用于选关，第三个按钮显示页码并翻页，末页可回首页。翻页自动选中该页第一关。大厅与果园按生长时间和采摘员移动时间中的较大值确定每轮时长。下一轮的奖励若会使金币超过安全整数上限，页面会暂停采摘，玩家仍可结算已有收获并返回大厅。
 
 作物表的 `##type` 使用 Luban 的 `int#range=[1,2147483647]` 约束成熟时间、单颗金币和单次产量。[forge.config.json](../forge.config.json) 中的 `luban.safeProducts.crops` 还会检查单次收益乘积在 JavaScript 安全整数范围内。单行编辑预检、写表、生成和过期检查都会执行这两项校验。
 
@@ -36,6 +36,8 @@
 奖励填写正整数。报价金额无效时，商品卡返回 `invalid-offer` 并显示商品编号。奖励会使余额超出安全整数范围时，返回 `balance-full`。这两种状态都会停用该商品的按钮，其他商品和大厅红点仍可正常使用。
 
 自动订单在资格通过后分配编号。重试已预留的付费订单时复用编号和原报价。收据、钱包和购买次数一起提交。要确认四关翻页、组合限购、跨天和陈旧报价行为，运行 `node --import ./tools/forge/register-tests.mjs --test tests/sample-game.test.ts`。
+
+默认金币箱用 40 钻石兑换 10 金币。调整汇率时，请把首购倍率和限购礼包纳入计算，确保同一批金币换成钻石再换回金币后不会增值。
 
 ## 核对商店订单
 

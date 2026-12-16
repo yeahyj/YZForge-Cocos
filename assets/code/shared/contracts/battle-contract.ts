@@ -1,4 +1,4 @@
-import { defineAssetKey, defineViewKey, type AssetKey } from '@forge/contracts';
+import { defineAssetKey, defineViewKey, type AssetKey, type ReadonlySignal } from '@forge/contracts';
 
 /** 战斗逻辑所在的 Creator 代码分包名。 */
 export const BATTLE_CODE_BUNDLE = 'code-battle';
@@ -33,8 +33,11 @@ export interface BattleStageResult extends BattleReward {
     /** 显示新增金币前检查此值是否为 credited。 */
     readonly settlement: BattleSettlement;
 }
-/** 战斗向启动层提交奖励的同步端口，返回本次实际结算状态。 */
-export type SettleBattle = (reward: BattleReward) => BattleSettlement;
+/** 果园只读取金币余额，按原局号提交奖励。 */
+export interface BattleWallet {
+    readonly gold: ReadonlySignal<number>;
+    settleBattle(reward: BattleReward): BattleSettlement;
+}
 
 /** 跨包打开果园的类型化键，参数为 BattleStageParams，完成时携带 BattleStageResult。 */
 export const BattleStagePageKey = defineViewKey<BattleStageParams, BattleStageResult, 'page'>(
